@@ -647,6 +647,41 @@ fn a_stat_sent_back_whole_changes_nothing() {
 }
 
 #[test]
+fn a_directorys_length_is_none_whatever_it_holds() {
+    let mut client = new_client();
+    put(&mut client, &["d"], "ann", "dev", DMDIR | 0o775);
+    put(&mut client, &["d", "f"], "ann", "dev", 0o666);
+    let before = look(&mut client, &["d"]);
+    for has_checks in [true, false] {
+        client.server.set_checks(has_checks);
+        client.walk(ANN, 10, &["d"]);
+        let reply = client.ask(T::Stat { fid: 10 });
+        let R::Stat { stat } = R::decode(&reply).unwrap().1 else { panic!() };
+        assert_eq!(stat.length, 0);
+        client.ok(T::Wstat { fid: 10, stat });
+        client.ok(T::Wstat { fid: 10, stat: Stat { length: 0, ..KEEP } });
+        client.refused(T::Wstat { fid: 10, stat: Stat { length: 4096, ..KEEP } }, ERR_ISDIR);
+        client.ok(T::Clunk { fid: 10 });
+    }
+    assert_eq!(look(&mut client, &["d"]), before);
+}
+
+#[test]
+fn a_given_muid_stays_with_a_new_time() {
+    let mut client = new_client();
+    put(&mut client, &["f"], "ann", "dev", 0o666);
+    assert_eq!(try_at(&mut client, BOB, &["f"], open(OWRITE | OTRUNC)), Ok(()));
+    let both = |mtime| wstat(Stat { mtime, muid: "bob", ..KEEP });
+    assert_eq!(try_at(&mut client, ANN, &["f"], both(7)), Ok(()));
+    assert_eq!(look(&mut client, &["f"]).2, "ann");
+    client.server.set_checks(false);
+    let given = wstat(Stat { muid: "bob", ..KEEP });
+    assert_eq!(try_at(&mut client, ZED, &["f"], given), Ok(()));
+    assert_eq!(try_at(&mut client, ZED, &["f"], both(8)), Ok(()));
+    assert_eq!(look(&mut client, &["f"]).2, "bob");
+}
+
+#[test]
 fn who_changed_a_file_last_goes_with_its_time() {
     let mut client = new_client();
     put(&mut client, &["d"], "ann", "dev", DMDIR | 0o775);

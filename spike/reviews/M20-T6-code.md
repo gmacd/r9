@@ -100,5 +100,5 @@ By the author, 2026-12-30. The mends were not reviewed again.
 
 - 1: with a new length a given mtime or `muid` counts as a change, also if equal. 2: lines with `#` are skipped.
 - 3, 4: the tree gives all that the inode holds in one read, in place of the qid and the mode by themselves. The directory is read for a wstat only if it has a name. With the checks off nothing is read for them. A test has 10 block reads as the most for a change among 400 files.
-- 5: `diskfs` reads the directory before it changes the file, and a create that fails after the file is made removes it. An open with truncate, and a remove, can still fail after the change, when the disk does.
+- 5: `diskfs` reads the inode of the directory before it changes the file, but the blocks of the entry again after it, so a read that fails there still leaves the change half done (second reader). And a create that fails after the file is made removes it. An open with truncate, and a remove, can still fail after the change, when the disk does.
 - 6 and the table: corrected. Tests were added for the lines that had none, but for S13: that a sync reaches the device is tested in `diskfs` alone.

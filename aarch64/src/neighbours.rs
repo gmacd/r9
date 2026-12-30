@@ -13,7 +13,7 @@ use port::arch::{
     aspace_make, aspace_map, aspace_switch, aspace_unmap, is_user_page, own_page, splhi, splx,
     user_copy_in, user_copy_out,
 };
-use port::mcslock::IrqLock;
+use port::lock::IrqLock;
 use port::mem::PAGE_SIZE_4K;
 use port::proc::yield_now;
 use port::segment::{Kind, Perms, UZERO};

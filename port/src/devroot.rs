@@ -14,8 +14,8 @@ use alloc::sync::Arc;
 
 use crate::bootfs;
 use crate::chan::{Chan, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_NOENT, ERR_NOTDIR};
-use crate::mcslock::IrqLock;
+use crate::dev::{self, Dev, ERR_NOENT, ERR_NOTDIR, Owner};
+use crate::lock::IrqLock;
 use crate::syscall::{OEXEC, OREAD};
 
 /// The root device.
@@ -139,9 +139,13 @@ impl Dev for Devroot {
         dev::record_with_len(dev::ROOT, chan.qid(), name, length).encode(buf)
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
     /// The archive's files are read or run.
-    fn perm(&self, _qid: Qid) -> u32 {
-        0o555
+    fn perm(&self, _qid: Qid) -> crate::Result<u32> {
+        Ok(0o555)
     }
 
     fn length(&self, chan: &Chan) -> crate::Result<u64> {
@@ -323,7 +327,7 @@ mod tests {
     /// The size a stat record of `name` encodes to: the header, the name
     /// and the three owner strings, each with its length.
     fn record_len(name: &str) -> usize {
-        ninep::HEADER_LEN + 2 + name.len() + 3 * (2 + dev::OWNER.len())
+        ninep::HEADER_LEN + 2 + name.len() + 3 * (2 + "r9".len())
     }
 
     /// The names a read of the directory at `path` lists.

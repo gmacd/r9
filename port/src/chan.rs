@@ -43,7 +43,7 @@ use crate::devcons::RawHold;
 use crate::devenv::EnvGroup;
 use crate::devmnt::Mounted;
 use crate::devusb::Asked;
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::namespace::NUNION;
 use crate::proc::SpaceId;
 use crate::qlock::QLock;
@@ -880,6 +880,14 @@ pub(crate) mod tests {
     }
 
     impl Dev for Counting {
+        fn owner(&self, _qid: Qid) -> dev::Owner {
+            dev::Owner::Server
+        }
+
+        fn perm(&self, qid: Qid) -> crate::Result<u32> {
+            Ok(if qid.is_dir() { 0o555 } else { 0o666 })
+        }
+
         fn attach(&self, _spec: &[u8]) -> crate::Result<Node> {
             Ok(Node { qid: root_qid(), private: made(|calls| calls.attached += 1) })
         }

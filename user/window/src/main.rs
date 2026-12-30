@@ -132,7 +132,7 @@ fn go_home() {
 /// environment and descriptors of this process's own.
 fn open_window(spec: &str) -> Result<(), Error> {
     libr9::change_groups(libr9::RFNAMEG | libr9::RFFDG | libr9::RFENVG)?;
-    let server = File::open(SERVER, libr9::ORDWR)?;
+    let server = libr9::open_post(SERVER)?;
     libr9::screen::open_window(&server, spec)
 }
 

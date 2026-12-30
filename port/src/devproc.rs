@@ -3,15 +3,14 @@
 //! and `broken`.
 //!
 //! `status` reads as one line of fixed-width fields with a space between: the
-//! name, 27 bytes, and the state, 11, both filled up with spaces, and then, 11
+//! name, 27 bytes, the user, 27, and the state, 11, all filled up with spaces, and then, 11
 //! wide and to the right, the pid, the parent's pid, 0 for none, and the user,
 //! system and real times in milliseconds, and the same three of the children that it has
 //! waited for and of theirs, but for the real time, which is the children's alone.  Those of a
 //! process that runs while another reads them may be a time slice old.
 //! A number too wide for its field makes the line longer.  Of
-//! Plan 9's fields the user is left out, since there are no users, and so are
-//! the memory size and the priorities, which the
-//! kernel does not keep; the pids are r9's own.
+//! Plan 9's fields the memory size and the priorities are left out, which the kernel does not
+//! keep; the pids are r9's own.
 //!
 //! `args` reads as the arguments the process's last exec was given, as
 //! [`Args`](crate::proc::Args) keeps them, with nothing after the last.  They
@@ -37,7 +36,8 @@
 //! What is written to `note` is sent to the process, and to `notepg` to every process
 //! in its note group but the one that writes, as [`note`](crate::proc::note) says: up to
 //! a NUL and cut to 128 bytes, and otherwise as it is, a newline too.  A write of more
-//! than 512 bytes is refused.  Both open to write only, by anybody.  `noteid` reads as
+//! than 512 bytes is refused.  Both open to write only.  A note to a group passes over the processes
+//! that the one who writes may send none.  `noteid` reads as
 //! the number of the group, in decimal, which is 0 for a kernel process, and nothing
 //! after it.  Of Plan 9's files, the read of `note` and the write of `noteid` are left
 //! out.
@@ -63,6 +63,10 @@
 //! a fault has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
 //! program.
 //!
+//! Only the process's user and the host's owner may use the files but `status`, `args` and `ns`, as
+//! each read and write asks, and in `crash` others see only what ended of their own.  A process
+//! that has [changed its user](crate::proc::become_user) is the host's owner's until its next exec.
+//!
 //! `crash` reads as the last programs that a fault ended, the oldest first, each as
 //! [`Crash`](crate::proc::crash::Crash) says.  Writing `clear` to it, with space around it
 //! or not, forgets them.  An open that truncates does not.  One read is of one moment, but in a
@@ -81,7 +85,7 @@
 //!
 //! What a read needs is copied out of the process table, and formatted after
 //! its lock is released.  Each read is of one moment.  One read of 4 KiB of the
-//! root is an exact snapshot, all processes in one hold of the lock.  A listing
+//! root has all processes of one hold of the lock, and then looks for the user of each.  A listing
 //! read in pieces is by table slot, so when processes come or go between two
 //! reads an entry may be missed or given twice, and a status read in pieces can
 //! mix two moments.
@@ -92,7 +96,7 @@ use core::fmt::Write as _;
 
 use crate::arch::{FpState, UserRegisters};
 use crate::chan::{Chan, Node, Place, Private, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Lines, Name, Text};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Lines, Name, Owner, Text};
 use crate::devmnt;
 use crate::devsrv;
 use crate::namespace::Order;
@@ -108,11 +112,11 @@ pub struct Processes;
 /// The error string for a write to `ctl` that is no message it knows.
 pub const ERR_BADCTL: &str = "bad process control message";
 
-/// The width of the name in a status line.
+/// The width of the name in a status line, and of the user.
 const NAME_WIDTH: usize = 27;
 
 /// The most bytes a status line holds, with both pids of twenty digits and times of up to three years.
-const LINE_MAX: usize = NAME_WIDTH + 1 + 12 + 2 * 21 + 6 * 12;
+const LINE_MAX: usize = 2 * (NAME_WIDTH + 1) + 12 + 2 * 21 + 6 * 12;
 
 /// The most bytes that `ctl` reads as.
 const CTL_MAX: usize = 20 + " note ".len() + proc::NOTE_LEN + 1;
@@ -167,6 +171,14 @@ impl File {
             File::Note | File::NoteGroup => (false, true),
             _ => (true, false),
         }
+    }
+
+    /// Whether only the process's user and the host's owner may open it.  Each read and write asks
+    /// again, since the process may have another user than at the open, or the one that uses the
+    /// file.
+    fn is_private(self) -> bool {
+        use File::*;
+        !matches!(self, Dir | Status | Args | Space | Crash | Broken)
     }
 
     /// The name of one that only the root has.
@@ -270,17 +282,18 @@ fn state_name(state: State) -> &'static str {
     }
 }
 
-/// The status line of `info`, whose name is filled up by its bytes and not its
+/// The status line of `info`, whose name and user are filled up by their bytes and not their
 /// characters.
 fn status_line(info: &proc::Info) -> Text<LINE_MAX> {
     let name = info.name(NAME_WIDTH);
-    let fill = NAME_WIDTH - name.len();
+    let owner = info.user.as_str();
+    let (fill, owner_fill) = (NAME_WIDTH - name.len(), NAME_WIDTH - owner.len());
     let state = state_name(info.state);
     let (pid, parent) = (info.pid, info.parent);
     let [user, system, real] = info.times.own.in_ms();
     let [their_user, their_system, their_real] = info.times.children.in_ms();
     Text::format(format_args!(
-        "{name}{:fill$} {state:<11} {pid:>11} {parent:>11} \
+        "{name}{0:fill$} {owner}{0:owner_fill$} {state:<11} {pid:>11} {parent:>11} \
          {user:>11} {system:>11} {real:>11} \
          {their_user:>11} {their_system:>11} {their_real:>11}\n",
         ""
@@ -540,16 +553,27 @@ impl Dev for Processes {
         dev::record_of(dev::PROC, chan.qid(), name).encode(buf)
     }
 
-    /// Each file goes the ways that it opens.
-    fn perm(&self, qid: Qid) -> u32 {
-        match file_at(qid).1 {
-            File::Dir => 0o555,
-            file => match file.ways() {
-                (true, true) => 0o666,
-                (true, false) => 0o444,
-                _ => 0o222,
-            },
+    fn owner(&self, qid: Qid) -> Owner {
+        proc::owner_of(file_at(qid).0).map_or(Owner::Host, Owner::Maker)
+    }
+
+    /// Everybody can see what runs, with which arguments and in which name space, and the process's
+    /// user and the host's owner all else.
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        let (pid, file) = file_at(qid);
+        if pid != 0 && file != File::Dir {
+            proc::info(pid)?;
         }
+        Ok(match file {
+            File::Dir => 0o555,
+            File::Crash | File::Broken => 0o644,
+            file if !file.is_private() => 0o444,
+            file => match file.ways() {
+                (true, true) => 0o660,
+                (true, false) => 0o440,
+                _ => 0o220,
+            },
+        })
     }
 
     /// Open each file the way it goes.  A create of one that is written
@@ -590,6 +614,9 @@ impl Dev for Processes {
             return dev::read_records_with_len(dev::PROC, offset, buf, entries);
         }
         let (pid, file) = file_of(chan);
+        if file.is_private() {
+            dev::check(self, chan.qid(), 4)?;
+        }
         match file {
             File::Dir => {
                 proc::info(pid)?;
@@ -639,7 +666,7 @@ impl Dev for Processes {
             proc::set_broken_limit(number.ok_or(ERR_BADARG)?)?;
             return Ok(buf.len());
         }
-        proc::info(pid)?;
+        dev::check(self, chan.qid(), 2)?;
         match file {
             File::Note => note::post(pid, &Note::new(buf)?)?,
             File::NoteGroup => note::post_group(pid, &Note::new(buf)?)?,
@@ -754,7 +781,7 @@ mod tests {
         assert_eq!(
             contents("1/status").as_deref(),
             Ok(
-                "maker                       Ready                 1           0           0           0           0           0           0           0\n"
+                "maker                       r9                          Ready                 1           0           0           0           0           0           0           0\n"
             )
         );
         let pid = child(&format!("{}\u{e9}long", "n".repeat(26)));
@@ -765,15 +792,16 @@ mod tests {
         ] {
             set_state(pid, state);
             let line = contents(&format!("{pid}/status")).expect("it reads");
-            assert_eq!(line.len(), 136);
+            assert_eq!(line.len(), 164);
+            assert_eq!(line[28..56], format!("{:<28}", "r9"));
             assert_eq!(line[..28], format!("{}  ", "n".repeat(26)));
-            assert_eq!(line[28..40], format!("{word}    "));
-            assert_eq!(line[40..64], format!("{pid:>11} {maker:>11} "));
-            assert_eq!(line[64..], format!("{}\n", ["          0"; 6].join(" ")));
+            assert_eq!(line[56..68], format!("{word}    "));
+            assert_eq!(line[68..92], format!("{pid:>11} {maker:>11} "));
+            assert_eq!(line[92..], format!("{}\n", ["          0"; 6].join(" ")));
         }
         let short = child("\u{e9}");
         let line = contents(&format!("{short}/status")).expect("it reads");
-        assert_eq!((line.len(), &line[..3], &line[28..33]), (136, "\u{e9} ", "Ready"));
+        assert_eq!((line.len(), &line[..3], &line[56..61]), (164, "\u{e9} ", "Ready"));
     }
 
     /// The longest line there is, with two pids of twenty digits, fits whole, and has the times
@@ -795,7 +823,7 @@ mod tests {
         assert_eq!(line.len(), LINE_MAX);
         let numbers = [1, 2, 3, 4, 5, 6].map(|time| format!("{time:>11}")).join(" ");
         let numbers = format!("{} {} {numbers}\n", Pid::MAX, Pid::MAX - 1);
-        assert_eq!(line[40..], numbers);
+        assert_eq!(line[68..], numbers);
     }
 
     /// A file reads in pieces and ends.
@@ -1433,13 +1461,21 @@ mod tests {
                     "1/note" | "1/notepg" => mode & !OTRUNC == OWRITE,
                     _ => mode == OREAD,
                 };
-                assert_eq!(open(path, mode).err(), (!is_right).then_some(ERR_BADARG));
+                let is_dir = path.len() < 2;
+                let is_written = ["1/ctl", "1/regs", "1/fpregs", "1/mem"].contains(&path);
+                let has_right = match mode {
+                    OEXEC => is_dir,
+                    ORCLOSE => !path.starts_with("1/note") || path == "1/noteid",
+                    _ => is_written,
+                };
+                let err = if has_right { ERR_BADARG } else { ERR_PERM };
+                assert_eq!(open(path, mode).err(), (!is_right).then_some(err), "{path} {mode}");
             }
         }
         let ns = crate::namespace::boot().expect("there is memory");
         let made = |path: &[u8]| crate::namespace::create(&ns, path, OWRITE, 0).err();
         assert_eq!(made(b"/proc/1/ctl"), None);
-        assert_eq!(made(b"/proc/1/new"), Some(ERR_UNSUPPORTED));
+        assert_eq!(made(b"/proc/1/new"), Some(ERR_PERM));
         assert_eq!(made(b"/proc/2/ctl"), Some(ERR_GONE));
     }
 
@@ -1457,7 +1493,7 @@ mod tests {
         assert_eq!(contents("broken"), Ok("8\n".into()));
         let pid = proc::tests::broken::keep_one();
         assert_eq!(contents(&format!("{pid}/ctl")), Ok(format!("{pid} broken fault: test\n")));
-        assert_eq!(contents(&format!("{pid}/status")).expect("it reads")[28..39], *"Broken     ");
+        assert_eq!(contents(&format!("{pid}/status")).expect("it reads")[56..67], *"Broken     ");
         assert_eq!(contents(&format!("{pid}/fd")), Ok(String::new()));
         assert_eq!((written(b"0"), contents(&format!("{pid}/ctl"))), (Ok(1), Err(ERR_GONE)));
     }

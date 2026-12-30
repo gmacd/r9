@@ -61,8 +61,8 @@ use port::{
     arch::{
         AddrSpace, Forked, Owned, aspace_fork_pages, aspace_free, aspace_make, aspace_map, cpu_id,
     },
+    lock::IrqLock,
     mach::MAX_CPUS,
-    mcslock::IrqLock,
     mem::{PAGE_SIZE_4K, PhysAddr},
 };
 

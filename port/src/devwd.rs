@@ -20,8 +20,8 @@
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Text};
-use crate::mcslock::IrqLock;
+use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Owner, Text};
+use crate::lock::IrqLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The error string for a restart of a countdown that is stopped.
@@ -156,6 +156,14 @@ impl Dev for Watchdogs {
             file
         };
         dev::record_of(dev::WATCHDOG, chan.qid(), name).encode(buf)
+    }
+
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(if qid.is_dir() { 0o555 } else { 0o644 })
     }
 
     /// `OTRUNC` does nothing to the file, which has no length to cut.

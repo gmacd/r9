@@ -205,7 +205,7 @@ With `ann`'s file of mode 660, group `dev`, in a directory of `ann`'s with 755:
 - S25: `bob` leads `all` and is in `dev`, but doesn't lead `dev`. `ann` owns the file and isn't in `all`.
 - S35: `ann`'s file with the group `all`, to the group `dev`: `ann` may; `cat` not, who leads only the new one; `bob` not.
 - S29: with the group `all` on the file, `bob` may change the mode, as a member of a group without a leader.
-- S30: a value equal to the present one is no change and needs nothing. With a new length a given mtime or `muid` is a change in any case, as the length sets both. That holds for owner, `muid` and qid too, so a stat that is sent back whole works. Today it is refused, as the kernel's type and number are in it (S14).
+- S30: a value equal to the present one is no change and needs nothing. With a new length a given mtime or `muid` is a change in any case, as the length sets both. So with the checks on, a whole stat with only the length changed is refused, as nobody may set the `muid`. With the checks off a given `muid` counts with a new mtime too. With them on, an equal one is passed over there, so that an owner can send back a whole stat with a new mtime. The length of a directory is 0 here, as in its stat. That holds for owner, `muid` and qid too, so a stat that is sent back whole works. Today it is refused, as the kernel's type and number are in it (S14).
 - S31: a group that isn't in `/adm/users` is refused, but for one's own name.
 - S32: on a file that was removed while open, length, mode and mtime go on as before; the name is refused.
 - S33: a wstat works on a fid that isn't open, and its rights don't come from the open: a fid open to write whose file has lost `w` can write and can't set the length by a wstat.

@@ -220,6 +220,15 @@ pub(super) fn tell(table: &mut Table, idx: usize, result: crate::Result<()>) {
     }
 }
 
+/// Forget all that debuggers want of the running process in the slot `idx`, which gets another
+/// user, and end a wait for it with [`ERR_PERM`], for the host's owner too, who may begin again.
+pub(super) fn forget(table: &mut Table, idx: usize) {
+    let stops = &mut table.procs[idx].stops;
+    stops.take_back();
+    (stops.trapped, stops.hangs) = (None, false);
+    tell(table, idx, Err(ERR_PERM));
+}
+
 /// End the wait for the process in the slot `idx`, which its CPU has just let go of, when it is
 /// still.
 pub(super) fn tell_if_still(table: &mut Table, idx: usize) {
@@ -1000,6 +1009,19 @@ mod tests {
         assert_eq!((start(target), state(target)), (Ok(()), State::Ready));
     }
 
+    /// The program of a new user doesn't stop for the debugger of the last.
+    #[test]
+    fn a_change_of_user_ends_the_stop_after_an_exec() {
+        let _lock = lock_for_test();
+        reset_for_test();
+        drop(run_for_test("a"));
+        let me = up().expect("it runs");
+        set_hang(me, true).expect("it lives");
+        become_user(User::new(b"ann").expect("a name")).expect("the owner may");
+        assert!(!with_proc(me, |proc| proc.stops.hangs));
+        reset_for_test();
+    }
+
     /// A process that hangs stops once for each program, and one that has no frame yet does not
     /// stop.
     #[test]
@@ -1026,5 +1048,25 @@ mod tests {
         with_proc(target, |proc| (proc.has_registers, proc.stops.is_asked) = (false, false));
         assert_eq!(set_hang(target, false), Ok(()));
         enter(target, || panic!("it hangs no more"));
+    }
+
+    /// A process that becomes another user is no more its debugger's, whoever waits for it is told,
+    /// and nothing that was asked of it is left.
+    #[test]
+    fn a_new_user_forgets_the_debugger() {
+        let (_guard, me, target) = setup();
+        with_proc(target, |proc| {
+            let stops = &mut proc.stops;
+            (stops.is_asked, stops.steps, stops.hangs) = (true, true, true);
+            (stops.trace, stops.trapped, stops.waiter) = (Trace::ToEntry, Some(Why::Step), me);
+        });
+        set_running(target);
+        become_user(User::new(b"ann").expect("a name")).expect("the owner may");
+        with_proc(target, |proc| {
+            assert!(!proc.stops.is_pending() && !proc.stops.hangs);
+            assert_eq!((proc.stops.trapped, proc.stops.waiter), (None, 0));
+        });
+        assert_eq!(with_proc(me, |proc| proc.stops.told), Some(Err(ERR_PERM)));
+        reset_for_test();
     }
 }

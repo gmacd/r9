@@ -1,7 +1,7 @@
-//! Plan 9's `ps`: one line per process, as `ps(1)` prints a subset of: the
-//! pid right-aligned in 8 columns, the user and the system time, in minutes and seconds, in 8
-//! columns each, a space, the state left-aligned in 10 columns, a space, and the name.  With
-//! `-r` the time since the start of the process comes before the user time.
+//! Plan 9's `ps`: one line per process, as `ps(1)` prints a subset of: whom it belongs to,
+//! left-aligned in 10 columns, a space, the pid right-aligned in 8 columns, the user
+//! and the system time, in minutes and seconds, in 8 columns each, a space, the state left-aligned
+//! in 10 columns, a space, and the name.  With `-r` the time since the start of the process comes before the user time.
 
 #![no_std]
 #![no_main]
@@ -28,7 +28,7 @@ extern "C" fn main() {
     let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
     let mut out = Output::stdout();
     for process in processes {
-        write!(out, "{:>8}", process.pid);
+        write!(out, "{:<10} {:>8}", process.owner, process.pid);
         for ms in has_real.then_some(process.real).into_iter().chain([process.user, process.system])
         {
             let seconds = ms / 1000;

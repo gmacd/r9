@@ -50,7 +50,7 @@
 use core::cell::UnsafeCell;
 
 use crate::dev::ERR_INTERRUPTED;
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::proc::{self, Pid, State, with_table};
 use crate::sleep::{Wait, sleep_process};
 

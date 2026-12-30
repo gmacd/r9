@@ -26,6 +26,11 @@
 //! sent, so a server that is killed leaves at worst what `-r` repairs.  When the disk
 //! fails to write, or to read in the middle of a change, all changes are refused from then on,
 //! and files can still be read.
+//!
+//! The server keeps the blocks that it used last in memory, 1 MB of them, or less when that
+//! would take nearly all that is left.  With none it is slow, and serves all the same.
+//! Only one program at a time can have a partition open for writing, so nothing else changes
+//! what it keeps.  Another file has no such guard, and must be left alone while it is served.
 
 #![no_std]
 #![no_main]
@@ -35,9 +40,16 @@ extern crate alloc;
 
 use alloc::{boxed::Box, format, vec::Vec};
 
-use diskfs::{Aside, BLOCK, Block, By, Device, Finding, Fs};
+use diskfs::{Aside, BLOCK, Block, By, CACHE_MAX, Cache, Device, Finding, Fs};
 use fileserver::Server;
 use libr9::{Clock, Error, File, path};
+
+/// The blocks that are kept while the file system is checked.  More save little there.
+const CHECK_BLOCKS: usize = 16;
+
+/// The bytes of memory that the cache leaves to others, and to the server for the pages that it
+/// shares until it writes to them.
+const SPARE: usize = 512 * 1024;
 
 /// The error for a file that `-f` would wipe.
 const ERR_FORMATTED: &str = "has a file system already: -F replaces it";
@@ -105,7 +117,7 @@ fn make(file: &str, is_forced: bool) -> Result<(), Error> {
 /// Check the file system in `file`, start its server and post that as `name`.
 fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
     let is_writable = libr9::path_stat(file)?.mode & WRITE != 0;
-    let mut disk = Disk::open(file, is_writable)?;
+    let disk = Disk::open(file, is_writable)?;
     let name = match name {
         Some(name) => name.into(),
         None => {
@@ -118,10 +130,11 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
         return Err(ERR_POSTED.into());
     }
     let is_repair = is_repair && is_writable;
-    let aside = check(file, &mut disk, is_repair)
-        .map_err(|err| if err == ERR_REPAIR && !is_writable { ERR_LOCKED.into() } else { err })?;
     let data = disk.file.fd();
     let keep = [data, disk.control.as_ref().map_or(data, File::fd)];
+    let mut disk = Cache::new(disk, memory(CHECK_BLOCKS));
+    let aside = check(file, &mut disk, is_repair)
+        .map_err(|err| if err == ERR_REPAIR && !is_writable { ERR_LOCKED.into() } else { err })?;
     let mut fs = Fs::mount(disk)?;
     if is_repair && !aside.is_empty() {
         let by = By { uid: USER, time: Clock::open().now() };
@@ -132,8 +145,9 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
             libr9::eprintln!("diskfs: {file}: files put aside: {err}");
         });
     }
-    let fs = Box::new(if is_writable { fs } else { fs.read_only() });
+    let mut fs = Box::new(if is_writable { fs } else { fs.read_only() });
     let server = libr9::start_server(&keep, move |connection| {
+        fs.device_mut().set_memory(memory(CACHE_MAX));
         let mut clock = Clock::open();
         let mut server = Box::new(Server::new(*fs, move || clock.now()));
         server.set_checks(false);
@@ -148,7 +162,7 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
 /// Look over the file system on `disk`, which is in `file`, and print what is wrong with
 /// it, which must be nothing unless it `is_repair` and that has put it right.  Return where files
 /// may have been put aside.
-fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<Aside, Error> {
+fn check(file: &str, disk: &mut impl Device, is_repair: bool) -> Result<Aside, Error> {
     let len = diskfs::scratch_len(disk)?;
     let mut scratch: Vec<u8> = Vec::new();
     scratch.try_reserve_exact(len).map_err(|_| diskfs::ERR_SCRATCH)?;
@@ -171,6 +185,24 @@ fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<Aside, Error> {
         (0, _) => Err(ERR_REPAIR.into()),
         _ => Err(diskfs::ERR_DAMAGED.into()),
     }
+}
+
+/// Memory for `count` blocks, or for half as many, or half of that, down to none, so that
+/// [`SPARE`] bytes are left when it is taken.
+fn memory(mut count: usize) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    while count > 0 && !(has_room(count * BLOCK + SPARE) && blocks.try_reserve_exact(count).is_ok())
+    {
+        count /= 2;
+    }
+    blocks.resize(count, [0; BLOCK]);
+    blocks
+}
+
+/// Whether the machine has `len` bytes of memory, by taking them and giving them back.
+fn has_room(len: usize) -> bool {
+    let len = len.next_multiple_of(BLOCK) as isize;
+    libr9::sbrk(len).is_some() && libr9::sbrk(-len).is_some()
 }
 
 /// The blocks of a file.  When it is a partition of a disk, the disk may hold back what is

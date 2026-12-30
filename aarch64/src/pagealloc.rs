@@ -18,7 +18,7 @@ use port::mem::PhysAddr;
 use port::mem::PhysRange;
 use port::pagealloc::PageAllocError;
 use port::pagecount::PageCounts;
-use port::{mcslock::IrqLock, mem::PAGE_SIZE_4K, println};
+use port::{lock::IrqLock, mem::PAGE_SIZE_4K, println};
 
 /// The bitmap page allocator: 128 bitmaps of 4 KiB each.  The bitmap costs
 /// 512 KiB of static memory and tracks 16 GiB of 4 KiB pages, which is the

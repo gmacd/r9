@@ -208,7 +208,7 @@ alone() {
 
 stopped() {
     boot
-    shell "for(p in \`{ps | awk '\$NF==\"wsys\" {print \$1}'}) echo stop >/proc/\$p/ctl & sleep 2; echo wsys^' is stopped'" \
+    shell "for(p in \`{ps | awk '\$NF==\"wsys\" {print \$2}'}) echo stop >/proc/\$p/ctl & sleep 2; echo wsys^' is stopped'" \
         "wsys is stopped"
     echo halt >&4
     ends

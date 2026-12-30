@@ -402,8 +402,8 @@ struct Selftest {
 /// times, so the result is six bytes.
 const SELFTEST_LEN: usize = 6;
 
-static SELFTEST: port::mcslock::IrqLock<Selftest> =
-    port::mcslock::IrqLock::new("selftest", Selftest { buf: [0; SELFTEST_LEN], len: 0 });
+static SELFTEST: port::lock::IrqLock<Selftest> =
+    port::lock::IrqLock::new("selftest", Selftest { buf: [0; SELFTEST_LEN], len: 0 });
 
 /// The scheduler self-test: two letter processes each append their letter
 /// three times, yielding between, then exit; the caller waits until
@@ -1185,7 +1185,7 @@ const LOCK_TURNS: usize = 20;
 
 /// The lock that they take, how many are ready to, and what they waited: how often it was less than
 /// each power of two in nanoseconds, but not less than the one before, and the longest.
-static LOCK: port::mcslock::IrqLock<usize> = port::mcslock::IrqLock::new("speed", 0);
+static LOCK: port::lock::IrqLock<usize> = port::lock::IrqLock::new("speed", 0);
 static LOCK_READY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static LOCK_WAITS: [core::sync::atomic::AtomicUsize; 40] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; 40];

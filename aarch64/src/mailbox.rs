@@ -8,7 +8,7 @@ use crate::io::Mmio;
 use crate::vm;
 use port::Result;
 use port::fdt::DeviceTree;
-use port::mcslock::Lock;
+use port::lock::Lock;
 use port::mem::{PAGE_SIZE_4K, PhysRange};
 use port::screen::Geometry;
 
