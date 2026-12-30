@@ -137,8 +137,8 @@ pub use stop::{
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};
 pub use user::{
-    ERR_BADUSER, ERR_SHARED, Maker, NOBODY, USER_LEN, User, become_user, host_owner, is_host_owner,
-    owner_of, places, set_host_owner, user,
+    ERR_BADUSER, ERR_SHARED, Maker, NOBODY, USER_LEN, User, become_user, group_to_interrupt,
+    host_owner, is_host_owner, owner_of, places, set_host_owner, user,
 };
 
 include!("../../../lib/syscalls.rs");

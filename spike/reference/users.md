@@ -379,7 +379,7 @@ Their files are `none`'s, and the home is `/usr/none`. Once `none` is nobody, th
 | T5 | The mount device sends the user | T1, T4 |
 | T6 | `lib/fileserver`: the checks, by the cases of `permissions.md` | |
 | T7 | `diskfs`: `/adm/users`, `-a`, files from one user to another; the owner no longer changed by a wstat | T6 |
-| T8 | `ramfs`, `wsys`, `acme` | T5, T6 |
+| T8 | `ramfs`, `wsys`, `acme`. A window's `consctl` takes any pid, and `wsys` sends its `interrupt` and `hangup` there as the host's owner: it must take only processes of the user who writes. How many segments one user's windows may take | T5, T6 |
 | T9 | `login`, `none`, `passwd`, `newuser`, `/lib/namespace`; `chgrp` | T5, T7 |
 | T10 | `init`: the host's owner, `/adm`, `/srv/disk`, the end of a login; the card's files; the board's card | T9 |
 | T11 | Pages, a review of the whole as an attacker, the board | all |

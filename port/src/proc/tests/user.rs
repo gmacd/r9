@@ -247,7 +247,7 @@ fn a_new_user_waits_for_the_next_program() {
     reset_for_test();
 }
 
-/// An open file is worth no more in the hands of another user, and says so of one that has ended.
+/// An open file is worth no more in the hands of another user.
 #[test]
 fn a_file_asks_again_at_each_use() {
     let _lock = lock_for_test();
@@ -295,5 +295,90 @@ fn a_note_to_a_group_goes_to_ones_own() {
     switch_to(host);
     assert_eq!(note::post_group(ann, &note), Ok(()));
     assert_eq!([ann, anns, bobs].map(has_note), [true; 3]);
+    reset_for_test();
+}
+
+/// The interrupt key goes to the groups of one's own processes and to nobody else's.
+#[test]
+fn the_interrupt_key_goes_to_ones_own() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let [host, ann, anns, bob] = ["r9", "ann", "ann", "bob"].map(process_of);
+    let may = || [host, ann, anns, bob].map(|pid| group_to_interrupt(pid) != Err(ERR_PERM));
+    switch_to(ann);
+    assert_eq!(may(), [false, true, true, false]);
+    switch_to(host);
+    assert_eq!(may(), [true; 4]);
+    become_user(user("ann")).expect("the owner may");
+    assert_eq!(may(), [true, true, true, false]);
+    switch_to(ann);
+    assert_eq!(group_to_interrupt(host), Err(ERR_PERM));
+    assert_eq!(group_to_interrupt(9999), Err(ERR_GONE));
+    let ns = crate::namespace::boot().expect("there is memory");
+    let console = crate::namespace::lookup(&ns, b"#c/consctl", true).expect("it is there");
+    let console = crate::dev::open(console, OWRITE).expect("it opens");
+    let write = |text: &str| crate::dev::write(&console, 0, text.as_bytes());
+    assert_eq!(write(&std::format!("notegroup {bob}")), Err(ERR_PERM));
+    assert!(write(&std::format!("notegroup {anns}")).is_ok());
+    reset_for_test();
+}
+
+/// A child that is forked after the change is closed too, also when its parent runs another program,
+/// and one from before is still the host's owner's.
+#[test]
+fn a_child_is_closed_as_its_parent_was() {
+    const OWN: u64 = RFFDG | RFNAMEG | RFENVG;
+    let _lock = lock_for_test();
+    reset_for_test();
+    let [ann, login] = ["ann", "r9"].map(process_of);
+    let before = rfork(RFPROC | OWN, 1).expect("there is room") as Pid;
+    become_user(user("ann")).expect("the owner may");
+    let after = rfork(RFPROC, 1).expect("there is room") as Pid;
+    exec(login);
+    switch_to(ann);
+    let may = |pid| open(pid, "mem", OREAD).is_ok();
+    assert_eq!([login, before, after].map(may), [true, false, false]);
+    exec(after);
+    assert!(may(after));
+    reset_for_test();
+}
+
+/// A process that is gone says so to everybody.
+#[test]
+fn a_process_that_is_gone_says_so() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let [host, ann, none] = ["r9", "ann", "none"].map(process_of);
+    let gone = process_of("ann");
+    switch_to(ann);
+    let file = open(gone, "noteid", OREAD).expect("it is her own");
+    end_for_test(gone);
+    for caller in [host, ann, none] {
+        switch_to(caller);
+        assert_eq!(crate::dev::read(&file, 0, &mut [0; 8]), Err(ERR_GONE));
+        assert_eq!(open(gone, "noteid", OREAD).err(), Some(ERR_GONE));
+    }
+    reset_for_test();
+}
+
+/// Others see in the list of crashes only what ended of their own.
+#[test]
+fn a_crash_is_its_users() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    crash::clear();
+    let callers = ["r9", "ann", "bob", "none", "none"].map(process_of);
+    for pid in callers {
+        switch_to(pid);
+        crash::record(DeathReason::new(), crate::arch::Links { pc: 0, lr: 0, fp: 0 });
+    }
+    become_user(user(NOBODY)).expect("all may");
+    crash::record(DeathReason::new(), crate::arch::Links { pc: 0, lr: 0, fp: 0 });
+    let seen = callers.map(|pid| {
+        switch_to(pid);
+        crash::all().expect("there is memory").len()
+    });
+    assert_eq!(seen, [6, 1, 1, 1, 0]);
+    crash::clear();
     reset_for_test();
 }

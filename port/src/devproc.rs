@@ -83,7 +83,7 @@
 //!
 //! What a read needs is copied out of the process table, and formatted after
 //! its lock is released.  Each read is of one moment.  One read of 4 KiB of the
-//! root is an exact snapshot, all processes in one hold of the lock.  A listing
+//! root has all processes of one hold of the lock, and then looks for the user of each.  A listing
 //! read in pieces is by table slot, so when processes come or go between two
 //! reads an entry may be missed or given twice, and a status read in pieces can
 //! mix two moments.
@@ -550,7 +550,7 @@ impl Dev for Processes {
     /// user and the host's owner all else.
     fn perm(&self, qid: Qid) -> crate::Result<u32> {
         let (pid, file) = file_at(qid);
-        if pid != 0 {
+        if pid != 0 && file != File::Dir {
             proc::info(pid)?;
         }
         Ok(match file {

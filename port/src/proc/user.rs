@@ -135,6 +135,22 @@ pub fn owner_of(pid: Pid) -> Option<Maker> {
     })
 }
 
+/// The note group of the process `pid`, for the running one to have the interrupt key send its note
+/// there.  Fails with [`ERR_PERM`] for a kernel process, which is in none, and for one that the
+/// running process may not control and that isn't itself.
+pub fn group_to_interrupt(pid: Pid) -> crate::Result<usize> {
+    with_table(|table| {
+        let is_it = |proc: &Proc| proc.is_live() && proc.pid == pid;
+        let idx = table.procs.iter().position(is_it).ok_or(ERR_GONE)?;
+        let own = up().and_then(|me| table.slot_of(me));
+        let may = own.is_none_or(|own| own == idx || may_control(table, own, idx));
+        match table.procs[idx].note_group {
+            0 => Err(ERR_PERM),
+            group => may.then_some(group).ok_or(ERR_PERM),
+        }
+    })
+}
+
 /// Whether the process in the slot `sender` may control the one in the slot `idx`.
 pub(super) fn may_control(table: &Table, sender: usize, idx: usize) -> bool {
     let Some(sender) = Maker::of(table, sender) else { return true };

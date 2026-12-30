@@ -221,7 +221,7 @@ pub(super) fn tell(table: &mut Table, idx: usize, result: crate::Result<()>) {
 }
 
 /// Forget all that debuggers want of the running process in the slot `idx`, which gets another
-/// user, and tell the one that waits for it that this is no longer theirs.
+/// user, and end a wait for it with [`ERR_PERM`], for the host's owner too, who may begin again.
 pub(super) fn forget(table: &mut Table, idx: usize) {
     let stops = &mut table.procs[idx].stops;
     stops.take_back();
