@@ -35,7 +35,7 @@ SECTIONS {
 	}
 	PROVIDE(rodata_pa = LOADADDR(.rodata));
 
-	/* Room for the names of the functions, which xtask puts here once they are known */
+	/* Room for the names of the functions and the lines of their calls, which xtask puts here once they are known */
 	.r9.names : ALIGN(4096) {
 		BYTE(0)
 		. += 393216;

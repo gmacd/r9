@@ -1,5 +1,5 @@
 //! The table of the names of a program's functions, and of where each of its calls is in the
-//! source. This is the one place that says how it is made: `xtask` writes it by the constants
+//! source.  This is the one place that says how it is made: `xtask` writes it by the constants
 //! here, and [`Names`] reads it.
 //!
 //! It is the section [`SECTION`] of the program's ELF file, which no segment holds, so a process
@@ -152,7 +152,7 @@ impl<'a> Names<'a> {
         let entries = part(16, ENTRY_LEN)?.as_chunks().0;
         let names = texts(part(20, 1)?)?;
         let blocks = part(24, BLOCK_LEN)?.as_chunks().0;
-        let files = texts(part(28, 1)?)?;
+        let files = texts(part(28, 1)?).filter(|files| are_whole(files))?;
         let rows = part(32, 1)?;
         if !rest.is_empty() {
             return None;
@@ -283,6 +283,12 @@ fn texts(bytes: &[u8]) -> Option<&str> {
     let texts = core::str::from_utf8(bytes).ok()?;
     let is_plain = !texts.chars().any(|c| c.is_control() && c != '\0');
     is_plain.then_some(texts)
+}
+
+/// Whether each of `texts` has something and a 0 after it.
+fn are_whole(texts: &str) -> bool {
+    let is_each = |texts: &str| texts.split('\0').all(|text| !text.is_empty());
+    texts.is_empty() || texts.strip_suffix('\0').is_some_and(is_each)
 }
 
 /// The address and the place that `block` has.

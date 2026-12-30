@@ -98,7 +98,10 @@ A program that
 .I db
 starts has the same standard input.
 .br
-When the program executes another one, the names are still those of the first.
+When the program executes another one, there are no names or places any more.
+Start
+.I db
+again with its number to have those of the new one.
 .br
 A process that had crashed before has no names here;
 .IR stack (1)

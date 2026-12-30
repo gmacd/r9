@@ -1,9 +1,9 @@
 //! The kernel's own stack, as a panic prints it: the names of the functions that were called to
-//! get there, the newest first.
+//! get there, the newest first, and the file and line of each call.
 //!
 //! Each function of the kernel that calls another has a frame record, two words that x29 points to:
 //! the caller's x29 and the return address.  An x29 of 0 ends the chain.  `cargo xtask dist` checks
-//! that, and puts the table of names, whose format `lib/debug` has, behind the constants of the
+//! that, and puts the table of names and lines, whose format `lib/debug` has, behind the constants of the
 //! kernel.  A function that calls nothing has no record, so if it faults, its caller is only in x30,
 //! and is printed as `perhaps`.
 //!

@@ -14,7 +14,8 @@ the number, the program and the reason, and then a line for each function that i
 newest first.
 Behind a function that has called another comes the place of that call, as
 .LR user/ls/src/main.rs:41 ,
-if it is in the source of r9.
+if it is in the source of r9 and the compiler tells it.
+When a small function was made a part of its caller, that is the place in the caller.
 .PP
 The names and the places come from the file of the program, and only from the very one that ran.
 When that can't be had there are addresses in their place, with the reason.

@@ -110,7 +110,7 @@ impl<'a, W: Write + ?Sized, F: FnMut(u64) -> bool> Lines<'a, W, F> {
         let function = known.and_then(|known| self.names?.find(known));
         write!(self.out, "    {}{note}", Place { address, function })?;
         if let Some(Line { file, line }) = place {
-            write!(self.out, " {}:{line}", Clean(file))?;
+            write!(self.out, " {}:{line}", Cut(file))?;
         }
         writeln!(self.out)
     }
@@ -131,9 +131,18 @@ impl<'a> Place<'a> {
 impl fmt::Display for Place<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Some(function) = self.function else { return write!(f, "{:#x}", self.address) };
-        let name = &function.name[..function.name.floor_char_boundary(NAME_MAX)];
-        let cut = if name.len() < function.name.len() { "..." } else { "" };
-        write!(f, "{}{cut}+{:#x}", Clean(name), self.address - function.start)
+        write!(f, "{}+{:#x}", Cut(function.name), self.address - function.start)
+    }
+}
+
+/// A name or a path from a table, of which at most [`NAME_MAX`] bytes are written.
+struct Cut<'a>(&'a str);
+
+impl fmt::Display for Cut<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = &self.0[..self.0.floor_char_boundary(NAME_MAX)];
+        let cut = if text.len() < self.0.len() { "..." } else { "" };
+        write!(f, "{}{cut}", Clean(text))
     }
 }
 

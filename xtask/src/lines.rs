@@ -1,8 +1,10 @@
 //! Where the calls of a program are in the source, for the [table](debug::names) that it carries.
 //!
 //! The compiler puts small functions into those that call them, and most of these are of Rust's
-//! library.  Its own place for a call is then a line of the library, which says little.  So a call
-//! has the innermost place that is in this tree, and none when the whole function isn't.
+//! library.  Its own place for a call is then a line of the library, which says little, and that of
+//! a small function of ours is in another one than the stack names.  So a call has the outermost
+//! place that is in this tree.  It has none when the whole function isn't, or when the compiler
+//! gives no line.
 
 use crate::Result;
 use addr2line::Context;
@@ -52,22 +54,23 @@ pub fn calls(elf: &[u8], tree: &Path) -> Result<Vec<Call>> {
     Ok(calls)
 }
 
-/// The innermost place of the instruction at `address` in a file below `tree`.
+/// The outermost place of the instruction at `address` in a file below `tree`.
 fn place(
     context: &Context<EndianSlice<LittleEndian>>,
     address: u64,
     tree: &Path,
 ) -> Result<Option<Place>> {
+    let mut found = None;
     let mut frames = context.find_frames(address).skip_all_loads()?;
     while let Some(frame) = frames.next()? {
         let Some(location) = frame.location else { continue };
         if let (Some(file), Some(line)) = (location.file, location.line)
             && let Some(file) = below(tree, Path::new(file))
         {
-            return Ok(Some((file, line)));
+            found = Some((file, line));
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// The path of `file` from `tree` on, if it is below that.
@@ -180,7 +183,7 @@ mod tests {
         Call { address, place: Some((file.into(), line)) }
     }
 
-    /// What is written is read again, near and far, forwards and backwards, over the ends of blocks.
+    /// What is written is read again, near and far, forwards and back, over the ends of blocks.
     #[test]
     fn each_call_has_its_place_again() {
         let mut calls = vec![Call { address: 0x1_0000, place: None }];
