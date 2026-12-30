@@ -131,8 +131,8 @@ impl Stream {
                 *at = 0;
                 file.read(&mut to[got..]).inspect(|len| got += len)
             } else {
-                buffer.clear();
-                buffer.extend_from_slice(&[0; BUFFER]);
+                let old = buffer.len();
+                buffer.extend_from_slice(&[0; BUFFER][old..]);
                 let read = file.read(buffer);
                 buffer.truncate(*read.as_ref().unwrap_or(&0));
                 *at = 0;
