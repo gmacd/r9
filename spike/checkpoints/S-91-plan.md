@@ -79,8 +79,45 @@ Proposed: `diskfs` writes it only if the one that is there is older than the las
 ## Not proposed now
 
 - **Delayed writes.** Plan 9's servers answer before the data is on the disk, and lose up to 10 to 30 s of work. `powertest` promises that what was said to be saved is there.
-- **Read-ahead and larger requests.** With the cache a file is read at nearly the 6.4 MB/s that the card gives in pieces of 4096 bytes. To go beyond that, `devsd` must take larger pieces and `diskfs` ask for several blocks at once. The bus is run at 25 MHz, so 12.5 MB/s is the limit until that changes too. To be looked at once the board has shown step 1.
+- **Read-ahead and larger requests.** With the cache a file is read at nearly the 6.4 MB/s that the card gives in pieces of 4096 bytes. The section below says what more would take. To be chosen once the board has shown step 1.
 - **Messages of 8192 bytes and the header**, as Plan 9 has. Ours hold 8168 bytes of data, so reads drift across the blocks; with the cache that costs nothing at the card.
+
+## Larger requests and the bus: what they would take
+
+For the choice after the board has shown step 1. No code yet.
+
+**Where the time of a request goes.** The board read 8 MiB past the file system in 1.31 s, which is 0.64 ms for each request of 4096 bytes. On four lines at 25 MHz the data with its checksums takes 0.33 ms of that. The other 0.31 ms are the command, the card's own delay, the copying through the controller's port, the interrupts and the system call. That split is computed, not measured, and part of the 0.31 ms grows with the length, so the figures below are the best case:
+
+| bytes in a request | at 25 MHz | at 50 MHz |
+|---|---|---|
+| 4096, as now | 6.4 MB/s, measured | 8.7 |
+| 8192 | 8.4 | 12.8 |
+| 16 KB | 10.0 | 16.8 |
+| 32 KB | 11.0 | 20.0 |
+| 64 KB | 11.6 | 22.0 |
+
+At 25 MHz the bus itself ends at 12.3 MB/s. So 16 KB gets most of what larger requests can give, and only the clock gives more. For the 235 blocks of the 958 KB: 0.15 s now by this count, 0.10 s in pieces of 16 KB, 0.06 s with 50 MHz too. For `ed`, 61 blocks: 0.04, 0.03 and 0.02 s, before what the processor does.
+
+**What limits a request today**, from the card up:
+
+| Where | The limit | What a larger one takes |
+|---|---|---|
+| the SD driver | none of its own: it reads any number of blocks with one command (`Geometry::check` stops it at `PIECE`) | nothing; one transfer holds the card for longer, 1.3 ms for 16 KB |
+| the virtio driver | one page for each request, checked when it is built | a list of pages for each request, or it goes on in pages |
+| `devsd` | `PIECE`, 4096 bytes, and a buffer of that size for each disk's writers | the limit given by each driver. The buffer serves only parts of sectors, so it need not grow |
+| a system call | `IOUNIT`, 8192 bytes, through a buffer from the heap | 16 KB or more for every read and write, or for disks only. The largest part, as pipes, `devmnt` and the message size go by it |
+| `diskfs` | asks for one block at a time (`Device::read`) | a read of several blocks in `Device`; to find how many of a file's blocks lie one after another; places in the cache for all of them |
+| a 9P message | 8168 bytes of data | nothing, if `diskfs` reads ahead by itself |
+
+**Three sizes of step, each on top of the one before:**
+
+1. *8192 bytes, within the limits of a call.* `PIECE` for the SD driver and the read of two blocks in `diskfs`. Small. For a file up to 8.4 MB/s in place of 6.4, a third more.
+2. *16 KB or more, with read-ahead in `diskfs`.* Also `IOUNIT` for disks. `diskfs` must see that a file is read from one end to the other, or it reads for nothing; with one process, a client waits while it does. Up to 10 MB/s, half more than now.
+3. *50 MHz.* By itself up to 8.7 MB/s, with step 2 up to 16.8. The card is asked with CMD6 whether it can, and is told to switch, and the controller is set for high speed. `reference/sd.md` doesn't cover this yet, so it comes first. It must fall back to 25 MHz for a card that can't, and needs the board, as QEMU has no timing that could go wrong.
+
+**Writes gain nothing from the first two.** `diskfs` writes one block at a time so that a loss of power leaves the old or the new, and a save writes blocks that aren't neighbours. The card's time to program, about 4 ms, is what counts there; steps 2 and 3 of this plan are what lowers their number.
+
+**Recommended:** none before the board's figures for step 1. If `ed` starts in under 0.1 s and a save takes under 0.2 s, both aims are met, and what is left is the reading of large files. For that 50 MHz comes first: it gains as much as 8 KB requests do, it helps every program that reads the disk, and it changes only the driver.
 
 ## How it is checked
 
