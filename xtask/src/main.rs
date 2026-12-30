@@ -23,6 +23,8 @@ mod expect;
 mod fat;
 mod frames;
 mod gdb;
+mod programs;
+mod records;
 mod serve;
 mod stopcheck;
 mod terminal;
@@ -636,7 +638,8 @@ const USER_TARGET: &str = "aarch64-unknown-none";
 
 /// Builds the user workspace for aarch64 and packs every program in
 /// `user/` as `bin/<name>`, and the files under `user/archive` by their
-/// paths there, into the boot image at `target/user/boot.img`, which the kernel embeds.  The other
+/// paths there, into the boot image at `target/user/boot.img`, which the kernel embeds.  The
+/// programs are packed as [`programs::ship`] makes them, and stay whole in `user/target`.  The other
 /// arches embed nothing, so their builds skip this.  The copy happens
 /// only when the bytes change, so a rebuild that produces the same image
 /// does not make the kernel rebuild for want of a newer file.  The link
@@ -672,16 +675,10 @@ fn build_user(
     names.retain(|name| name != "doom" || game.is_some());
     names.sort();
 
-    let mut files: Vec<ArchiveFile> = Vec::new();
-    for name in &names {
-        let data = fs::read(workspace().join(format!(
-            "user/target/{}/{}/{}",
-            USER_TARGET,
-            profile.dir(),
-            name
-        )))?;
-        files.push((format!("bin/{name}"), data));
-    }
+    let built = workspace().join(format!("user/target/{USER_TARGET}/{}", profile.dir()));
+    let shipped = programs::ship(&built, &names, &workspace().join("target/user/bin"), verbose)?;
+    let paths = names.iter().map(|name| format!("bin/{name}"));
+    let mut files: Vec<ArchiveFile> = paths.zip(shipped).collect();
     add_tree(&workspace().join("user/archive"), "", &mut files)?;
     if let Some((name, data)) = game {
         files.push((format!("lib/{name}"), data));
@@ -759,7 +756,7 @@ fn write_tree(dir: &Path, files: &[ArchiveFile]) -> Result<()> {
 const DOOM_MANIFEST: &str = "user/doom/Cargo.toml";
 
 /// Builds the programs of the workspace of `manifest` into `user/target`, with Doom's C if its
-/// directory is given.
+/// directory is given.  They have frame pointers, as [`records`] checks, and their symbols.
 fn build_programs(
     manifest: &str,
     profile: Profile,
@@ -773,7 +770,8 @@ fn build_programs(
     cmd.arg("--target").arg(USER_TARGET);
     cmd.arg("-Z").arg("build-std=core,alloc");
     cmd.arg("--config").arg(format!(
-        "build.rustflags='-Clink-args=-T{}/user/lib/user.ld -Clink-args=-zmax-page-size=4096'",
+        "build.rustflags='-Clink-args=-T{}/user/lib/user.ld -Clink-args=-zmax-page-size=4096 \
+         -Cforce-frame-pointers=yes'",
         workspace().display()
     ));
     if profile == Profile::Release {
