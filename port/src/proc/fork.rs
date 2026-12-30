@@ -17,6 +17,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         let stack = kstack_alloc().expect("kproc: out of kernel stacks");
         let pid = table.next_pid;
         table.next_pid += 1;
+        let owner = table.owner;
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
@@ -34,6 +35,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.dying = false;
         proc.notes = None;
         proc.note_group = 0;
+        proc.user = owner;
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
@@ -61,7 +63,7 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
 /// process is queued, so it holds its descriptors when it first runs; a process made
 /// without one holds none.  The process starts at `/` as its current directory and
 /// with a fresh boot name space, an empty environment and a note group of its
-/// own.  The process is ready to run as soon as this returns.
+/// own.  It belongs to the host's owner.  The process is ready to run as soon as this returns.
 ///
 /// Only a kernel process calls this.  This CPU has the space of `loaded` loaded from filling
 /// it, and unloads it before the process is queued, since that may run and end on another CPU,
@@ -78,7 +80,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         let stack = kstack_alloc().expect("uproc: out of kernel stacks");
         let pid = table.next_pid;
         table.next_pid += 1;
-        let note_group = table.new_note_group();
+        let (note_group, user) = (table.new_note_group(), table.owner);
 
         let proc = &mut table.procs[idx];
         proc.pid = pid;
@@ -101,6 +103,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         proc.dying = false;
         proc.notes = Some(notes);
         proc.note_group = note_group;
+        proc.user = user;
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;
@@ -234,7 +237,7 @@ fn fork_aspace(from: AddrSpace, text: Option<&Hold>) -> Option<AddrSpace> {
 /// them, since a drop may close Chans.  The child shares the caller's current
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
 /// own.  It shares the text the caller runs, with the file that came from, and the memory it
-/// has attached, at the same addresses.
+/// has attached, at the same addresses, and belongs to the same user.
 /// It has the caller's name, arguments and program until it execs.  It has the
 /// caller's note handler, stops after an exec if the caller would,
 /// and at its first system call if the caller is traced, and is in its note group
@@ -286,7 +289,7 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         };
         let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
         let (name, args, program) = (parent.name, parent.args, parent.program);
-        let mut note_group = parent.note_group;
+        let (mut note_group, user) = (parent.note_group, parent.user);
         let stops = parent.stops.inherited();
         if let (Some(child), Some(parent)) = (&mut child_notes, &parent.notes) {
             child.inherit(parent);
@@ -312,6 +315,7 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.dying = false;
         proc.notes = child_notes.take();
         proc.note_group = note_group;
+        proc.user = user;
         proc.reason = DeathReason::new();
         proc.wait_rendez = crate::sleep::Rendez::new();
         proc.timeout = None;

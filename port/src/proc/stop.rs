@@ -115,6 +115,11 @@ impl Stops {
         told: None,
     };
 
+    /// Stop after an exec no more.
+    pub(super) fn pass_execs(&mut self) {
+        self.hangs = false;
+    }
+
     /// Those of a child of a fork.
     pub(super) fn inherited(&self) -> Stops {
         let trace = if self.trace == Trace::No { Trace::No } else { Trace::ToEntry };
@@ -992,6 +997,19 @@ mod tests {
         });
         assert_eq!(start_and_wait(target), Err(ERR_INTERRUPTED));
         assert_eq!((start(target), state(target)), (Ok(()), State::Ready));
+    }
+
+    /// The program of a new user doesn't stop for the debugger of the last.
+    #[test]
+    fn a_change_of_user_ends_the_stop_after_an_exec() {
+        let _lock = lock_for_test();
+        reset_for_test();
+        drop(run_for_test("a"));
+        let me = up().expect("it runs");
+        set_hang(me, true).expect("it lives");
+        become_user(User::new(b"ann").expect("a name")).expect("the owner may");
+        assert!(!with_proc(me, |proc| proc.stops.hangs));
+        reset_for_test();
     }
 
     /// A process that hangs stops once for each program, and one that has no frame yet does not

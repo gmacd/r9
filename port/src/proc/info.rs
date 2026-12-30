@@ -117,6 +117,7 @@ pub struct Info {
     pub parent: Pid,
     pub state: State,
     pub times: Times,
+    pub user: User,
     name: [u8; NAME_LEN],
 }
 
@@ -154,6 +155,7 @@ pub fn info(pid: Pid) -> crate::Result<Info> {
             parent: proc.parent,
             state: proc.state,
             times: proc.times,
+            user: proc.user,
             name: proc.name,
         };
         if proc.state != State::Broken {

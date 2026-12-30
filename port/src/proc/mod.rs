@@ -111,6 +111,7 @@ mod sched;
 mod stop;
 pub mod text;
 mod times;
+mod user;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
 pub use broken::{BROKEN_DEFAULT, BROKEN_MAX, broken_limit, own_page, set_broken_limit, with_room};
@@ -135,6 +136,9 @@ pub use stop::{
 };
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};
+pub use user::{
+    ERR_BADUSER, ERR_SHARED, NOBODY, USER_LEN, User, become_user, host_owner, set_host_owner,
+};
 
 include!("../../../lib/syscalls.rs");
 
@@ -343,6 +347,8 @@ pub(crate) struct Proc {
     /// The number of the group of processes that get a note together, or 0 for a
     /// kernel process.
     note_group: usize,
+    /// Whom it belongs to.
+    user: User,
     /// The reason this process died, held in its slot from then on until its parent collects
     /// it with [`wait`].
     reason: DeathReason,
@@ -439,6 +445,7 @@ impl Proc {
             stops: stop::Stops::NONE,
             notes: None,
             note_group: 0,
+            user: User::FIRST,
             reason: DeathReason::new(),
             wait_rendez: crate::sleep::Rendez::new(),
             timeout: None,
@@ -526,6 +533,9 @@ impl SleepPoint {
 pub(crate) struct Table {
     next_pid: Pid,
     next_note_group: usize,
+    /// The host's owner, and whether [`set_host_owner`] has named them.
+    owner: User,
+    has_owner: bool,
     pub(crate) procs: [Proc; NPROC],
     pub(crate) runq: sched::RunQueue,
     /// Whether each CPU found the run queue empty when it last looked, and has not been called
@@ -545,6 +555,8 @@ impl Table {
         Table {
             next_pid: 1,
             next_note_group: 1,
+            owner: User::FIRST,
+            has_owner: false,
             procs: [const { Proc::new() }; NPROC],
             runq: sched::RunQueue::new(),
             is_idle: [false; MAX_CPUS],

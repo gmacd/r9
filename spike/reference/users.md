@@ -274,7 +274,7 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
 - `Proc` has a user, which `rfork` copies and `exec` keeps. A Broken process keeps it too.
 - `/dev/user` reads it. Anybody may write `none`. **The host's owner may write any name.** Neither can be undone. The writer's own process changes and no other.
 - **The user who counts is the writer's at the write**, not the one who opened the file. The same holds for `/dev/hostowner`.
-- The write fails while the process shares its memory (M18) or its descriptor table with another. The look and the change are one hold of the process table, so that no fork comes between.
+- The write fails while the process shares its descriptor table, its name space or its environment with another. Otherwise one that became `none` could bind over the owner's `/bin`. The look and the change are one hold of the process table, so that no fork comes between.
 - It gives the process a new note group, and clears `hang`.
 - It drops nothing else: **open files, mounts, the environment and memory of `#g` stay**. So by itself it protects from nothing; `login` and `none` do the rest (7.6).
 - `/dev/hostowner` reads the owner. It can be written once, by the owner, and `init` always does, if only with the same name. All processes of the old owner get the new name.
@@ -282,6 +282,7 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
   lets people in from the network; it can come then without a change to the rest.
 
 **Files of devices**
+- `device-files.md` has each file of each device, and counts where it differs from the table below.
 - One function checks a file's owner and mode. It is called where a Chan is opened, created or removed, and not in each device, so that a new device can't forget it. Each device says who owns a file, and has no default for it.
 
 | Files | Owner | Mode |
