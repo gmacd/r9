@@ -18,6 +18,7 @@ mod deviceutil;
 mod display;
 mod ecam;
 mod emmc;
+mod ethernet;
 mod fatal;
 mod fp;
 mod gic;
@@ -192,6 +193,7 @@ extern "C" fn boot_main(dtb_va: usize) -> ! {
     }
     timer::selftest();
     screen::init(&dt);
+    ethernet::stop(&dt, rp1.as_mut());
     let usb_controllers = usb::init(&dt, rp1.as_mut());
     if let Some(rp1) = rp1
         && let Err(msg) = rp1::init(&dt, rp1)

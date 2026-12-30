@@ -6,9 +6,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use libr9::screen::{Flipped, PIXEL_LEN, Pixels, RESIZED, Screen, open_window};
-use libr9::{Dir, File, Forked, ORDWR, OREAD};
+use libr9::{Dir, Error, File, Forked, ORDWR, OREAD};
 
-use super::harness::{capture, expect, read_file, write_file};
+use super::harness::{capture, expect, read_file, try_read_file, try_write_file, write_file};
 use super::interrupt::wait_asleep;
 use super::menus;
 
@@ -118,7 +118,7 @@ pub fn check(screen: &Screen) {
     screen.expect_all(&[(122, 132, BACKGROUND), (345, 70, BACKGROUND)]);
     expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
     check_deleted();
-    expect(names("#g") == segments, "a window's segment stays");
+    expect(wait_quietly(|| names("#g") == segments), "a window's segment stays");
     check_input();
     check_text(&screen);
     check_selected(&screen);
@@ -421,7 +421,8 @@ fn check_resize(screen: &Shown) {
     sleeper.expect_all("r");
     end(&[sleeper]);
 
-    let segments = names("#g");
+    let has_no_memory = || wait_quietly(|| names("#g").is_empty());
+    expect(has_no_memory(), "the memory of a window that is gone stays");
     for is_far in [false, true] {
         let drawer = libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG);
         if let Ok(Forked::Child) = drawer {
@@ -450,7 +451,7 @@ fn check_resize(screen: &Shown) {
         write_file(&format!("/proc/{drawer}/ctl"), b"kill");
         expect(libr9::wait().is_ok(), "the program that draws is lost");
         screen.expect_all(&[(20, 219, BACKGROUND), (319, 219, BACKGROUND)]);
-        expect(names("#g") == segments, "the memory of a window with many sizes stays");
+        expect(has_no_memory(), "the memory of a window with many sizes stays");
     }
 }
 
@@ -542,24 +543,49 @@ fn check_flood(screen: &Shown) {
 
 /// Write `message` to `file` of the window whose `wctl` starts with `place`.
 fn tell(place: &str, file: &str, message: &str) {
-    with_file(place, file, |path| write_file(path, message.as_bytes()));
+    with_file(place, file, |path| try_write_file(path, message.as_bytes()));
 }
 
 /// What `file` of that window says.
 fn ask(place: &str, file: &str) -> Vec<u8> {
-    with_file(place, file, read_file)
+    with_file(place, file, try_read_file)
 }
 
-fn with_file<T>(place: &str, file: &str, with: impl Fn(&str) -> T) -> T {
+/// Do `with` to `file` of the window whose `wctl` starts with `place`.  One that was in the same place
+/// may still be there, as a window goes only some time after its program has ended, so this waits
+/// until there is one alone.
+fn with_file<T>(place: &str, file: &str, with: impl Fn(&str) -> Result<T, Error>) -> T {
     let server = File::open("/srv/wsys", ORDWR);
     let mounted = server.and_then(|s| libr9::path_mount(&s, "/mnt", libr9::MREPL, None));
     expect(mounted.is_ok(), "no mount of /srv/wsys");
-    let is_its =
-        |number: &String| read_file(&format!("/mnt/{number}/wctl")).starts_with(place.as_bytes());
-    let number = names("/mnt").into_iter().find(is_its).unwrap_or_default();
-    let done = with(&format!("/mnt/{number}/{file}"));
+    let is_gone = |err: &Error| err.is_not_found() || *err == "window is gone";
+    let is_its = |number: &String| {
+        if number.parse::<u32>().is_err() {
+            return false;
+        }
+        let path = format!("/mnt/{number}/wctl");
+        match try_read_file(&path) {
+            Ok(wctl) => wctl.starts_with(place.as_bytes()),
+            Err(err) if is_gone(&err) => false,
+            Err(err) => libr9::fail(&path, err),
+        }
+    };
+    let end = libr9::nsec() + PATIENCE_MS * 1_000_000;
+    let done = loop {
+        let its: Vec<String> = names("/mnt").into_iter().filter(is_its).collect();
+        if let [number] = &its[..] {
+            let done = with(&format!("/mnt/{number}/{file}"));
+            if !done.as_ref().is_err_and(is_gone) {
+                break done;
+            }
+        }
+        if libr9::nsec() > end {
+            break Err("not one window alone".into());
+        }
+        libr9::sleep(1);
+    };
     expect(libr9::path_unmount(None, "/mnt").is_ok(), "no unmount");
-    done
+    done.unwrap_or_else(|err| libr9::fail(&format!("{place}{file}"), err))
 }
 
 /// Start a child that has `window` run `command`, with `/dev/null` as its descriptor `null`,

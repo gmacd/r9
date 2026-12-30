@@ -2,9 +2,14 @@
 !!given up
 !!is not served to programs
 !!doesn't halt for the end
+!!ethernet: can't be stopped
 main9: started
 gic: self-test ok
 timer: self-test ok
+!serror
+ethernet: clk_eth o
+!serror
+ethernet: firmware left id 0x
 !can't be used
 !serror
 usb: 0: firmware left: dcbaap 0x
@@ -126,6 +131,7 @@ dd: ok
 comm, join and split: ok
 chmod, time and cal: ok
 diff: ok
+awk: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok

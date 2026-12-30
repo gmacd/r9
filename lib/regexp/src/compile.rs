@@ -22,7 +22,7 @@ pub enum Op {
     /// Take any character, or any but newline.
     Any { newline: bool },
     /// Take a character that is in the ranges `from..to` of the program, or one that
-    /// is not and is no newline.
+    /// is not and is no newline, unless the text is one line.
     Class { from: u32, to: u32, negated: bool },
     /// Go on only at the start of a line.
     Start,
@@ -53,6 +53,8 @@ pub struct Program {
     /// The slots of a match in use.
     pub slots: usize,
     pub fold: bool,
+    /// Whether a newline ends no line.
+    pub is_one_line: bool,
     /// Whether it goes from the end of the text to the start.
     pub is_backward: bool,
 }
@@ -140,7 +142,7 @@ impl Builder {
                     continue;
                 }
                 Some('|') => {
-                    let part = self.close(&mut level).ok_or(Error::EmptyAlternative)?;
+                    let part = self.alternative(&mut level, Error::EmptyAlternative)?;
                     self.fork(&mut level.alternatives, part)?;
                     continue;
                 }
@@ -156,7 +158,7 @@ impl Builder {
                 Some(')') => {
                     let around = outer.pop().ok_or(Error::UnmatchedClose)?;
                     let mut inner = core::mem::replace(&mut level, around);
-                    let last = self.close(&mut inner).ok_or(Error::EmptyAlternative)?;
+                    let last = self.alternative(&mut inner, Error::EmptyAlternative)?;
                     let part = self.join(inner.alternatives, last);
                     let part = self.save(part, inner.group)?;
                     self.operand(&mut level, part);
@@ -164,7 +166,7 @@ impl Builder {
                 }
                 Some('[') => self.class(&mut rest)?,
                 Some(']') => return Err(Error::UnmatchedCloseBracket),
-                Some('.') => Op::Any { newline: self.options.dot_newline },
+                Some('.') => Op::Any { newline: self.options.dot_newline || self.options.one_line },
                 Some('^') => Op::Start,
                 Some('$') => Op::End,
                 Some('\\') => self.rune(escaped(&mut rest)?),
@@ -181,7 +183,7 @@ impl Builder {
         } else {
             Error::EmptyPattern
         };
-        let last = self.close(&mut level).ok_or(empty)?;
+        let last = self.alternative(&mut level, empty)?;
         let part = self.join(level.alternatives, last);
         self.pattern(part)
     }
@@ -213,6 +215,7 @@ impl Builder {
             start: forks.first,
             slots: 2 * (self.groups.min(MAX_GROUPS) + 1),
             fold: self.options.fold_case,
+            is_one_line: self.options.one_line,
             is_backward: self.is_backward,
         };
         let machine = Machine::new(&program)?;
@@ -274,6 +277,16 @@ impl Builder {
     fn close(&mut self, level: &mut Level) -> Option<Part> {
         self.settle(level);
         level.sequence.take()
+    }
+
+    /// End the alternative that `level` has.  One with nothing in it is the error `empty`, unless
+    /// the options allow it.
+    fn alternative(&mut self, level: &mut Level, empty: Error) -> Result<Part, Error> {
+        match self.close(level) {
+            Some(part) => Ok(part),
+            None if self.options.may_be_empty => self.emit(Op::Join),
+            None => Err(empty),
+        }
     }
 
     /// Repeat `operand` as `rep` says, another round before going on.

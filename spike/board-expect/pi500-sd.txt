@@ -1,3 +1,4 @@
+!!ethernet: can't be stopped
 main9: started
 sd0: card, 
 console: ready

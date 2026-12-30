@@ -173,7 +173,7 @@ impl Scout {
         let State { mut reached, is_edge, .. } = self.states[usize::from(from)];
         let is_end = kind > self.bounds.len();
         let rune = kind.checked_sub(1).map_or(0, |at| self.bounds.get(at).copied().unwrap_or(0));
-        let is_newline = !is_end && rune == NEWLINE;
+        let is_newline = !is_end && rune == NEWLINE && !program.is_one_line;
         if is_end || is_newline {
             for at in numbers(reached) {
                 let instruction = program.code[at];

@@ -15,6 +15,7 @@ set -u
 cuts=${1:-20}
 cards=${2:-4}
 cd "$(dirname "$0")/.." || exit 1
+. spike/room.sh
 dir=$(mktemp -d)
 trap 'kill -9 $(cat "$dir"/pid.* 2>/dev/null) 2>/dev/null; rm -rf "$dir"' EXIT
 trap 'exit 1' HUP INT PIPE TERM

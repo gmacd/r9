@@ -1,4 +1,5 @@
 use core::arch::asm;
+use core::fmt;
 
 use port::Result;
 use port::mem::{PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange};
@@ -76,6 +77,30 @@ pub fn serror_is_pending() -> bool {
     // instructions.
     unsafe { asm!("isb", "mrs {}, isr_el1", out(reg) status, options(nostack, preserves_flags)) };
     status & ISR_EL1_A != 0
+}
+
+/// Takes each line that is to be printed.
+pub type Print<'a> = dyn FnMut(fmt::Arguments<'_>) + 'a;
+
+/// Prints a line when a bus error is first seen.  It stays pending until something
+/// takes it, so a later one can't be told from it.
+pub struct BusErrors<'a> {
+    is_pending: &'a dyn Fn() -> bool,
+    seen: bool,
+}
+
+impl<'a> BusErrors<'a> {
+    /// `is_pending` is [`serror_is_pending`].
+    pub fn new(is_pending: &'a dyn Fn() -> bool) -> Self {
+        Self { is_pending, seen: false }
+    }
+
+    pub fn check(&mut self, when: fmt::Arguments<'_>, print: &mut Print<'_>) {
+        if !self.seen && (self.is_pending)() {
+            self.seen = true;
+            print(format_args!("a bus error (serror) is pending {when}"));
+        }
+    }
 }
 
 /// Map a device register to device memory.  The returned `Mmio` is based on

@@ -1,0 +1,13 @@
+[package]
+name = "awk-cmd"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[dependencies]
+awk = { path = "../../lib/awk" }
+libr9 = { path = "../libr9" }
+
+[[bin]]
+name = "awk"
+path = "src/main.rs"

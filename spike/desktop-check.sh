@@ -25,6 +25,7 @@
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+. spike/room.sh
 dir=$(mktemp -d)
 pid=
 reader=
@@ -506,7 +507,8 @@ shell "kill sleep | rc; echo room^' again'" "room again"
 await "~ \`{ps | wc -l} \$before" "the number after too many"
 
 go 512 384
-shell "menu \`{ls /bin} &; echo many^' items'" "many items"
+# More than fit on the screen, and fewer than the 64 arguments that a program can have (S-101).
+shell "menu \`{ls /bin | sed 60q} &; echo many^' items'" "many items"
 wait_for "nothing says that items are left out" has_said "menu: no room on the screen for the last"
 wait_for "no menu as high as the screen" has_pixels 440,15,$paper 440,755,$paper
 keep_shot many
