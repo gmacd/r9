@@ -47,8 +47,8 @@
 //! write ends at the end of a segment at the latest.  A write to the text is seen by that process
 //! alone, and not by a child that it forks.  So a breakpoint is a `brk` that is written there: the
 //! process stops at it when somebody waits for a stop, and else it is a fault.  The other files
-//! are only read.  `segment` has a line for each segment: its type, `R` when it is only read, where it
-//! starts and ends, in hex, and how many hold its memory.  `fd` has the name of the current
+//! are only read.  `segment` has a line for each segment: its type, `R` when it is only read, where
+//! it starts and ends, in hex, and how many hold its memory.  `fd` has the name of the current
 //! directory, and then a line for each descriptor: its number, `r`, `w` or `rw`, the letter of the
 //! device, which of its trees the file is in, the file's qid, the most that one call moves, the
 //! offset, and the name.  `text` is the file that the process runs, which its last exec opened; it
@@ -875,9 +875,9 @@ mod tests {
         for (name, len) in [("regs", 272), ("fpregs", 528)] {
             let file = open(&format!("{pid}/{name}"), ORDWR).expect("it opens");
             let new = pattern(3, len);
-            for (offset, bytes) in [(8, &new[..]), (0, &new[..len - 8]), (0, &pattern(0, len + 8))]
-            {
-                assert_eq!(dev::write(&file, offset, bytes), Err(ERR_BADARG));
+            assert_eq!(dev::write(&file, 8, &new), Err(ERR_BADARG));
+            for wrong in [len - 8, len - 1, len + 1, len + 8] {
+                assert_eq!(dev::write(&file, 0, &pattern(0, wrong)), Err(ERR_BADARG));
             }
             assert_eq!(dev::write(&file, 0, &new), Ok(len));
             let mut buf = [0; 600];

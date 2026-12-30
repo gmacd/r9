@@ -375,7 +375,7 @@ a wrong address can pass for a right one. `perhaps` is left out when x30 leads i
 
 A message in the wrong state fails with `process not stopped`. A wait can be interrupted by a note, as any sleep. While somebody waits for a
 stop, a note stops the process before it is delivered, as Plan 9's manual has it for all waits (its kernel does it for `startstop` only); `start` then delivers it. A system call never
-stops it, except under `startsyscall`. One process at a time can wait for a target; a second gets `in use`. An interrupted wait leaves the stop pending. If the debugger dies, the process stays
+stops it, except under `startsyscall`. One process at a time can wait for a target; a second gets `in use`. An interrupted `stop` leaves the stop pending, and an interrupted `startstop` asks for one, so that a program with breakpoints doesn't run on alone. If the debugger dies, the process stays
 Stopped, and a `start` from the shell frees it.
 
 What that leaves open, settled for T6:

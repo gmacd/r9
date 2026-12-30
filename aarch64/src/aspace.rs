@@ -353,13 +353,14 @@ pub unsafe extern "Rust" fn arch_page_free(page: u64) {
     freed.expect("aspace: a shared page was already free");
 }
 
-/// Write `len` bytes from the kernel's `src` at `offset` in the page at `page`, which no
-/// space maps but one whose process is stopped, through a temporary mapping.
+/// Write `len` bytes from the kernel's `src` at `offset` in the page at `page` through a temporary
+/// mapping.  No space maps the page, or its process is stopped, or the page is shared memory, which
+/// other programs may write at the same time, as they may each other's.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_page_write(page: u64, offset: usize, src: *const u8, len: usize) {
     vm::with_tmp_page(PhysAddr::new(page), |page| {
         // SAFETY: the temporary mapping maps the page read-write for the length of the
-        // call, the caller's bytes fit in it from the offset on, and nothing else uses it.
+        // call, the caller's bytes fit in it from the offset on, and no reference to it exists.
         unsafe { core::ptr::copy_nonoverlapping(src, page.add(offset), len) };
     });
 }
@@ -581,8 +582,9 @@ pub unsafe extern "Rust" fn arch_aspace_copy_out(
 }
 
 /// Write `len` bytes from the kernel's `src` at the user address `addr` of the space, all in one
-/// page, which becomes the space's own first, text too.  What was loaded before is again at the end,
-/// and interrupts are masked for as long as it takes.  Text is made ready to execute again.
+/// page, which becomes the space's own first, text too, but for shared memory.  What was loaded
+/// before is again at the end, and interrupts are masked for as long as it takes.  Text is made
+/// ready to execute again.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_write(
     aspace: usize,
@@ -607,8 +609,8 @@ pub unsafe extern "Rust" fn arch_aspace_write(
     let owned = if is_text { own_text(va) } else { own_page(va) };
     if let (Owned::Yes, Some(leaf)) = (owned, user_leaf_entry(va)) {
         let page = leaf.phys_addr().addr();
-        // SAFETY: the page is the space's own or shared memory, whose process is stopped, and the
-        // caller's `src` has `len` bytes, which fit in it from the offset on.
+        // SAFETY: the page is the space's own, whose process is stopped, or shared memory, to which
+        // the kernel has no reference, and the caller's `src` has `len` bytes, which fit in it.
         unsafe { arch_page_write(page, offset, src, len) };
         if is_text {
             // SAFETY: the pointer is to one page's address.
@@ -1012,7 +1014,8 @@ enum Leaf {
 
 /// Find the first page at or above `va`, the address of a page, that the user table
 /// loaded in TTBR0 maps and the space owns, which shared memory is not, and which is not text,
-/// looking at no more than `left` entries, which this counts down.  Fails for an entry that no user space this machine built holds.
+/// looking at no more than `left` entries, which this counts down.  Fails for an entry that no user
+/// space this machine built holds.
 fn next_user_leaf(mut va: usize, left: &mut usize) -> Result<Leaf, ()> {
     let mut level = vm::Level::Level0;
     while va < port::segment::USTKTOP {

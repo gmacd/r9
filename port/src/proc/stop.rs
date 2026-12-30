@@ -21,7 +21,9 @@
 //! One process at a time waits for another, whose slot has its pid.  What becomes of the wait is
 //! put into the slot of the one that waits, in the hold of the table lock in which it happens: the
 //! process is still, it has ended, or somebody has started it.  So the wait does not depend on what
-//! the process does after that.  A wait that is interrupted leaves what was asked for as it is.
+//! the process does after that.  A wait that is interrupted leaves what was asked for as it is, and
+//! the process that it had started is to stop, so that it does not come to a breakpoint which
+//! nobody waits for.
 
 use super::note::Note;
 use super::*;
@@ -184,7 +186,9 @@ fn go_on(table: &mut Table, idx: usize) -> crate::Result<()> {
 pub fn start(pid: Pid) -> crate::Result<()> {
     with_table(|table| {
         let idx = user_slot(table, pid)?;
-        if !core::mem::take(&mut table.procs[idx].stops.is_asked) {
+        let stops = &mut table.procs[idx].stops;
+        let is_at_breakpoint = core::mem::take(&mut stops.is_at_breakpoint);
+        if !core::mem::take(&mut stops.is_asked) && !is_at_breakpoint {
             go_on(table, idx)?;
         }
         tell(table, idx, Err(ERR_NOT_STOPPED));
@@ -201,29 +205,36 @@ pub fn set_hang(pid: Pid, hangs: bool) -> crate::Result<()> {
     })
 }
 
+/// Have `proc` stop at its next way to user mode, unless it has stopped.
+fn ask(proc: &mut Proc) {
+    proc.stops.is_asked = !matches!(proc.state, State::Stopped | State::Broken);
+}
+
 /// Ask the process `pid` to stop, unless it has, and wait until it is still.
 pub fn stop(pid: Pid) -> crate::Result<()> {
-    wait_after(pid, |table, idx| {
-        let proc = &mut table.procs[idx];
-        proc.stops.is_asked = !matches!(proc.state, State::Stopped | State::Broken);
+    wait_after(pid, false, |table, idx| {
+        ask(&mut table.procs[idx]);
         Ok(())
     })
 }
 
 /// Wait until the process `pid` is still, or fail with [`ERR_GONE`] once it has ended.
 pub fn wait_stopped(pid: Pid) -> crate::Result<()> {
-    wait_after(pid, |_, _| Ok(()))
+    wait_after(pid, false, |_, _| Ok(()))
 }
 
-/// Have the process `pid`, which must be stopped, go on, and wait until it is still again.
+/// Have the process `pid`, which must be stopped, go on, and wait until it is still again.  When the
+/// wait is interrupted the process is asked to stop.
 pub fn start_and_wait(pid: Pid) -> crate::Result<()> {
-    wait_after(pid, go_on)
+    wait_after(pid, true, go_on)
 }
 
 /// Do `first` with the slot of the process `pid`, and wait in the same hold of the table lock, so
-/// that no stop is missed, until the process is still.  Nothing is done while another waits.
+/// that no stop is missed, until the process is still.  Nothing is done while another waits.  When
+/// `asks` says so, a wait that is interrupted leaves a stop that is to come.
 fn wait_after(
     pid: Pid,
+    asks: bool,
     first: impl FnOnce(&mut Table, usize) -> crate::Result<()>,
 ) -> crate::Result<()> {
     let me = up().expect("stop: no process to wait");
@@ -251,6 +262,9 @@ fn wait_after(
             if table.procs[own].must_wake() {
                 let target = table.slot_of(pid).expect("stop: nobody told of the end");
                 table.procs[target].stops.waiter = 0;
+                if asks {
+                    ask(&mut table.procs[target]);
+                }
                 return Some(Err(ERR_INTERRUPTED));
             }
             crate::sleep::sleep_process(table, me, Wait::Interruptible, None);
@@ -602,11 +616,21 @@ mod tests {
             enter(target, move || {
                 assert_eq!(reason(target), Some(Why::Breakpoint));
                 leave(target);
-                assert!(!is_pending(target));
-                assert_eq!(start(target), Ok(()));
+                assert_eq!((start(target), state(target)), (Ok(()), State::Ready));
                 set_running(target);
             });
         }
+        for (waits, asks) in [(false, true), (true, false), (true, true)] {
+            with_proc(target, |proc| {
+                (proc.stops.waiter, proc.stops.is_asked) = (if waits { me } else { 0 }, asks);
+            });
+            assert!(at_breakpoint());
+            set_running(me);
+            assert_eq!(start(target), Ok(()));
+            enter(target, || panic!("it stopped after a start"));
+        }
+        set_running(me);
+        assert_eq!(start(target), Err(ERR_NOT_STOPPED));
         assert!(!at_breakpoint());
         with_proc(target, |proc| proc.stops.is_asked = true);
         enter(target, move || {
@@ -615,6 +639,38 @@ mod tests {
             assert_eq!(start(target), Ok(()));
             set_running(target);
         });
+    }
+
+    /// An interrupted wait leaves a process that it had started with a stop that is to come, and one
+    /// that it only waited for as it was.  One that has stopped by then, though its CPU still has it,
+    /// goes on at the next start.
+    #[test]
+    fn an_interrupted_start_leaves_a_stop() {
+        for starts in [false, true] {
+            let (_guard, me, target) = setup();
+            with_proc(target, |proc| {
+                if starts {
+                    (proc.state, proc.cpu) = (State::Stopped, None);
+                }
+            });
+            at_next_switch(move || {
+                kill_for_test(me);
+                set_running(me);
+            });
+            let wait = if starts { start_and_wait } else { wait_stopped };
+            assert_eq!(wait(target), Err(ERR_INTERRUPTED));
+            assert_eq!(is_pending(target), starts);
+        }
+
+        let (_guard, me, target) = setup();
+        with_proc(target, |proc| (proc.state, proc.cpu) = (State::Stopped, None));
+        at_next_switch(move || {
+            with_proc(target, |proc| (proc.state, proc.cpu) = (State::Stopped, Some(CPU)));
+            kill_for_test(me);
+            set_running(me);
+        });
+        assert_eq!(start_and_wait(target), Err(ERR_INTERRUPTED));
+        assert_eq!((start(target), state(target)), (Ok(()), State::Ready));
     }
 
     /// A process that hangs stops once for each program, and one that has no frame yet does not

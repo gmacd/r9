@@ -954,8 +954,8 @@ pub fn aspace_copy_out(aspace: AddrSpace, addr: usize, dst: &mut [u8]) -> bool {
     unsafe { arch_aspace_copy_out(aspace.0, addr, dst.as_mut_ptr(), dst.len()) }
 }
 
-/// Write `src` at the user address `addr` of `aspace`, all in one page, for a debugger.  The page is
-/// the space's own first, as [`own_page`] says, and so is one of text, which no other space sees
+/// Write `src` at the user address `addr` of `aspace`, all in one page, for a debugger.  The page
+/// is the space's own first, as [`own_page`] says, and so is one of text, which no other space sees
 /// the change of.  The space is one that no process runs in meanwhile, on any CPU, and
 /// this leaves loaded what was.  Interrupts are masked for as long as it takes.
 pub fn aspace_write(aspace: AddrSpace, addr: usize, src: &[u8]) -> Owned {
@@ -1145,4 +1145,18 @@ pub fn note_enter(frame: usize, kept: &mut UserContext, handler: usize, sp: usiz
 pub fn note_leave(frame: usize, kept: &UserContext) -> u64 {
     // SAFETY: as for `note_enter`.
     unsafe { arch_note_leave(frame, kept) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A debugger has the status register before the control register, and the machine after it.
+    #[test]
+    fn a_debugger_has_the_status_first() {
+        let words = core::array::from_fn(|i| i as u64);
+        let state = FpState::from_words(&words);
+        assert_eq!((state.0[..64] == words[..64], &state.0[64..]), (true, &[65, 64][..]));
+        assert!((0..FP_WORDS).all(|i| state.word(i) == words[i]));
+    }
 }

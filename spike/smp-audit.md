@@ -186,6 +186,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 - **The writer's own space** is loaded again before interrupts come on, as after a read.
 - **No page left.** The hold ends with nothing changed, the kept processes are freed outside of it, and the write is tried in a new hold, which looks at everything again.
 - **A breakpoint.** Whether somebody waits is read in a hold at the trap, and the process stops in a second one, on its way back. Who waited may have gone in between. Then it is Stopped with nobody waiting, as after a wait that was interrupted.
+  A `start` in between takes that stop back, in the hold in which it says so. The process then comes to the breakpoint again.
 
 ## Stops
 

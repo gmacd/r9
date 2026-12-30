@@ -109,6 +109,15 @@ fn memory_is_written_up_to_the_end_of_a_segment() {
     assert_eq!(write_memory(target, 0, &new), Err(ERR_BADADDR));
     assert_eq!(write_memory(target, usize::MAX, &new), Err(ERR_BADADDR));
 
+    let (base, len) = (0x4000_0000, 100);
+    let segment = Segment::new(Kind::Bss, base, base + len, Perms::of(Kind::Bss));
+    let aspace = change(target, |proc| {
+        proc.segments.push(segment).expect("there is room");
+        proc.aspace.expect("a space")
+    });
+    assert!(crate::arch::aspace_map(aspace, base, PAGE, segment.perms));
+    assert_eq!(write_memory(target, base, &new), Ok(len));
+
     let base = 0x5000_0000;
     let add = |at, write| {
         let perms = Perms { write, exec: false };
