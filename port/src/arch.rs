@@ -76,6 +76,18 @@ impl UserContext {
     }
 }
 
+/// The registers of a program from which its stack is walked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Links {
+    /// The program counter.
+    pub pc: usize,
+    /// The link register: where the last call returns to.
+    pub lr: usize,
+    /// The frame pointer: the address of the newest frame record, which is that of the one
+    /// before it and then a return address.
+    pub fp: usize,
+}
+
 /// The floating-point and vector registers of a program.  The kernel is built not to
 /// use them, so while a program runs in the kernel they still hold what is its own.
 /// The layout belongs to the machine.
@@ -182,6 +194,7 @@ unsafe extern "Rust" {
     fn arch_enter_user_state(handle: usize);
     fn arch_user_sp(frame: usize) -> usize;
     fn arch_user_registers(stack: usize, registers: *mut UserRegisters);
+    fn arch_user_links(context: *const UserContext) -> Links;
     fn arch_note_enter(frame: usize, kept: *mut UserContext, handler: usize, sp: usize, len: usize);
     fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64;
     fn arch_fp_save(state: *mut FpState);
@@ -590,6 +603,14 @@ unsafe fn arch_user_sp(frame: usize) -> usize {
 unsafe fn arch_user_registers(stack: usize, registers: *mut UserRegisters) {
     // SAFETY: the caller's array is writable.
     unsafe { registers.write(core::array::from_fn(|i| (stack << 8 | i) as u64)) };
+}
+
+#[cfg(test)]
+unsafe fn arch_user_links(context: *const UserContext) -> Links {
+    // SAFETY: the context is a frame of a test, or a copy of one.
+    let frame = unsafe { &*context.cast::<TestFrame>() };
+    let [fp, lr] = [frame.regs[29], frame.regs[30]].map(|word| word as usize);
+    Links { pc: frame.pc as usize, lr, fp }
 }
 
 #[cfg(test)]
@@ -1002,6 +1023,18 @@ pub fn user_registers(stack: KStackHandle) -> UserRegisters {
     // trap frame is at its top, and the array is this function's own.
     unsafe { arch_user_registers(stack.0, &mut registers) };
     registers
+}
+
+/// Where the program is that the machine's handle `frame` belongs to.
+pub fn user_links(frame: usize) -> Links {
+    // SAFETY: as for `user_sp`, and a frame is laid out as a context.
+    unsafe { arch_user_links(frame as *const UserContext) }
+}
+
+/// Where the program was whose registers [`note_enter`] kept in `kept`.
+pub fn kept_links(kept: &UserContext) -> Links {
+    // SAFETY: the context lives, and any words in it are registers.
+    unsafe { arch_user_links(kept) }
 }
 
 /// Keep the user context `frame` holds in `kept`, and change it so that the return to

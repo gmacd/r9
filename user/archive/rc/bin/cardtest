@@ -1,0 +1,38 @@
+#!/bin/rc
+# Whether what is written to the card in the slot is there afterwards. `cardtest write sectors`
+# writes 2 MB at 1 GiB, which must be past the file system, and the same as a file, and reads both.
+# `cardtest check sectors` reads them after another start. It writes to no card but one of so many
+# sectors with the partitions of `cargo xtask image`, as what is at 1 GiB is lost.
+rfork e
+disk=/dev/sd0
+text=/tmp/card.$pid
+fn compare {
+	said=`{cat $disk/probe | cmp $text /fd/0}
+	if(~ $"said 'EOF on '$text' after '$len' bytes') echo what is past the file system is right
+	if not { echo what is past the file system is WRONG; bad=yes }
+	if(cmp $text $home/cardtest.data) echo the file is right
+	if not { echo the file is WRONG; bad=yes }
+}
+if(! ~ $#* 2 || ! ~ $1 write check || ! {echo $2 | grep -s '^[0-9]+$'}) {
+	echo usage: cardtest 'write|check sectors' >[1=2]
+	exit usage
+}
+if(! grep -s '^geometry '$2' 512$' $disk/ctl || ! grep -s '^part fs 133120 1048576$' $disk/ctl) {
+	echo 'cardtest: this is another card, or has another image: nothing was written' >[1=2]
+	exit 'another card'
+}
+bad=()
+cat /n/disk/bin/^(selftest acme wsys ed) >$text
+len=`{wc -c <$text}
+if(! test -s $text || ! echo part probe 2097152 2105344 >$disk/ctl) {
+	echo cardtest: nothing was tested >[1=2]
+	exit 'not tested'
+}
+if(~ $1 write) {
+	cat $text >$disk/probe
+	cp $text $home/cardtest.data
+}
+compare
+echo delpart probe >$disk/ctl
+rm -f $text
+if(! ~ $#bad 0) exit wrong

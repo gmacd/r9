@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{Error, File, OREAD, OWRITE, OwnedStat, Stat, path, path_stat, report};
+use crate::{Error, File, NewFile, OREAD, OwnedStat, path, path_stat, report};
 
 /// The path of the file at fault, and what went wrong with it.
 pub type Fault<'a> = (&'a str, Error);
@@ -87,28 +87,26 @@ fn fill<'a>(file: &File, block: &'a mut [u8]) -> Result<&'a [u8], Error> {
     Ok(&block[..len])
 }
 
-/// A copy of a plain file that has been started: the target is there, and empty.
+/// A copy of a plain file that has been started, as a [`NewFile`].
 pub struct Copying<'a> {
     source: &'a str,
     dest: &'a str,
     input: File,
-    output: File,
+    output: NewFile,
     mode: u32,
-    is_new: bool,
 }
 
 impl<'a> Copying<'a> {
-    /// Open `source`, and then make `dest` with its mode, or empty it when it is
-    /// there.  A directory as either is refused, and so are two paths of one file, as far as
+    /// Open `source`, and start a file for `dest` with its mode, or that of a file that is there.
+    /// A directory as either is refused, and so are two paths of one file, as far as
     /// [`may_be_one`] can tell.
     pub fn start(source: &'a str, dest: &'a str) -> Result<Copying<'a>, Fault<'a>> {
         let stat = path_stat(source).map_err(|err| (source, err))?;
         if stat.is_dir() {
             return Err((source, "is a directory".into()));
         }
-        let old = path_stat(dest).ok();
-        if let Some(old) = &old {
-            if may_be_one(source, &stat, dest, old) {
+        if let Ok(old) = path_stat(dest) {
+            if may_be_one(source, &stat, dest, &old) {
                 return Err((source, "cannot copy a file onto itself".into()));
             }
             if old.is_dir() {
@@ -116,12 +114,18 @@ impl<'a> Copying<'a> {
             }
         }
         let input = File::open(source, OREAD).map_err(|err| (source, err))?;
-        let output = File::create(dest, OWRITE, stat.mode).map_err(|err| (dest, err))?;
-        Ok(Copying { source, dest, input, output, mode: stat.mode, is_new: old.is_none() })
+        let output = NewFile::create(dest, stat.mode).map_err(|err| (dest, err))?;
+        Ok(Copying { source, dest, input, output, mode: stat.mode })
+    }
+
+    /// Whether there was no file at the target.
+    pub fn is_made(&self) -> bool {
+        self.output.is_made()
     }
 
     /// Copy the bytes, give a target that was there the source's mode too with
-    /// `preserve`, and close it.  After a fault the target has what was written before it.
+    /// `preserve`, and put it in its place.  After a fault a target that was there is as it was,
+    /// unless it can only be written in place, and a new one has what was written before it.
     pub fn finish(self, preserve: bool) -> Result<(), Fault<'a>> {
         let mut block = [0; BLOCK];
         loop {
@@ -130,8 +134,8 @@ impl<'a> Copying<'a> {
                 len => self.output.write(&block[..len]).map_err(|err| (self.dest, err))?,
             }
         }
-        let change = Stat { mode: self.mode, ..Stat::unchanged() };
-        let set = if preserve && !self.is_new { self.output.wstat(&change) } else { Ok(()) };
-        set.and_then(|()| self.output.close()).map_err(|err| (self.dest, err))
+        let is_set = preserve && !self.output.is_made();
+        let set = if is_set { self.output.set_mode(self.mode) } else { Ok(()) };
+        set.and_then(|()| self.output.finish()).map_err(|err| (self.dest, err))
     }
 }

@@ -901,7 +901,7 @@ fn is_name(name: &str) -> bool {
 /// and device: it cannot know of the other mounts, whose files may have the same
 /// qids.
 fn on_mount<'a>(stat: ninep::Stat<'a>, chan: &Chan) -> ninep::Stat<'a> {
-    ninep::Stat { ty: b'M'.into(), dev: chan.place().instance as u32, ..stat }
+    ninep::Stat { ty: b'M'.into(), dev: dev::number_of(chan.place().instance), ..stat }
 }
 
 /// Whether `bytes` are whole records the kernel takes, as the module says.

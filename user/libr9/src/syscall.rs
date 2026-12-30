@@ -37,6 +37,13 @@ pub(crate) fn exits(msg: &str) -> ! {
     loop {}
 }
 
+/// End the process as one that panicked: its parent collects `panic`, and the kernel records
+/// where it was.  Output that is still buffered is lost.
+pub(crate) fn trap_panic() -> ! {
+    // SAFETY: the instruction traps to the kernel, which ends the process.
+    unsafe { asm!("brk #{number}", number = const PANIC_TRAP, options(noreturn, nostack)) }
+}
+
 /// What a fork left the caller: the child goes on from the call with 0,
 /// the parent with the child's pid.
 pub enum Forked {

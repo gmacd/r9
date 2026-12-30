@@ -39,6 +39,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cal"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
 name = "cat"
 version = "0.1.0"
 dependencies = [
@@ -62,10 +70,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "chmod"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
 name = "cmp"
 version = "0.1.0"
 dependencies = [
  "libr9",
+]
+
+[[package]]
+name = "comm"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
 ]
 
 [[package]]
@@ -90,6 +114,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
+name = "debug"
+version = "0.1.0"
+
+[[package]]
+name = "diff"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
 name = "diskfs"
 version = "0.1.0"
 dependencies = [
@@ -109,6 +153,14 @@ dependencies = [
 [[package]]
 name = "disktable"
 version = "0.1.0"
+
+[[package]]
+name = "du"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
 
 [[package]]
 name = "echo"
@@ -187,6 +239,14 @@ dependencies = [
 [[package]]
 name = "input"
 version = "0.1.0"
+
+[[package]]
+name = "join"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
 
 [[package]]
 name = "kill"
@@ -401,6 +461,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "split"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
+name = "stack"
+version = "0.1.0"
+dependencies = [
+ "debug",
+ "libr9",
+]
+
+[[package]]
+name = "strings"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
+name = "sum"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
+name = "tail"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
+]
+
+[[package]]
 name = "tee"
 version = "0.1.0"
 dependencies = [
@@ -415,6 +515,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "time"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+]
+
+[[package]]
 name = "tone"
 version = "0.1.0"
 dependencies = [
@@ -422,10 +529,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tools"
+version = "0.1.0"
+dependencies = [
+ "cformat",
+ "command",
+ "ninep",
+ "regexp",
+]
+
+[[package]]
 name = "touch"
 version = "0.1.0"
 dependencies = [
  "libr9",
+]
+
+[[package]]
+name = "tr"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
 ]
 
 [[package]]
@@ -493,4 +618,12 @@ version = "0.1.0"
 dependencies = [
  "libr9",
  "winfs",
+]
+
+[[package]]
+name = "xd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "tools",
 ]

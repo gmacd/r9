@@ -101,6 +101,13 @@ uniq: ok
 basename: ok
 pwd: ok
 lc: ok
+tail and tr: ok
+du: ok
+xd, strings and sum: ok
+dd: ok
+comm, join and split: ok
+chmod, time and cal: ok
+diff: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok
@@ -115,6 +122,8 @@ scripts: shrunk fork ok
 scripts: stat ok
 scripts: seek ok
 segments: ok
+crashes: ok
+stack: ok
 inspect: ok
 vectors: ok
 hello from bind
@@ -194,6 +203,13 @@ chello: too lon of 15
 !no end
 chello: the library is right
 chello status 2
+ selftest: fault: data abort at 0x0 pc 0x
+    crashes_inner+0xc
+    crashes_middle+0xc
+    crashes_outer+0xc
+    main+0x
+    _start+0x
+no more names
 bin lib
 !init: rc ended
 init: exited: init: halt
