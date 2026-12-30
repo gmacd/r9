@@ -244,6 +244,7 @@ pub fn is_from_trap(address: u64) -> bool {
 
 /// Where the kernel was when it took an exception, or `None` if a program did.  `read` reads a word
 /// of the [`TrapFrame`], by how far it is from the frame's record.
+#[cfg(not(test))]
 pub fn interrupted(read: impl Fn(i64) -> Option<u64>) -> Option<Place> {
     let read = |offset: usize| read(offset as i64 - RECORD as i64);
     let is_kernel = read(offset_of!(TrapFrame, spsr_el1))? & SPSR_MODE != 0;
@@ -256,6 +257,7 @@ pub fn interrupted(read: impl Fn(i64) -> Option<u64>) -> Option<Place> {
 }
 
 /// The bits of SPSR_EL1 that are 0 for an exception from user mode in AArch64.
+#[cfg(not(test))]
 const SPSR_MODE: u64 = 0x1f;
 
 /// IRQ mask bit in DAIF.
