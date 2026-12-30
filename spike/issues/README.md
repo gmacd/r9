@@ -82,5 +82,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-90 | What a cut replacement of a file leaves beside it | open |
 | S-91 | Saving over a file takes three times as long as a new one | open, after the board's figures |
 | S-92 | While a file is replaced, there is a moment without it | open |
+| S-93 | On a busy host a script of a few commands takes half a minute; perhaps S-66 | open |
+| S-94 | Near the end of its stack, a panic can't print the stack | open |
 | S-100 | A panic inside a note handler can hang, or end without a record | open |
 | S-101 | A command can have only 64 arguments | open |

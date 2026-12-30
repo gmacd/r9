@@ -1,6 +1,6 @@
 # The next session at the Pi
 
-For one sitting, from top to bottom: **about 75 minutes**, or 25 for steps 1 to 4. One network boot, then all else from one card. Nothing here was tried on the
+For one sitting, from top to bottom: **about 85 minutes**, or 25 for steps 1 to 4 without 1b. One network boot, or two with 1b, then all else from one card. Nothing here was tried on the
 board. What says QEMU was seen there. Steps 1 and 2 come first; any other can be skipped, unless it says so.
 
 **Only your card of 31326208 sectors (16039018496 bytes) may ever be written.** Take every other card out of the Pi and of the computer.
@@ -44,6 +44,31 @@ Switch the Pi on. It types by itself.
 - **See:** `netboot: ok` after some minutes.
 - **Note:** nothing. Keep the log: `cp target/netboot-uart.log ~/board-1.log`
 - **If it fails:** the good kernel starts by itself. Keep the log, and stop here: the other steps use the same kernel.
+
+## 1b. What the names in a kernel's panic cost (8 minutes, 2 more before; can be skipped)
+
+It is for your choice in decision 92: the kernel now keeps a record of each call, so that a panic can print its stack with names. In QEMU's count of instructions
+a bare call into the kernel takes 5.4 % more by that, and larger work 2 to 3 %. The time on the Pi is not known.
+
+Before, on the build machine, make a second kernel from the same commit without the records. It goes to `target/no-records`, and nothing else changes:
+
+    spike/no-records.sh
+
+Now, with the slot still empty and the cable in, start each of the two kernels in turn, this one first, by the command of step 1 without the lines of `--expect` and
+`--fallback`, and with `--console`:
+
+1. in `target/no-records`;
+2. in the worktree itself.
+
+Switch the Pi off and on for each. When the shell is there, type this three times, and then Ctrl-] to stop:
+
+    selftest cost
+
+- **See:** three lines that start with `cost:`. The three should be nearly the same.
+- **Note:** which three lines are of which kernel. Keep each log under its own name: `cp target/netboot-uart.log ~/board-1b-without.log`, and `-with.log`.
+- **What it decides:** if the kernel with records takes much more than 5 % longer for a call, or you don't want to pay this, the records can go, and with them the stacks
+  of panics.
+- **If the first one doesn't start:** skip this step. That kernel is for nothing else.
 
 ## 2. Cold start from the card (5 minutes; don't skip)
 
@@ -134,7 +159,7 @@ Then `hardware/H5.md`, step 6, with the card in the computer. It only reads (5 m
   `--fallback`. Nothing is installed on the Pi, so it gets what that command serves.
 - **On the card:** write `/home/dev/code/r9/r9-good/target/r9-sd.img` to it as before, or the copy that you kept. All on the card is lost.
 
-At the end, on the build machine: `spike/two-seds.sh remove`.
+At the end, on the build machine: `spike/two-seds.sh remove`, and `spike/no-records.sh remove` if you did step 1b.
 
 ## What to send
 
