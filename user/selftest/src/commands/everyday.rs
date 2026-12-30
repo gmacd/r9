@@ -546,6 +546,9 @@ fn check_tar() {
         .expect_ok("");
     expect(path_stat("l/d").is_ok_and(|stat| stat.mode & 0o777 == 0o750), "another mode");
     expect(mtime("l/d") == 79, "a directory that came late has another time");
+    shell("chmod 700 late/d; cd late; tar rf ../l.tar d; mkdir ../m; cd ../m; tar xTRf ../l.tar")
+        .expect_ok("");
+    expect(path_stat("m/d").is_ok_and(|stat| stat.mode & 0o777 == 0o700), "not the last mode");
     make_file("empty", b"", 0o644);
     fails("tar", &["tf", "empty"], &[("empty", "is empty")]);
 

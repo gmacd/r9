@@ -357,6 +357,18 @@ fn damage_is_passed_over_when_asked() {
     };
     assert_eq!(names(&good), ("a b".into(), false));
     assert_eq!(names(&bad), ("b".into(), true));
+    let mut holes = vec![b'x'; 2000];
+    holes[512..1536].fill(0);
+    let holes = archive(&[(file("a", 2000), &holes), (file("b", 2), b"xy"), (file("c", 0), b"")]);
+    assert_eq!(names(&holes), ("a b c".into(), false));
+    let mut damaged = holes;
+    damaged[0] = b'q';
+    assert_eq!(names(&damaged), ("b c".into(), true), "zeros in a damaged file");
+    let mut last = Reader::new(Bytes { bytes: &bad[..512], piece: 512, can_skip: false }, true);
+    assert_eq!((last.next_member(), last.has_end()), (Ok(None), false));
+    let ended = [&bad[..512], &[0; 1024]].concat();
+    let mut last = Reader::new(Bytes { bytes: &ended, piece: 512, can_skip: false }, true);
+    assert_eq!((last.next_member(), last.has_end()), (Ok(None), true));
     let line = b"22 path=of the damaged\n10 size=2\n";
     let line = [b"23".as_slice(), &line[2..]].concat();
     for extra in [special(b'x', &line), special(b'L', b"of the damaged\0")] {

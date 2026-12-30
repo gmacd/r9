@@ -1,6 +1,6 @@
 //! Reading an archive.
 
-use alloc::collections::BTreeSet;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,10 +18,8 @@ struct Extraction<'a> {
     archive: Option<OwnedStat>,
     options: &'a Options<'a>,
     buf: Vec<u8>,
-    /// The directories that were made because something is in them.
-    parents: BTreeSet<String>,
-    /// The directories that were made, whose times are set when nothing is made in them any more.
-    directories: Vec<(String, Member)>,
+    /// The directories that were made, each with the last member that is about it.
+    directories: BTreeMap<String, Option<Member>>,
 }
 
 /// Print or make the members of the archive that the options say, or those that `asked` has.
@@ -37,8 +35,7 @@ pub fn read(options: &Options, asked: &[&str]) -> Result<(), Error> {
         archive,
         options,
         buf: alloc::vec![0; RECORD],
-        parents: BTreeSet::new(),
-        directories: Vec::new(),
+        directories: BTreeMap::new(),
     };
     let mut out = Output::stdout();
     let mut was_found = alloc::vec![false; asked.len()];
@@ -123,7 +120,7 @@ impl Extraction<'_> {
             Err(err) => report(&path, err),
         }
         if member.kind == Kind::Directory && matches!(made, Ok(true)) && self.options.sets_times {
-            self.directories.push((path, member));
+            self.directories.insert(path.trim_end_matches('/').into(), Some(member));
         }
         Ok(())
     }
@@ -131,7 +128,9 @@ impl Extraction<'_> {
     /// Make the directory at `path`, and return whether it wasn't there before the extraction.
     fn make_directory(&mut self, path: &str, member: &Member) -> Result<bool, Error> {
         match path_stat(path) {
-            Ok(stat) if stat.is_dir() => return Ok(self.parents.remove(path)),
+            Ok(stat) if stat.is_dir() => {
+                return Ok(self.directories.contains_key(path.trim_end_matches('/')));
+            }
             Ok(_) if self.options.is_keeping => return Ok(false),
             Ok(_) => return Err("is there and is no directory".into()),
             Err(_) => {}
@@ -179,7 +178,7 @@ impl Extraction<'_> {
         for (at, _) in path.match_indices('/').filter(|(at, _)| *at > 0) {
             if path_stat(&path[..at]).is_err() {
                 File::create(&path[..at], libr9::OREAD, DMDIR | 0o777)?;
-                self.parents.insert(path[..at].into());
+                self.directories.insert(path[..at].into(), None);
             }
         }
         File::create(path, open_mode, permissions)
@@ -187,7 +186,8 @@ impl Extraction<'_> {
 
     /// Set the times of the directories that were made, those in others first.
     fn finish_directories(&mut self) {
-        for (path, member) in self.directories.drain(..).rev() {
+        for (path, member) in core::mem::take(&mut self.directories).into_iter().rev() {
+            let Some(member) = member else { continue };
             if let Err(err) = set(&member, |change| path_wstat(&path, change)) {
                 report(&path, err);
             }

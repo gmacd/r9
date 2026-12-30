@@ -54,7 +54,7 @@ Others:
 - `T`: `x` sets the time and the mode, and if it can the user and the group. `m` is the default, not to.
 - `R`: `x` takes a name with `/` at its start as it is. Without it, it is under the current directory.
 - `i`: go on after an error of reading, with zeros for what is missing.
-- `s`: after a bad header, look for the next good one. **r9** So too after a bad size or bad lines of an `x`. What an `x` or `L` said of the member whose header is bad is forgotten.
+- `s`: after a bad header, look for the next good one. **r9** So too after a bad size or bad lines of an `x`. What an `x` or `L` said of the member whose header is bad is forgotten. An empty block after damage ends the archive only if no good header follows, as a file can have such blocks.
 - `P`: write no magic, names of owners or prefix, so names have at most 100 bytes. `p` is the default.
 - `z`: through `gzip`, `compress` or `bzip2`, by the ending of the archive's name. With `x` and `t` the ending is enough.
   **r9** has none of these programs, so it says so and ends.
@@ -80,6 +80,6 @@ Reading:
 - **r9** A name with `..` as one of its parts is reported and left out, but for `R`, so an archive can't write outside the directory. Plan 9 follows it.
 - **r9** A file that is the archive itself is reported and left alone.
 - A file that can't be made is reported, and its bytes are passed over.
-- With `T` Plan 9 sets a directory's time before its files are made, which changes it again. **r9** sets those of directories at the end, the last made first, also of one that a file in it needed before its own member came.
+- With `T` Plan 9 sets a directory's time before its files are made, which changes it again. **r9** sets those of directories at the end, the deepest first, as the last member of that name says, also of one that a file in it needed before its own member came.
 
 `dircp from to` is `tar c .` in one directory piped to `tar xT` in the other. It takes exactly two arguments, or prints its usage and ends with `usage`. Append-only and exclusive-use bits aren't in an archive.

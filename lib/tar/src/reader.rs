@@ -93,15 +93,22 @@ impl<S: Source> Reader<S> {
     }
 
     /// The next member, or `None` at the end of the archive.  What wasn't read of the last one is
-    /// passed over.
+    /// passed over.  After damage an empty block can be part of a file, so it ends the archive only
+    /// if no member follows.
     pub fn next_member(&mut self) -> Result<Option<Member>, Error> {
         let mut extra = None;
+        let mut is_lost = false;
         loop {
             self.pass_over()?;
             let mut block = [0; BLOCK];
             let len = self.fill(&mut block)?;
-            if len == 0 || (len == BLOCK && block == [0; BLOCK]) {
-                self.has_end = len > 0;
+            let is_empty = len == BLOCK && block == [0; BLOCK];
+            if is_empty && is_lost {
+                self.has_end = true;
+                continue;
+            }
+            if len == 0 || is_empty {
+                self.has_end |= is_empty;
                 return if extra.is_some() { Err(ERR_CUT.into()) } else { Ok(None) };
             }
             if len < BLOCK {
@@ -111,9 +118,14 @@ impl<S: Source> Reader<S> {
                 Ok(None) => {}
                 Err(Fault::Damage(_)) if self.skips_damage => {
                     self.was_damaged = true;
+                    self.has_end = false;
+                    is_lost = true;
                     extra = None;
                 }
-                Ok(member) => return Ok(member),
+                Ok(member) => {
+                    self.has_end = false;
+                    return Ok(member);
+                }
                 Err(Fault::Damage(why)) => return Err(why.into()),
                 Err(Fault::Read(err)) => return Err(err),
             }
