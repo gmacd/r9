@@ -93,7 +93,7 @@ use ninep::msg::{
 use crate::chan::{Chan, NAME_LEN, Node, Private, Qid};
 use crate::dev::{
     self, Connection, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_INTERRUPTED, ERR_LONGNAME,
-    ERR_NOMEM, ERR_SERVER,
+    ERR_NOMEM, ERR_SERVER, Owner,
 };
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
@@ -128,6 +128,9 @@ pub const ERR_NOFIDS: &str = "out of fids";
 
 /// The number of connections that carry a session at once.
 pub const NSESSION: usize = 16;
+
+/// How many of them only the host's owner can start.
+const KEPT: usize = 2;
 
 /// The number of requests of one session that are unanswered at once, clunks and flushes
 /// not counted.  A server of windows has several reads waiting for each window, which
@@ -385,12 +388,13 @@ impl Session {
     fn on(conn: &Arc<Chan>) -> crate::Result<Arc<Session>> {
         let wire = check_connection(conn)?;
         let new = Session::new(conn, wire)?;
+        let places = crate::proc::places(NSESSION, KEPT);
         let session = SESSIONS.with(|table| {
             let ours = table.iter().flatten().filter(|entry| entry.conn == Arc::as_ptr(conn));
             if let Some(session) = ours.filter_map(|entry| entry.session.upgrade()).next() {
                 return Ok(session);
             }
-            let slot = table.iter_mut().find(|slot| slot.is_none()).ok_or(ERR_FULL)?;
+            let slot = table[..places].iter_mut().find(|slot| slot.is_none()).ok_or(ERR_FULL)?;
             *slot = Some(Entry { conn: Arc::as_ptr(conn), session: Arc::downgrade(&new) });
             Ok(Arc::clone(&new))
         })?;
@@ -1146,6 +1150,15 @@ impl Dev for Mount {
             crate::proc::set_errstr(core::str::from_utf8(before.as_bytes()).unwrap_or(""));
         }
         qid.ok().map(|qid| qid.version).filter(|&version| version != 0)
+    }
+
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Server
+    }
+
+    /// The server's records have the right ones.
+    fn perm(&self, _qid: Qid) -> crate::Result<u32> {
+        Ok(0)
     }
 
     /// The Chan is the same one: the qid of the reply is not looked at.

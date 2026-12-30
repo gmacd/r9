@@ -49,8 +49,8 @@ fn serve_files(
             let name = &names[&fid];
             let path = name.trim_start_matches('f').parse().unwrap_or(0);
             let qid = crate::chan::Qid { path, version: 5, ty: 0 };
-            let stat = crate::dev::record_of(crate::dev::MOUNT, qid, name);
-            Some(encoded(tag, &R::Stat { stat }))
+            let record = crate::dev::record_of(crate::dev::MOUNT, qid, name);
+            Some(encoded(tag, &R::Stat { stat: record.stat() }))
         }
         _ => None,
     };
@@ -264,8 +264,8 @@ fn scripts_share_the_text_of_their_interpreter() {
             server.script = Some(Box::new(move |tag, request: &T| match *request {
                 T::Stat { .. } => {
                     let qid = crate::chan::Qid { path: 1, version: 1, ty: 0 };
-                    let stat = crate::dev::record_of(crate::dev::MOUNT, qid, "f");
-                    Some(encoded(tag, &R::Stat { stat }))
+                    let record = crate::dev::record_of(crate::dev::MOUNT, qid, "f");
+                    Some(encoded(tag, &R::Stat { stat: record.stat() }))
                 }
                 _ => files(tag, request),
             }));

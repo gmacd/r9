@@ -23,7 +23,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::chan::{Chan, Node, Private, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_EXISTS, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED, Name};
+use crate::dev::{
+    self, Dev, ERR_BADARG, ERR_EXISTS, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED, Name, Owner,
+};
 use crate::qlock::QLock;
 use crate::syscall::{ENV_VALUE_MAX, OEXEC, ORCLOSE, ORDWR, OTRUNC};
 
@@ -205,9 +207,13 @@ impl Dev for Env {
         })
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Caller
+    }
+
     /// Variables are made in the directory.
-    fn perm(&self, qid: Qid) -> u32 {
-        if qid.is_dir() { 0o777 } else { 0o666 }
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(if qid.is_dir() { 0o700 } else { 0o600 })
     }
 
     fn length(&self, chan: &Chan) -> crate::Result<u64> {
@@ -300,6 +306,7 @@ mod tests {
 
     use super::*;
     use crate::arch::preempt_after;
+    use crate::dev::ERR_PERM;
     use crate::dev::{ERR_LONGNAME, NAME_MAX};
     use crate::proc::{Pid, State, lock_for_test, reset_for_test, up, uproc, with_table};
     use crate::syscall::{OREAD, OWRITE};
@@ -413,9 +420,8 @@ mod tests {
     fn a_truncating_open_empties_the_value() {
         let _guard = setup();
         dev::write(&*make("v", OWRITE).expect("it is made"), 0, b"old").expect("it writes");
-        for mode in [OEXEC | OTRUNC, 128 | OTRUNC] {
-            assert_eq!(open("v", mode).err(), Some(ERR_BADARG));
-        }
+        assert_eq!(open("v", OEXEC | OTRUNC).err(), Some(ERR_PERM));
+        assert_eq!(open("v", 128 | OTRUNC).err(), Some(ERR_BADARG));
         open("v", OWRITE).expect("it opens");
         assert_eq!(value("v").expect("it reads"), b"old");
         open("v", OWRITE | OTRUNC).expect("it opens");

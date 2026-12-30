@@ -112,7 +112,7 @@ pub use input::{CHANGES_LEN, KEYS_LEN, MESSAGES_LEN};
 use input::{ERR_SMALL, Key, Keyboard, MOUSE_LEN, Mouse};
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Owner};
 use crate::devcons;
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
@@ -281,12 +281,16 @@ impl Dev for Inputs {
         dev::record_of(dev::INPUT, qid, name).encode(buf)
     }
 
-    fn perm(&self, qid: Qid) -> u32 {
-        match qid.path {
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(match qid.path {
             ROOT_PATH => 0o555,
-            MOUSE_PATH | KBD_PATH => 0o444,
-            _ => 0o222,
-        }
+            MOUSE_PATH | KBD_PATH => 0o400,
+            _ => 0o200,
+        })
     }
 
     /// Each file opens only for what it does.  `OTRUNC` does nothing to a driver's, which
@@ -413,7 +417,7 @@ mod tests {
         let mut buf = [0; 1024];
         let len = INPUTS.read(&root, 0, &mut buf).expect("the directory reads");
         let mut at = 0;
-        for (name, mode) in [("mouse", 0o444), ("mousein", 0o222), ("kbd", 0o444), ("kbdin", 0o222)]
+        for (name, mode) in [("mouse", 0o400), ("mousein", 0o200), ("kbd", 0o400), ("kbdin", 0o200)]
         {
             let end = at + ninep::record_len(&buf[at..len]).expect("a size");
             let stat = ninep::Stat::decode(&buf[at..end]).expect("the record decodes");

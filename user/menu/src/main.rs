@@ -89,7 +89,7 @@ fn open_window(menu: &Menu) -> Result<(), Error> {
     let _ = libr9::on_note(|note| note == "hangup" && libr9::exits(""));
     libr9::change_groups(libr9::RFNAMEG | libr9::RFNOTEG)?;
     let (width, height) = menu.size();
-    let server = File::open(SERVER, libr9::ORDWR)?;
+    let server = libr9::open_post(SERVER)?;
     let spec = format!("-m -r 0 0 {width} {height} -l menu");
     libr9::screen::open_window(&server, &spec)
 }

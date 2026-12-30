@@ -9,8 +9,8 @@ ps \- list processes
 .SH DESCRIPTION
 .I Ps
 prints a line for each process.
-It has the process's number, the time that it ran itself and the time that the kernel ran for it,
-in minutes and seconds, what it does or waits for, and the name of its program.
+It has the user that the process belongs to, the process's number,
+the time that it ran itself and the time that the kernel ran for it, in minutes and seconds, what it does or waits for, and the name of its program.
 With
 .B -r
 the time since its start comes before the two others.

@@ -354,8 +354,8 @@ pub(super) fn serve_versions(
                 return Some(encoded(tag, &R::Error { name: "ask me no questions" }));
             };
             let qid = crate::chan::Qid { path: 1, version, ty: 0 };
-            let stat = crate::dev::record_of(crate::dev::MOUNT, qid, "f1");
-            Some(encoded(tag, &R::Stat { stat }))
+            let record = crate::dev::record_of(crate::dev::MOUNT, qid, "f1");
+            Some(encoded(tag, &R::Stat { stat: record.stat() }))
         }
         _ => None,
     };

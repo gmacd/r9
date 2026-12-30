@@ -9,6 +9,7 @@ pub(crate) mod load;
 mod smp;
 mod text;
 mod times;
+mod user;
 mod write;
 
 fn noop(_arg: usize) {}

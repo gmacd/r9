@@ -17,8 +17,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, Private, Qid};
+use crate::proc::{Maker, User};
 use crate::shared::Shared;
 use crate::sleep::Wait;
+use crate::syscall::{ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The most bytes a path holds: the limit the open path enforces.
 pub const PATH_MAX: usize = 256;
@@ -220,8 +222,25 @@ pub(crate) fn read_at(bytes: &[u8], offset: u64, buf: &mut [u8]) -> usize {
     n
 }
 
-/// The owner's name a device gives its files, until there are users.
-pub const OWNER: &str = "r9";
+/// Whose a file of a device is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Owner {
+    /// The host's owner, whoever that is now.
+    Host,
+    /// Whoever asks.
+    Caller,
+    /// Who made it, and is not the host's owner.
+    Maker(Maker),
+    /// Only the server knows, which makes the file's stat record and checks who does what.
+    Server,
+}
+
+impl Owner {
+    /// The owner of what the running process makes.
+    pub fn of_new() -> Owner {
+        Maker::caller().map_or(Owner::Host, Owner::Maker)
+    }
+}
 
 /// A device: the files it serves in its own tree.  Every operation
 /// defaults to failing, so a device implements only what it serves.
@@ -270,13 +289,14 @@ pub trait Dev: Sync {
         Err(ERR_UNSUPPORTED)
     }
 
-    /// The permissions of the device's file `qid`, which its stat records show: what
-    /// can be done with it, since the device itself checks nothing against them.  The
-    /// default is a directory where no file can be made and a file that reads and
-    /// writes.
-    fn perm(&self, qid: Qid) -> u32 {
-        if qid.is_dir() { 0o555 } else { 0o666 }
-    }
+    /// Whose the device's file `qid` is.  There is no default, so that no device forgets it.
+    fn owner(&self, qid: Qid) -> Owner;
+
+    /// The permissions of the device's file `qid`, which its stat records show and which
+    /// [`open`] and [`create`] check.  This says what each may do, so the device itself checks
+    /// only what its file can do at all.  The error for a file that nothing can be done with, as
+    /// when it is gone, is what the open fails with.
+    fn perm(&self, qid: Qid) -> crate::Result<u32>;
 
     /// How long the file `chan` names is now, or an error when the device knows no
     /// length for it, which is the default.
@@ -600,12 +620,59 @@ pub fn wstat(chan: &Chan, buf: &[u8]) -> crate::Result<()> {
     DEVICES[chan.dev()].dev.wstat(chan, buf)
 }
 
+/// Fail unless the running process may do with the file `qid` of `dev` what the bits `needs` say:
+/// 4 to read, 2 to write and 1 to execute.  Everybody has the rights of others, the host's owner
+/// also those of the group, and the owner all three.  What any of them allows is allowed.
+fn check(dev: &dyn Dev, qid: Qid, needs: u32) -> crate::Result<()> {
+    let classes = match dev.owner(qid) {
+        Owner::Server => return Ok(()),
+        Owner::Caller => 0o111,
+        Owner::Host if crate::proc::is_host_owner() => 0o111,
+        Owner::Maker(maker) if maker.is_caller() => 0o111,
+        Owner::Maker(_) if crate::proc::is_host_owner() => 0o011,
+        Owner::Host | Owner::Maker(_) => 0o001,
+    };
+    let perm = dev.perm(qid)?;
+    let bits = [0, 3, 6].into_iter().filter(|class| classes >> class & 1 != 0);
+    let allowed = bits.fold(0, |bits, class| bits | perm >> class & 7);
+    if needs & !allowed == 0 { Ok(()) } else { Err(ERR_PERM) }
+}
+
+/// Fail with [`ERR_PERM`] unless the running process may remove the file `qid`, now or at a
+/// close.  One that is gone gives the error of its device.
+fn check_remove(dev: &dyn Dev, qid: Qid) -> crate::Result<()> {
+    dev.perm(qid)?;
+    let is_owner = match dev.owner(qid) {
+        Owner::Caller | Owner::Server => true,
+        Owner::Host => false,
+        Owner::Maker(maker) => maker.is_caller(),
+    };
+    if is_owner || crate::proc::is_host_owner() { Ok(()) } else { Err(ERR_PERM) }
+}
+
+/// What [`check`] needs for an open with `mode`.
+fn open_needs(mode: u64) -> u32 {
+    let access = match mode & 3 {
+        OREAD => 4,
+        OWRITE => 2,
+        ORDWR => 6,
+        _ => 1,
+    };
+    if mode & OTRUNC != 0 { access | 2 } else { access }
+}
+
 /// Open the file `chan` names with `mode`, asking its device, and return the
 /// Chan to use from now on, which keeps the mode.  The members of a union
 /// directory are opened with it.  [`OCEXEC`](crate::syscall::OCEXEC) is about
-/// the descriptor and not the file, so it is no part of `mode`.
+/// the descriptor and not the file, so it is no part of `mode`.  Fails with [`ERR_PERM`] when the
+/// running process has not the right to.
 pub fn open(chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
-    let opened = DEVICES[chan.dev()].dev.open(chan, mode)?;
+    let dev = DEVICES[chan.dev()].dev;
+    check(dev, chan.qid(), open_needs(mode))?;
+    if mode & ORCLOSE != 0 {
+        check_remove(dev, chan.qid())?;
+    }
+    let opened = dev.open(chan, mode)?;
     if opened.set_open(mode) {
         opened.open_members()?;
     }
@@ -614,9 +681,11 @@ pub fn open(chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
 
 /// Make the file `name` in the directory `dir` with `perm`, asking the
 /// directory's device, and return the Chan of it, open with `mode`, as
-/// [`open`] does.
+/// [`open`] does.  Fails with [`ERR_PERM`] when the running process may not write the directory.
 pub fn create(dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
-    let made = DEVICES[dir.dev()].dev.create(dir, name, mode, perm)?;
+    let dev = DEVICES[dir.dev()].dev;
+    check(dev, dir.qid(), 2)?;
+    let made = dev.create(dir, name, mode, perm)?;
     made.set_open(mode);
     Ok(made)
 }
@@ -624,12 +693,14 @@ pub fn create(dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Ar
 /// Remove the file `chan` names, asking its device, which takes back what it
 /// keeps for `chan` even when it fails, as [`Dev::remove`] says: nothing more
 /// can be done with `chan`, so this takes the caller's reference to it.  A
-/// remove by way of another reference fails.
+/// remove by way of another reference fails.  Only the owner of the file and the host's may.
 pub fn remove(chan: Arc<Chan>) -> crate::Result<()> {
+    let dev = DEVICES[chan.dev()].dev;
+    check_remove(dev, chan.qid())?;
     if !chan.set_gone() {
         return Err(ERR_NOENT);
     }
-    DEVICES[chan.dev()].dev.remove(&chan)
+    dev.remove(&chan)
 }
 
 /// Give back to its device what it keeps for `chan`, for the last reference as
@@ -665,34 +736,58 @@ pub fn write(chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
     DEVICES[chan.dev()].dev.write(chan, offset, buf)
 }
 
-/// The stat record of the file `name` on device `dev` with qid `qid`: the
-/// device's letter as the type and instance 0 as the device number, the mode
-/// [`Dev::perm`] gives, with the directory bit when the qid says directory, the
-/// owner [`OWNER`], and no times and no length.  Devices encode it with
-/// [`Stat::encode`](ninep::Stat::encode), and a directory read hands
-/// its children to [`read_records`].
-pub fn record_of<'a>(dev: usize, qid: Qid, name: &'a str) -> ninep::Stat<'a> {
+/// The stat record of a file of a device, which has the names of its owner.
+pub struct Record<'a> {
+    dev: usize,
+    qid: Qid,
+    name: &'a str,
+    length: u64,
+    uid: User,
+    gid: User,
+}
+
+impl Record<'_> {
+    /// The record, with the permissions that [`Dev::perm`] gives, the directory bit when the qid
+    /// says directory, and no times.  A file that is only its server's has the host's owner.
+    pub fn stat(&self) -> ninep::Stat<'_> {
+        let Device { letter, dev } = &DEVICES[self.dev];
+        ninep::Stat {
+            ty: (*letter).into(),
+            dev: 0,
+            qid: self.qid,
+            mode: dev.perm(self.qid).unwrap_or(0)
+                | if self.qid.is_dir() { ninep::DMDIR } else { 0 },
+            atime: 0,
+            mtime: 0,
+            length: self.length,
+            name: self.name,
+            uid: self.uid.as_str(),
+            gid: self.gid.as_str(),
+            muid: self.uid.as_str(),
+        }
+    }
+
+    /// Write the record into `buf`, as [`Stat::encode`](ninep::Stat::encode) does.
+    pub fn encode(&self, buf: &mut [u8]) -> crate::Result<usize> {
+        self.stat().encode(buf)
+    }
+}
+
+/// The stat record of the file `name` on device `dev` with qid `qid`, and no length.
+pub fn record_of(dev: usize, qid: Qid, name: &str) -> Record<'_> {
     record_with_len(dev, qid, name, 0)
 }
 
 /// The stat record of the file `name` on device `dev` with qid `qid`
-/// and the byte length `length`, as [`record_of`] is but with the
-/// length a device's files carry in it.
-pub fn record_with_len<'a>(dev: usize, qid: Qid, name: &'a str, length: u64) -> ninep::Stat<'a> {
-    let Device { letter, dev } = &DEVICES[dev];
-    ninep::Stat {
-        ty: (*letter).into(),
-        dev: 0,
-        qid,
-        mode: dev.perm(qid) | if qid.is_dir() { ninep::DMDIR } else { 0 },
-        atime: 0,
-        mtime: 0,
-        length,
-        name,
-        uid: OWNER,
-        gid: OWNER,
-        muid: OWNER,
-    }
+/// and the byte length `length`.
+pub fn record_with_len(dev: usize, qid: Qid, name: &str, length: u64) -> Record<'_> {
+    let gid = crate::proc::host_owner();
+    let uid = match DEVICES[dev].dev.owner(qid) {
+        Owner::Host | Owner::Server => gid,
+        Owner::Caller => crate::proc::user(),
+        Owner::Maker(maker) => maker.user(),
+    };
+    Record { dev, qid, name, length, uid, gid }
 }
 
 /// The most bytes a stat record holds: the header's bytes plus four
@@ -700,6 +795,13 @@ pub fn record_with_len<'a>(dev: usize, qid: Qid, name: &'a str, length: u64) -> 
 /// lengths — the bound the directory read's scratch buffer holds.
 pub(crate) const RECORD_MAX: usize =
     ninep::HEADER_LEN + 4 * (ninep::STR_HEADER_LEN + crate::chan::NAME_LEN);
+
+/// The most bytes that the stat record of a file of the kernel's own holds, whose users have names of
+/// at most [`USER_LEN`](crate::proc::USER_LEN) bytes.
+const OWN_RECORD_MAX: usize = ninep::HEADER_LEN
+    + 4 * ninep::STR_HEADER_LEN
+    + crate::chan::NAME_LEN
+    + 3 * crate::proc::USER_LEN;
 
 /// Write the stat records of the directory's children into `buf`,
 /// returning the bytes written: whole records, as many as fit, the
@@ -728,7 +830,7 @@ pub fn read_records_with_len(
     let mut written = 0;
     let mut before = 0u64;
     for (qid, name, length) in children {
-        let mut scratch = [0u8; RECORD_MAX];
+        let mut scratch = [0u8; OWN_RECORD_MAX];
         let n = record_with_len(dev, qid, name.as_ref(), length).encode(&mut scratch)?;
         if before + n as u64 <= offset {
             before += n as u64;
@@ -754,3 +856,6 @@ pub fn read_records_with_len(
 pub fn open_directory(mode: u64) -> crate::Result<()> {
     if mode == crate::syscall::OREAD { Ok(()) } else { Err(ERR_BADARG) }
 }
+
+#[cfg(test)]
+mod tests;

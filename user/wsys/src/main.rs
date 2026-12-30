@@ -143,9 +143,10 @@ fn runs_already() -> bool {
     libr9::change_groups(libr9::RFNAMEG).and_then(|()| mount_posted()).is_ok()
 }
 
-/// Mount what is posted on `/mnt`, which only a server that runs lets do.
+/// Mount what is posted on `/mnt`, which only a server that runs lets do, and only one that this user
+/// can trust.
 fn mount_posted() -> Result<(), Error> {
-    let posted = File::open(POSTED, libr9::ORDWR)?;
+    let posted = libr9::open_post(POSTED)?;
     libr9::path_mount(&posted, "/mnt", libr9::MREPL, None)
 }
 
@@ -308,7 +309,8 @@ fn keep_only(fds: &[u64]) -> Result<(), Error> {
 /// given the descriptor does not stay.
 fn post(connection: &File) -> Result<(), Error> {
     let number = format!("{}", connection.fd());
-    if mount_posted().is_err_and(|err| err.as_str() == HUNG_UP) {
+    let is_free = |err: Error| [HUNG_UP, libr9::ERR_OTHERS_POST].contains(&err.as_str());
+    if mount_posted().is_err_and(is_free) {
         libr9::path_remove(POSTED)?;
     }
     let posted =

@@ -234,7 +234,7 @@ fn check_console_stat() {
     let console = File::open("/dev/cons", libr9::OREAD).and_then(|file| file.stat());
     expect(console.is_ok_and(|stat| stat.ty == u16::from(b'c')), "the console has another type");
     let dir = path_stat("/env").map(|stat| (stat.ty, stat.mode));
-    expect(dir == Ok((b'e'.into(), libr9::DMDIR | 0o777)), "/env has the wrong mode");
+    expect(dir == Ok((b'e'.into(), libr9::DMDIR | 0o700)), "/env has the wrong mode");
     libr9::println!("scripts: stat ok");
 }
 

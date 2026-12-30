@@ -111,6 +111,7 @@ mod sched;
 mod stop;
 pub mod text;
 mod times;
+mod user;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, free_replaced};
 pub use broken::{BROKEN_DEFAULT, BROKEN_MAX, broken_limit, own_page, set_broken_limit, with_room};
@@ -135,11 +136,18 @@ pub use stop::{
 };
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};
+pub use user::{
+    ERR_BADUSER, ERR_SHARED, Maker, NOBODY, USER_LEN, User, become_user, host_owner, is_host_owner,
+    places, set_host_owner, user,
+};
 
 include!("../../../lib/syscalls.rs");
 
 /// The number of process table slots.
 pub const NPROC: usize = 64;
+
+/// How many of them only the host's owner can use.
+const NPROC_KEPT: usize = 6;
 
 /// The time slice in ticks: the machine's timer tick counts the ticks the
 /// process then running has used in the CPU's
@@ -343,6 +351,8 @@ pub(crate) struct Proc {
     /// The number of the group of processes that get a note together, or 0 for a
     /// kernel process.
     note_group: usize,
+    /// Whom it belongs to.
+    user: User,
     /// The reason this process died, held in its slot from then on until its parent collects
     /// it with [`wait`].
     reason: DeathReason,
@@ -439,6 +449,7 @@ impl Proc {
             stops: stop::Stops::NONE,
             notes: None,
             note_group: 0,
+            user: User::FIRST,
             reason: DeathReason::new(),
             wait_rendez: crate::sleep::Rendez::new(),
             timeout: None,
@@ -526,6 +537,9 @@ impl SleepPoint {
 pub(crate) struct Table {
     next_pid: Pid,
     next_note_group: usize,
+    /// The host's owner, and whether [`set_host_owner`] has named them.
+    owner: User,
+    has_owner: bool,
     pub(crate) procs: [Proc; NPROC],
     pub(crate) runq: sched::RunQueue,
     /// Whether each CPU found the run queue empty when it last looked, and has not been called
@@ -545,6 +559,8 @@ impl Table {
         Table {
             next_pid: 1,
             next_note_group: 1,
+            owner: User::FIRST,
+            has_owner: false,
             procs: [const { Proc::new() }; NPROC],
             runq: sched::RunQueue::new(),
             is_idle: [false; MAX_CPUS],
@@ -564,7 +580,12 @@ impl Table {
     /// The slot of the first free process, or `None` when the table is
     /// full.
     fn free_slot(&self) -> Option<usize> {
-        self.procs.iter().position(|proc| proc.state == State::Free)
+        self.free_slot_in(NPROC)
+    }
+
+    /// The slot of the first free process among the first `places`.
+    fn free_slot_in(&self, places: usize) -> Option<usize> {
+        self.procs[..places].iter().position(|proc| proc.state == State::Free)
     }
 
     /// The slot holding `pid`, or `None` when no live process holds it.

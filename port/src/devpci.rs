@@ -17,7 +17,7 @@ use core::fmt::Write;
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, Text};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, Owner, Text};
 use crate::once::Once;
 use crate::pci::{CONFIG_LEN, NUM_BARS};
 use crate::syscall::OREAD;
@@ -216,9 +216,13 @@ impl Dev for Pci {
         }
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
     /// Nothing here is written.
-    fn perm(&self, qid: Qid) -> u32 {
-        if qid.is_dir() { 0o555 } else { 0o444 }
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(if qid.is_dir() { 0o555 } else { 0o444 })
     }
 
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {

@@ -241,7 +241,7 @@ fn a_read_only_disk_is_not_written() {
     assert!(device.open(chan(File::Part(0, DATA)), OREAD).is_ok());
     assert_eq!(device.open(chan(File::Part(0, DATA)), ORDWR).err(), Some(ERR_PERM));
     assert_eq!(device.write(&chan(File::Part(0, DATA)), 0, b"x"), Err(ERR_PERM));
-    assert_eq!(device.perm(File::Part(0, DATA).qid()), 0o440);
+    assert_eq!(device.perm(File::Part(0, DATA).qid()), Ok(0o440));
 }
 
 /// One Chan at a time has a disk open for writing, and readers don't count.

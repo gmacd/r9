@@ -30,7 +30,7 @@ use core::cell::UnsafeCell;
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Qid};
-use crate::dev::{self, Connection, Dev};
+use crate::dev::{self, Connection, Dev, Owner};
 use crate::mcslock::IrqLock;
 use crate::proc::note;
 use crate::qlock::QLock;
@@ -43,6 +43,9 @@ pub const ERR_CLOSED: &str = "write on closed pipe";
 
 /// The number of pipes in the table.
 pub const NPIPES: usize = 32;
+
+/// How many of them only the host's owner can have.
+const KEPT: usize = 4;
 
 /// The names of the two ends.
 const NAMES: [&str; 2] = ["data", "data1"];
@@ -356,9 +359,13 @@ impl Dev for Pipes {
         Ok(())
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Caller
+    }
+
     /// An end is for the processes that hold it.
-    fn perm(&self, _qid: Qid) -> u32 {
-        0o600
+    fn perm(&self, _qid: Qid) -> crate::Result<u32> {
+        Ok(0o600)
     }
 
     /// The stat record of an end: its length is the bytes waiting for it.
@@ -374,7 +381,7 @@ impl Dev for Pipes {
 /// there is no memory for a Chan.  Dropping a Chan closes its end, and so does
 /// failing to make it, so both are tried before either error is returned.
 pub fn make() -> crate::Result<(Arc<Chan>, Arc<Chan>)> {
-    let (slot, generation) = PIPES
+    let (slot, generation) = PIPES[..crate::proc::places(NPIPES, KEPT)]
         .iter()
         .enumerate()
         .find_map(|(slot, pipe)| Some((slot, pipe.take()?)))

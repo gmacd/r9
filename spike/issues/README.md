@@ -97,3 +97,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-102 | A window shows the last program's picture before the next one draws | done |
 | S-103 | `shutdown` and `reboot` | done |
 | S-104 | A test can take all of the machine's memory | done |
+| S-105 | A disk that fails to read can leave a wstat half done | open |

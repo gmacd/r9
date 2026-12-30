@@ -17,6 +17,9 @@
 //!   in 11 columns and the others in 21, each with a blank after it.  A decimal number
 //!   written to it sets the seconds, which anybody may.  Until then the machine's clock,
 //!   if [`set_time`] was given one, says what the time is, and else it is since boot.
+//! - `user`: the user that the process belongs to that reads.  A write has the writer belong to
+//!   the user it names, as [`proc::become_user`] says.
+//! - `hostowner`: the host's owner.  A write names another, as [`proc::set_host_owner`] says.
 //! - `null` reads as the end of the file, and `zero` as zeros, and both take any write.
 //!
 //! A write to `cons` prints the valid UTF-8 prefix of its bytes and returns the
@@ -33,9 +36,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, Private, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_NOMEM, ERR_PERM, ERR_UNSUPPORTED, Text};
+use crate::dev::{
+    self, Dev, ERR_BADARG, ERR_NOENT, ERR_NOMEM, ERR_PERM, ERR_UNSUPPORTED, Owner, Text,
+};
 use crate::devcons::{self, RawHold};
-use crate::proc::{self, Pid};
+use crate::proc::{self, Pid, User};
 use crate::qlock::QLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
@@ -67,10 +72,12 @@ const CONSCTL_PATH: u64 = 4;
 const PID_PATH: u64 = 5;
 const PPID_PATH: u64 = 6;
 const TIME_PATH: u64 = 7;
+const USER_PATH: u64 = 8;
+const HOSTOWNER_PATH: u64 = 9;
 
 /// The console's files, by the qid the device gives them and their
 /// names: the one list the walk, the stat and the directory read share.
-const CONSOLE_CHILDREN: [(Qid, &str); 7] = [
+const CONSOLE_CHILDREN: [(Qid, &str); 9] = [
     file(CONS_PATH, "cons"),
     file(NULL_PATH, "null"),
     file(ZERO_PATH, "zero"),
@@ -78,6 +85,8 @@ const CONSOLE_CHILDREN: [(Qid, &str); 7] = [
     file(PID_PATH, "pid"),
     file(PPID_PATH, "ppid"),
     file(TIME_PATH, "time"),
+    file(USER_PATH, "user"),
+    file(HOSTOWNER_PATH, "hostowner"),
 ];
 
 const fn file(path: u64, name: &str) -> (Qid, &str) {
@@ -184,6 +193,22 @@ impl Dev for Console {
         dev::record_of(dev::CONSOLE, qid, name).encode(buf)
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        if qid.is_dir() {
+            return Ok(0o555);
+        }
+        Ok(match qid.path {
+            CONSCTL_PATH => 0o222,
+            PID_PATH | PPID_PATH => 0o444,
+            TIME_PATH | HOSTOWNER_PATH => 0o644,
+            _ => 0o666,
+        })
+    }
+
     /// The files have no length to cut, so `OTRUNC`, which a create of a file
     /// that exists asks for, does nothing to them.  A file that only gives is opened to
     /// read, and `consctl` to write.
@@ -230,6 +255,8 @@ impl Dev for Console {
             PID_PATH => Ok(number(caller()?.pid).read_at(offset, buf)),
             PPID_PATH => Ok(number(caller()?.parent).read_at(offset, buf)),
             TIME_PATH => Ok(time().read_at(offset, buf)),
+            USER_PATH => Ok(dev::read_at(caller()?.user.as_str().as_bytes(), offset, buf)),
+            HOSTOWNER_PATH => Ok(dev::read_at(proc::host_owner().as_str().as_bytes(), offset, buf)),
             _ => Err(ERR_UNSUPPORTED),
         }
     }
@@ -251,6 +278,12 @@ impl Dev for Console {
             NULL_PATH | ZERO_PATH => Ok(buf.len()),
             CONSCTL_PATH => control(chan, buf).map(|()| buf.len()),
             TIME_PATH => set_time(decimal(buf.trim_ascii())?).map(|()| buf.len()),
+            USER_PATH => {
+                User::new(buf.trim_ascii()).and_then(proc::become_user).map(|()| buf.len())
+            }
+            HOSTOWNER_PATH => {
+                User::new(buf.trim_ascii()).and_then(proc::set_host_owner).map(|()| buf.len())
+            }
             _ => Err(ERR_UNSUPPORTED),
         }
     }
@@ -309,7 +342,8 @@ pub(crate) mod tests {
         let mut buf = [0; 1024];
         let len = Console.read(&dev, 0, &mut buf).expect("the directory reads");
         let mut at = 0;
-        for name in ["cons", "null", "zero", "consctl", "pid", "ppid", "time"] {
+        for name in ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "user", "hostowner"]
+        {
             let end = at + ninep::record_len(&buf[at..len]).expect("a size");
             let stat = ninep::Stat::decode(&buf[at..end]).expect("the record decodes");
             assert_eq!(stat.name, name);
@@ -327,6 +361,8 @@ pub(crate) mod tests {
         for (path, right) in [
             (CONS_PATH, &[OREAD, OWRITE, ORDWR, OWRITE | OTRUNC][..]),
             (TIME_PATH, &[OREAD, OWRITE, ORDWR, OWRITE | OTRUNC]),
+            (USER_PATH, &[OREAD, OWRITE, ORDWR, OWRITE | OTRUNC]),
+            (HOSTOWNER_PATH, &[OREAD, OWRITE, ORDWR, OWRITE | OTRUNC]),
             (CONSCTL_PATH, &[OWRITE, OWRITE | OTRUNC]),
             (PID_PATH, &[OREAD]),
             (PPID_PATH, &[OREAD]),
@@ -365,6 +401,31 @@ pub(crate) mod tests {
         }
         EPOCH.store(0, Ordering::Relaxed);
         crate::arch::set_test_monotonic_ns(0);
+    }
+
+    /// The files of users say who asks and who owns the host, and a write names another.
+    #[test]
+    fn the_files_of_users_read_and_write() {
+        let _lock = crate::proc::lock_for_test();
+        crate::proc::reset_for_test();
+        drop(crate::proc::run_for_test("a"));
+        let [user, owner] =
+            [USER_PATH, HOSTOWNER_PATH].map(|path| open(path, ORDWR).expect("it opens"));
+        let read = |file: &Arc<Chan>| {
+            let mut buf = [0; 40];
+            let len = dev::read(file, 0, &mut buf).expect("it reads");
+            String::from_utf8(buf[..len].to_vec()).expect("text")
+        };
+        assert_eq!((read(&user), read(&owner)), ("r9".into(), "r9".into()));
+        assert_eq!(dev::write(&owner, 0, b"a b"), Err(proc::ERR_BADUSER));
+        assert_eq!(dev::write(&owner, 0, b" eve\n"), Ok(5));
+        assert_eq!((read(&user), read(&owner)), ("eve".into(), "eve".into()));
+        assert_eq!(dev::write(&user, 0, b"none"), Ok(4));
+        assert_eq!((read(&user), read(&owner)), ("none".into(), "eve".into()));
+        for file in [&user, &owner] {
+            assert_eq!(dev::write(file, 0, b"eve"), Err(ERR_PERM));
+        }
+        crate::proc::reset_for_test();
     }
 
     /// What a read gets that must not sleep.

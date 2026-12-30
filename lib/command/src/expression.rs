@@ -4,12 +4,17 @@
 //! `!=` come after is text to compare, whatever it says.  Any other that is an operator is
 //! one, and lacks its operand when it is the last.
 
+use alloc::string::String;
+
 use crate::{OwnedStat, time};
 
 /// What an expression asks of the machine.
 pub trait Files {
     /// The stat of the file at `path`, or `None` when it can't be had.
     fn stat(&mut self, path: &str) -> Option<OwnedStat>;
+
+    /// The user of the process.
+    fn user(&mut self) -> String;
 
     /// Whether the descriptor `fd` is the console.
     fn is_console(&mut self, fd: u64) -> bool;
@@ -110,7 +115,7 @@ impl<'a> Expression<'_, 'a> {
             "-e" | "-f" | "-d" | "-r" | "-w" | "-x" | "-s" | "-A" | "-L" | "-T" => {
                 let path = self.operand(first)?;
                 let stat = if matters { self.files.stat(path) } else { None };
-                Ok(stat.is_some_and(|stat| has(&stat, first)))
+                Ok(stat.is_some_and(|stat| has(&stat, first, || self.files.user())))
             }
             _ => self.pair(first, matters),
         }
@@ -188,9 +193,10 @@ fn number(text: &str) -> Result<i64, Wrong<'_>> {
     text.parse().map_err(|_| (text, NO_NUMBER))
 }
 
-/// Whether the file with this `stat` is what `operator` asks for.  What it lets its user do
-/// is what it lets everybody do, until there are users.
-fn has(stat: &OwnedStat, operator: &str) -> bool {
+/// Whether the file with this `stat` is what `operator` asks for.  What it lets the `user` do is what
+/// it lets everybody do, its owner if that is the user, and its group if that has the user's name:
+/// who else is in a group only the server knows.
+fn has(stat: &OwnedStat, operator: &str, user: impl FnOnce() -> String) -> bool {
     let bits = match operator {
         "-f" => return !stat.is_dir(),
         "-d" => return stat.is_dir(),
@@ -203,13 +209,19 @@ fn has(stat: &OwnedStat, operator: &str) -> bool {
         "-T" => ninep::DMTMP,
         _ => return true,
     };
-    stat.mode & bits != 0
+    if bits > 0o7 {
+        return stat.mode & bits != 0;
+    }
+    let user = user();
+    let owners = if stat.uid == user { bits << 6 } else { 0 };
+    let groups = if stat.gid == user { bits << 3 } else { 0 };
+    stat.mode & (owners | groups | bits) != 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::String;
+    use alloc::format;
     use alloc::vec::Vec;
     use ninep::{DMAPPEND, DMDIR, DMEXCL, DMTMP, QTDIR, Qid, Stat};
 
@@ -233,10 +245,22 @@ mod tests {
                 "lock" => (DMEXCL | 0o600, 0, 0),
                 "temp" => (DMTMP | 0o600, 0, 0),
                 "-a" | "=" => (0o644, 0, 0),
+                "anns" => (0o600, 0, 0),
+                "groups" => (0o060, 0, 0),
+                "bobs" => (0o770, 0, 0),
                 _ => return None,
             };
+            let (uid, gid) = match path {
+                "anns" => ("ann", "bob"),
+                "groups" => ("bob", "ann"),
+                _ => ("bob", "bob"),
+            };
             let qid = Qid { ty: if mode & DMDIR != 0 { QTDIR } else { 0 }, ..Qid::default() };
-            Some(OwnedStat::from(&Stat { qid, mode, length, mtime, ..Stat::unchanged() }))
+            Some(OwnedStat::from(&Stat { qid, mode, length, mtime, uid, gid, ..Stat::unchanged() }))
+        }
+
+        fn user(&mut self) -> String {
+            "ann".into()
         }
 
         fn is_console(&mut self, fd: u64) -> bool {
@@ -259,6 +283,17 @@ mod tests {
     fn expect(rows: &[(&str, bool)]) {
         for (text, want) in rows {
             assert_eq!(result(text), Ok(*want), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_may_be_done_goes_by_the_user() {
+        for (path, may) in
+            [("anns", [true, true, false]), ("groups", [true, true, false]), ("bobs", [false; 3])]
+        {
+            for (operator, may) in ["-r", "-w", "-x"].into_iter().zip(may) {
+                assert_eq!(result(&format!("{operator} {path}")), Ok(may), "{operator} {path}");
+            }
         }
     }
 

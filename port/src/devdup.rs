@@ -18,7 +18,7 @@
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, NAME_LEN, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_BADFD, ERR_NOENT};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_BADFD, ERR_NOENT, Owner};
 use crate::fd::{FdGroup, NFD};
 use crate::syscall::OREAD;
 
@@ -150,13 +150,17 @@ impl Dev for Dup {
         dev::record_of(dev::DUP, chan.qid(), name).encode(buf)
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Caller
+    }
+
     /// What can be done with `n` is what the descriptor was opened for.
-    fn perm(&self, qid: Qid) -> u32 {
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
         if qid.is_dir() {
-            return 0o555;
+            return Ok(0o555);
         }
         let file = File::at(qid);
-        if file.is_ctl { 0o400 } else { file.held().map_or(0, |held| held.access_bits() * 0o100) }
+        if file.is_ctl { Ok(0o400) } else { Ok(file.held()?.access_bits() * 0o100) }
     }
 
     /// Open `n` as [`Chan::check_access`] allows, which leaves the file as it
@@ -199,7 +203,7 @@ mod tests {
     use super::*;
     use crate::arch::preempt_after;
     use crate::chan::tests::{closes, masked_closes};
-    use crate::dev::ERR_BADUSE;
+    use crate::dev::ERR_PERM;
     use crate::proc::{lock_for_test, run_for_test};
     use crate::syscall::{OEXEC, ORCLOSE, ORDWR, OTRUNC, OWRITE};
 
@@ -275,7 +279,7 @@ mod tests {
         for gone in ["0", "0ctl", "01", "01ctl", "1ct", "ctl", "", "64", "+1"] {
             assert_eq!(walk(gone).err(), Some(ERR_NOENT));
         }
-        assert_eq!(dev::open(root(), OWRITE).err(), Some(ERR_BADARG));
+        assert_eq!(dev::open(root(), OWRITE).err(), Some(ERR_PERM));
     }
 
     /// The directory reads in pieces, a whole record at a time.
@@ -325,7 +329,7 @@ mod tests {
             let shared = open(fd, OREAD).expect("it opens");
             assert!(Arc::ptr_eq(&shared, &dir));
             assert_eq!(next(&shared), second);
-            assert_eq!(open(fd, OWRITE).err(), Some(ERR_BADUSE));
+            assert_eq!(open(fd, OWRITE).err(), Some(ERR_PERM));
             drop(shared);
             assert_eq!((opens(), closes()), before);
         }
@@ -339,15 +343,15 @@ mod tests {
         let before = closes();
         for (name, mode, err) in [
             ("0", OREAD, None),
-            ("0", OWRITE, Some(ERR_BADUSE)),
-            ("0", ORDWR, Some(ERR_BADUSE)),
-            ("0", OREAD | OTRUNC, Some(ERR_BADUSE)),
+            ("0", OWRITE, Some(ERR_PERM)),
+            ("0", ORDWR, Some(ERR_PERM)),
+            ("0", OREAD | OTRUNC, Some(ERR_PERM)),
             ("1", OWRITE | OTRUNC, None),
-            ("1", OREAD, Some(ERR_BADUSE)),
+            ("1", OREAD, Some(ERR_PERM)),
             ("2", OREAD, None),
             ("2", OWRITE, None),
             ("2", ORDWR, None),
-            ("2", OEXEC, Some(ERR_BADARG)),
+            ("2", OEXEC, Some(ERR_PERM)),
             ("2", OREAD | ORCLOSE, Some(ERR_BADARG)),
         ] {
             let held = group.get(name.parse().expect("a number")).expect("it is open");
@@ -378,9 +382,10 @@ mod tests {
                 assert_eq!(read(&ctl, past, 100).as_deref(), Ok(""));
             }
         }
-        for mode in [OWRITE, ORDWR, OEXEC, OREAD | OTRUNC, OREAD | ORCLOSE] {
-            assert_eq!(open("0ctl", mode).err(), Some(ERR_BADARG));
+        for mode in [OWRITE, ORDWR, OEXEC, OREAD | OTRUNC] {
+            assert_eq!(open("0ctl", mode).err(), Some(ERR_PERM));
         }
+        assert_eq!(open("0ctl", OREAD | ORCLOSE).err(), Some(ERR_BADARG));
         let qid = Qid { path: 1, version: 0, ty: 0 };
         let long = Chan::new_open(dev::COUNTING, qid, &[b'x'; NAME_LEN], ORDWR).expect("memory");
         for fd in 4..NFD {
@@ -446,7 +451,7 @@ mod tests {
                 }
                 Err(err) => {
                     lost |= err == ERR_BADFD;
-                    assert!(err == ERR_BADFD || mode == OWRITE && err == ERR_BADUSE);
+                    assert!(err == ERR_BADFD || mode == OWRITE && err == ERR_PERM);
                 }
             }
             assert_eq!((closes(), masked_closes()), (before + 1, masked));

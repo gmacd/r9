@@ -252,7 +252,7 @@ fn a_mounted_connection_is_the_kernels() {
         failed_with(mounted.expect("a transfer"), ERR_INUSE);
         assert_eq!((sessions(), server(conn, |server| server.sent.len())), (0, 0));
 
-        assert_eq!(path_call(page, CREATE, b"/srv/kernels", [OWRITE, 0]), 1);
+        assert_eq!(path_call(page, CREATE, b"/srv/kernels", [OWRITE, 0o600]), 1);
         assert_eq!(write_call(page, 1, b"0"), 1);
         assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
         assert_eq!(path_call(page, OPEN, b"/fd/0", [ORDWR, 0]), 2);
@@ -658,7 +658,7 @@ fn a_seek_from_the_end_asks_the_server() {
                     };
                     let qid = crate::chan::Qid { path: 300, version: 0, ty: 0 };
                     let stat = crate::dev::record_with_len(3, qid, "f300", length);
-                    Some(encoded(tag, &R::Stat { stat }))
+                    Some(encoded(tag, &R::Stat { stat: stat.stat() }))
                 }));
             });
         };

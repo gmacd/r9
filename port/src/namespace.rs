@@ -1126,8 +1126,9 @@ mod tests {
         assert!(found(&ns, b"#e/a") && found(&ns, b"/env/b"));
         assert_eq!(create(&ns, b"/env/a/x", OWRITE, 0).err(), Some(ERR_NOTDIR));
         assert_eq!(create(&ns, b"/no/x", OWRITE, 0).err(), Some(ERR_NOENT));
-        assert_eq!(create(&ns, b"/x", OWRITE, 0).err(), Some(dev::ERR_UNSUPPORTED));
-        for path in [&b"/"[..], b"#e", b"/env"] {
+        assert_eq!(create(&ns, b"/x", OWRITE, 0).err(), Some(dev::ERR_PERM));
+        assert_eq!(create(&ns, b"/", OWRITE, 0).err(), Some(dev::ERR_PERM));
+        for path in [&b"#e"[..], b"/env"] {
             assert_eq!(create(&ns, path, OWRITE, 0).err(), Some(ERR_BADARG));
         }
         assert_eq!(create(&ns, b"#z", OWRITE, 0).err(), Some(ERR_BADPATH));
@@ -1148,7 +1149,7 @@ mod tests {
             (&[(&env, MAFTER), (&cons, MBEFORE)], Some(ERR_NOCREATE)),
             (&[(&env, MREPL | MCREATE)], None),
             (&[(&cons, MREPL), (&env, MAFTER | MCREATE)], None),
-            (&[(&cons, MREPL | MCREATE), (&env, MAFTER | MCREATE)], Some(dev::ERR_UNSUPPORTED)),
+            (&[(&cons, MREPL | MCREATE), (&env, MAFTER | MCREATE)], Some(dev::ERR_PERM)),
         ];
         for (binds, err) in cases {
             for (new, flags) in binds {
