@@ -12,6 +12,7 @@ use ninep::msg::{NOFID, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, R, T};
 use ninep::{DMAPPEND, DMDIR, DMEXCL, DMTMP, Qid, Stat};
 
 const GROUPS: &str = "\
+#dev:dev:eve:eve
 ann:ann::
 bob:bob::
 dev:dev:cat:bob,ann
@@ -390,7 +391,7 @@ fn a_create_needs_write_in_the_directory_and_nothing_else() {
     for name in ["", ".", "..", "a/b", "a\nb"] {
         assert!(try_at(&mut client, ANN, &["shut"], create(name, 0, OREAD)).is_err());
     }
-    for perm in [0o1000, 0o4000, 1 << 27, 1 << 28] {
+    for perm in [0o1000, 0o2000, 0o4000, 1 << 27, 1 << 28] {
         assert!(try_at(&mut client, ANN, &["shut"], create("n", perm, OREAD)).is_err());
         let set = try_at(&mut client, ANN, &["shut", "there"], wstat(Stat { mode: perm, ..KEEP }));
         assert!(set.is_err());
@@ -518,6 +519,15 @@ fn a_wstat_goes_by_the_file_as_it_was() {
     assert_eq!((after.3, after.5), (0, 0));
 
     put(&mut client, &["f"], "ann", "ann", 0o666);
+    set(&mut client, &["f"], Stat { length: 4, ..KEEP });
+    set(&mut client, &["f"], Stat { mtime: 100, ..KEEP });
+    client.time.set(200);
+    let both = wstat(Stat { length: 0, mtime: 100, ..KEEP });
+    assert_eq!(try_at(&mut client, BOB, &["f"], &both), denied());
+    assert_eq!(try_at(&mut client, BOB, &["f"], wstat(Stat { mtime: 100, ..KEEP })), Ok(()));
+    assert_eq!(try_at(&mut client, ANN, &["f"], &both), Ok(()));
+    let after = look(&mut client, &["f"]);
+    assert_eq!((after.4, after.5), (100, 0));
     client.walk(BOB, 10, &["f"]);
     client.ok(T::Open { fid: 10, mode: OWRITE });
     set(&mut client, &["f"], Stat { mode: 0o644, ..KEEP });
@@ -539,6 +549,59 @@ fn a_leader_gives_a_file_only_from_and_to_a_group_they_lead() {
     }
     put(&mut client, &["f"], "ann", "all", 0o660);
     assert_eq!(try_at(&mut client, ANN, &["f"], wstat(to_dev)), Ok(()));
+}
+
+/// Neither a file that is taken nor one that is gone from its directory has other rules.
+#[test]
+fn an_open_file_is_changed_as_any_other() {
+    let mut client = new_client();
+    put(&mut client, &["f"], "ann", "dev", DMEXCL | 0o664);
+    client.walk(BOB, 10, &["f"]);
+    client.ok(T::Open { fid: 10, mode: OWRITE });
+    client.write(10, 0, b"four");
+    assert_eq!(steps(&mut client, DAN, &["f"]), Ok(1));
+    client.walk(DAN, 11, &["f"]);
+    assert_eq!(client.stat(11).2, 4);
+    assert_eq!(try_at(&mut client, CAT, &["f"], wstat(Stat { mode: 0o664, ..KEEP })), Ok(()));
+    let taken = wstat(Stat { mode: DMEXCL | 0o664, ..KEEP });
+    assert_eq!(try_at(&mut client, CAT, &["f"], &taken), Ok(()));
+    client.walk(CAT, 12, &["f"]);
+    client.walk(ANN, 13, &["f"]);
+    assert_eq!(try_at(&mut client, ANN, &["f"], |fid| T::Remove { fid }), Ok(()));
+    client.refused(T::Wstat { fid: 10, stat: Stat { mode: 0o600, ..KEEP } }, ERR_PERM);
+    client.ok(T::Wstat { fid: 10, stat: Stat { length: 1, ..KEEP } });
+    client.ok(T::Wstat { fid: 12, stat: Stat { mode: 0o600, mtime: 7, ..KEEP } });
+    client.refused(T::Wstat { fid: 13, stat: Stat { name: "g", ..KEEP } }, fileserver::ERR_GONE);
+}
+
+/// `none` gains nothing by a line, and one's own name is a group without one.
+#[test]
+fn names_that_no_line_can_change() {
+    let mut client = new_client();
+    let lines = "none:none:none:none\ndev:dev:none:none,bob\n";
+    client.server.set_groups(Groups::new(lines).unwrap());
+    put(&mut client, &["f"], "zed", "dev", 0o060);
+    assert_eq!(who_opens(&mut client, &["f"], OREAD), [BOB, ZED]);
+    assert_eq!(try_at(&mut client, NONE, &["f"], wstat(Stat { mode: 0, ..KEEP })), denied());
+    assert_eq!(try_at(&mut client, ZED, &["f"], wstat(Stat { gid: "zed", ..KEEP })), Ok(()));
+    assert_eq!(look(&mut client, &["f"]).1, "zed");
+}
+
+/// With the checks off a change reads the disk no more than it has to, however many files the
+/// directory has.
+#[test]
+fn a_change_does_not_read_the_whole_directory() {
+    let disk = Disk::formatted(BLOCKS);
+    let mut client = Client::new(disk.mount());
+    let files = if cfg!(miri) { 40 } else { 400 };
+    (0..files).for_each(|at| client.file(&format!("{at}"), b""));
+    client.walk(NONE, 10, &[&format!("{}", files - 1)]);
+    let most = 10;
+    for stat in [KEEP, Stat { mode: 0o600, ..KEEP }, Stat { mtime: 5, gid: "dev", ..KEEP }] {
+        disk.0.borrow_mut().reads_left = most;
+        client.ok(T::Wstat { fid: 10, stat });
+        disk.mend();
+    }
 }
 
 #[test]
@@ -602,9 +665,12 @@ fn who_changed_a_file_last_goes_with_its_time() {
     assert_eq!(muid(&mut client, &["d", "f"]), "cat");
     client.write(10, 0, b"");
     assert_eq!(muid(&mut client, &["d", "f"]), "cat");
+    assert_eq!(try_at(&mut client, BOB, &["d", "f"], open(OWRITE | OTRUNC)), Ok(()));
+    assert_eq!(muid(&mut client, &["d", "f"]), "bob");
+    assert_eq!(try_at(&mut client, CAT, &["d", "f"], wstat(Stat { mtime: 9, ..KEEP })), Ok(()));
     assert_eq!(try_at(&mut client, ANN, &["d", "f"], group), Ok(()));
     assert_eq!(muid(&mut client, &["d", "f"]), "cat");
-    let length = wstat(Stat { length: 0, ..KEEP });
+    let length = wstat(Stat { length: 1, ..KEEP });
     assert_eq!(try_at(&mut client, ANN, &["d", "f"], length), Ok(()));
     assert_eq!(muid(&mut client, &["d", "f"]), "ann");
 

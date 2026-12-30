@@ -2,6 +2,8 @@
 
 use alloc::string::String;
 
+use ninep::{DMDIR, Qid};
+
 use crate::table::ERR_NOMEM;
 
 /// The most bytes in the name of a user or group.
@@ -44,15 +46,27 @@ impl Name {
     }
 }
 
-/// Whose a file is, and its mode as in a stat record.
+/// What a stat record says of a file, but for its name.
 #[derive(Clone, Copy, Debug)]
-pub struct Access {
+pub struct Attributes {
+    pub qid: Qid,
+    pub mode: u32,
+    pub atime: u32,
+    pub mtime: u32,
+    pub length: u64,
     pub uid: Name,
     pub gid: Name,
-    pub mode: u32,
+    pub muid: Name,
 }
 
-/// The groups and who is in them: a line `id:name:leader:member,member` for each.  Of two lines
+impl Attributes {
+    pub(crate) fn is_dir(&self) -> bool {
+        self.mode & DMDIR != 0
+    }
+}
+
+/// The groups and who is in them: a line `id:name:leader:member,member` for each, and lines that begin
+/// with `#`, which say nothing.  Of two lines
 /// for one name the first counts.  A user is in the group of their own name without a line, and
 /// leads that when no line gives it a leader or members.
 #[derive(Default)]
@@ -71,7 +85,8 @@ impl Groups {
 
     /// The leader and the members of the group `name`, both empty when there is no such line.
     fn find(&self, name: &str) -> (&str, &str) {
-        let line = self.text.lines().find(|line| line.split(':').nth(1) == Some(name));
+        let mut lines = self.text.lines().filter(|line| !line.starts_with('#'));
+        let line = lines.find(|line| line.split(':').nth(1) == Some(name));
         let mut fields = line.unwrap_or("").split(':').skip(2);
         (fields.next().unwrap_or(""), fields.next().unwrap_or(""))
     }
@@ -94,7 +109,7 @@ impl Groups {
 
     /// Whether `user` has all the permissions `wanted` for a file: each may come from another of
     /// the sets of bits that count for them.
-    pub fn allow(&self, file: &Access, user: &str, wanted: u32) -> bool {
+    pub fn allow(&self, file: &Attributes, user: &str, wanted: u32) -> bool {
         let mut bits = file.mode;
         if owns(file, user) {
             bits |= file.mode >> 6 | file.mode >> 3;
@@ -106,12 +121,12 @@ impl Groups {
     }
 
     /// Whether `user` may set the mode and the time of a file.
-    pub fn may_administer(&self, file: &Access, user: &str) -> bool {
+    pub fn may_administer(&self, file: &Attributes, user: &str) -> bool {
         owns(file, user) || self.has_leader(file.gid.as_str(), user)
     }
 
     /// Whether `user` may give a file to the group `group`.
-    pub fn may_regroup(&self, file: &Access, user: &str, group: &str) -> bool {
+    pub fn may_regroup(&self, file: &Attributes, user: &str, group: &str) -> bool {
         owns(file, user) && self.has_member(group, user)
             || self.has_leader(file.gid.as_str(), user) && self.has_leader(group, user)
     }
@@ -121,6 +136,6 @@ fn is_somebody(user: &str) -> bool {
     !user.is_empty() && user != NOBODY
 }
 
-fn owns(file: &Access, user: &str) -> bool {
+fn owns(file: &Attributes, user: &str) -> bool {
     is_somebody(user) && file.uid.as_str() == user
 }

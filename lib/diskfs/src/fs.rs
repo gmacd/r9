@@ -1,6 +1,6 @@
 //! The files and directories, each known by the path number of its qid.
 
-use fileserver::{Access, By, Id, Name};
+use fileserver::{Attributes, By, Id, Name};
 use ninep::{DMAPPEND, DMDIR, Qid, Stat};
 
 use crate::file::Bitmap;
@@ -277,11 +277,20 @@ impl<D: Device> Fs<D> {
         Ok(self.inode(id)?.1.mode)
     }
 
-    /// The owner, the group and the mode.
-    pub fn access(&mut self, id: Id) -> Result<Access, &'static str> {
+    /// What the file `id` is.
+    pub fn attributes(&mut self, id: Id) -> Result<Attributes, &'static str> {
         let (_, inode) = self.inode(id)?;
-        let (uid, gid) = (Name::new(inode.uid.as_str())?, Name::new(inode.gid.as_str())?);
-        Ok(Access { uid, gid, mode: inode.mode })
+        let name = |owner: &Owner| Name::new(owner.as_str());
+        Ok(Attributes {
+            qid: self.qid_of(id, &inode),
+            mode: inode.mode,
+            atime: inode.atime,
+            mtime: inode.mtime,
+            length: inode.length,
+            uid: name(&inode.uid)?,
+            gid: name(&inode.gid)?,
+            muid: name(&inode.muid)?,
+        })
     }
 
     /// The qid, whose version is 0 once all changes have ended.  Contents may have changed
@@ -609,7 +618,7 @@ impl<D: Device> Fs<D> {
     /// Make the changes `wanted` has over [`Stat::unchanged`]: the name, the mode but for
     /// [`DMDIR`], the mtime, the length of a file, and the uid, gid and muid.  Any
     /// other is refused, and then nothing changes.  A file that has been removed has no
-    /// name to change.  The muid is the user of `by` when `wanted` has none.
+    /// name to change.  A new length or mtime makes the user of `by` the muid, unless `wanted` has one.
     pub fn wstat(&mut self, id: Id, wanted: &Stat<'_>, by: By<'_>) -> Result<(), &'static str> {
         self.check_writable()?;
         const KEEP: Stat<'static> = Stat::unchanged();
@@ -628,7 +637,10 @@ impl<D: Device> Fs<D> {
             inode.mode = wanted.mode;
         }
         let user = owner(by.uid)?;
-        let slot = self.check_rename(id, ino, &inode, wanted.name)?;
+        let renamed = match self.check_rename(id, ino, &inode, wanted.name)? {
+            Some(slot) => Some((slot, self.read_used(inode.parent)?)),
+            None => None,
+        };
         if wanted.length != KEEP.length {
             if wanted.length > FILE_MAX {
                 return Err(ERR_FILEMAX);
@@ -656,8 +668,7 @@ impl<D: Device> Fs<D> {
         inode.version = inode.version.wrapping_add(1);
         let len = if wanted.length == KEEP.length { inode.length } else { wanted.length };
         self.resize(ino, &mut inode, len)?;
-        if let Some(slot) = slot {
-            let mut above = self.read_used(inode.parent)?;
+        if let Some((slot, mut above)) = renamed {
             self.store_slot(&mut above, slot, &Entry::new(ino, wanted.name)?.encode())?;
             touch(&mut above, user, by.time);
             self.write_inode(inode.parent, &above)?;

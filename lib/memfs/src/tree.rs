@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use fileserver::{
-    Access, By, ERR_GONE, ERR_ISDIR, ERR_NOMEM, FID_COST, Id, Name, Table, reserve_one, shrink,
+    Attributes, By, ERR_GONE, ERR_ISDIR, ERR_NOMEM, FID_COST, Id, Name, Table, reserve_one, shrink,
     trim,
 };
 use ninep::{DMDIR, Qid, Stat};
@@ -276,13 +276,10 @@ impl fileserver::Tree for Tree {
         self.above(id)
     }
 
-    fn qid(&mut self, id: Id) -> Result<Qid, &'static str> {
-        self.qid_of(id)
-    }
-
-    fn access(&mut self, id: Id) -> Result<Access, &'static str> {
-        let owner = Name::new(OWNER)?;
-        Ok(Access { uid: owner, gid: owner, mode: self.node(id)?.mode })
+    fn attributes(&mut self, id: Id) -> Result<Attributes, &'static str> {
+        let Stat { qid, mode, atime, mtime, length, uid, gid, muid, .. } = self.stat_of(id)?;
+        let [uid, gid, muid] = [Name::new(uid)?, Name::new(gid)?, Name::new(muid)?];
+        Ok(Attributes { qid, mode, atime, mtime, length, uid, gid, muid })
     }
 
     fn walk(&mut self, dir: Id, name: &str) -> Result<Id, &'static str> {

@@ -1,7 +1,7 @@
 //! The file system as the tree of a file server.
 
-use fileserver::{Access, By, Id, Tree, USER_MAX};
-use ninep::{Qid, Stat};
+use fileserver::{Attributes, By, Id, Tree, USER_MAX};
+use ninep::Stat;
 
 use crate::{Device, Fs, OWNER_MAX, ROOT};
 
@@ -16,12 +16,8 @@ impl<D: Device> Tree for Fs<D> {
         Fs::parent(self, id)
     }
 
-    fn qid(&mut self, id: Id) -> Result<Qid, &'static str> {
-        Fs::qid(self, id)
-    }
-
-    fn access(&mut self, id: Id) -> Result<Access, &'static str> {
-        Fs::access(self, id)
+    fn attributes(&mut self, id: Id) -> Result<Attributes, &'static str> {
+        Fs::attributes(self, id)
     }
 
     fn walk(&mut self, dir: Id, name: &str) -> Result<Id, &'static str> {

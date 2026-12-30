@@ -6,7 +6,7 @@ use ninep::msg::{
 };
 use ninep::{DMAPPEND, DMDIR, DMEXCL, Qid, Stat};
 
-use crate::access::{ERR_BADUSER, ERR_PERM, EXECUTE, Groups, Name, READ, WRITE};
+use crate::access::{Attributes, ERR_BADUSER, ERR_PERM, EXECUTE, Groups, Name, READ, WRITE};
 use crate::table::Table;
 use crate::tree::{By, ERR_GONE, Id, Tree, new_mode};
 
@@ -217,18 +217,21 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         f(&mut self.tree, By { uid: self.users[user as usize].as_str(), time })
     }
 
-    /// Fail unless `user` has the permissions `wanted` for the file `id`.
-    fn check(&mut self, id: Id, user: u8, wanted: u32) -> Result<(), &'static str> {
-        let file = self.tree.access(id)?;
-        let user = self.users[user as usize];
-        let is_allowed = !self.has_checks || self.groups.allow(&file, user.as_str(), wanted);
+    /// Fail unless `user` has the permissions `wanted` for `file`.
+    fn check(&self, file: &Attributes, user: u8, wanted: u32) -> Result<(), &'static str> {
+        let user = &self.users[user as usize];
+        let is_allowed = !self.has_checks || self.groups.allow(file, user.as_str(), wanted);
         if is_allowed { Ok(()) } else { Err(ERR_PERM) }
     }
 
     /// Fail unless `user` may change the directory that the file `id` is in.
     fn check_above(&mut self, id: Id, user: u8) -> Result<(), &'static str> {
+        if !self.has_checks {
+            return Ok(());
+        }
         let dir = self.tree.parent(id)?;
-        self.check(dir, user, WRITE)
+        let dir = self.tree.attributes(dir)?;
+        self.check(&dir, user, WRITE)
     }
 
     fn fid(&self, fid: u32) -> Result<&Fid, &'static str> {
@@ -356,9 +359,10 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         }
         self.check_new_fid(fid)?;
         let root = self.tree.root();
-        let qid = self.tree.qid(root)?;
+        let qid = self.tree.attributes(root)?.qid;
+        let users = self.user_count;
         let user = self.user(uname)?;
-        self.put_fid(fid, root, user)?;
+        self.put_fid(fid, root, user).inspect_err(|_| self.user_count = users)?;
         Ok(R::Attach { qid })
     }
 
@@ -368,15 +372,16 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         if newfid != fid {
             self.check_new_fid(newfid)?;
         }
+        let mut dir = if names.is_empty() { None } else { Some(self.tree.attributes(file)?) };
         let mut qids = [Qid::default(); MAXWELEM];
         let mut walked = 0;
         for name in names {
-            let next = self
-                .check_step(file, user, name)
-                .and_then(|()| self.tree.walk(file, name))
-                .and_then(|next| Ok((next, self.tree.qid(next)?)));
-            match next {
-                Ok(next) => (file, qids[walked]) = next,
+            let is_allowed = dir.is_none_or(|dir| self.may_step(file, &dir, user, name));
+            let next = if is_allowed { self.tree.walk(file, name) } else { Err(ERR_PERM) };
+            match next.and_then(|next| Ok((next, self.tree.attributes(next)?))) {
+                Ok((next, attributes)) => {
+                    (file, dir, qids[walked]) = (next, Some(attributes), attributes.qid);
+                }
                 Err(err) if walked == 0 => return Err(err),
                 Err(_) => break,
             }
@@ -388,31 +393,30 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         Ok(R::Walk { qids: Qids::new(&qids[..walked])? })
     }
 
-    /// Fail unless `user` may look `name` up in `dir`.  The step up from the root leads nowhere
-    /// and needs nothing.  What is no directory is left to the tree to refuse.
-    fn check_step(&mut self, dir: Id, user: u8, name: &str) -> Result<(), &'static str> {
-        let is_dir = self.tree.access(dir)?.mode & DMDIR != 0;
-        if !is_dir || dir == self.tree.root() && name == ".." {
-            return Ok(());
-        }
-        self.check(dir, user, EXECUTE)
+    /// Whether `user` may look `name` up in the directory `id`, which is `dir`.  The step up from
+    /// the root leads nowhere and needs nothing.  What is no directory is left to the tree to
+    /// refuse.
+    fn may_step(&self, id: Id, dir: &Attributes, user: u8, name: &str) -> bool {
+        !dir.is_dir()
+            || id == self.tree.root() && name == ".."
+            || self.check(dir, user, EXECUTE).is_ok()
     }
 
     fn open(&mut self, fid: u32, mode: u8) -> Result<R<'static>, &'static str> {
         let (file, user) = self.closed_fid(fid)?;
-        let file_mode = self.tree.access(file)?.mode;
-        check_open_mode(mode, file_mode & DMDIR != 0)?;
-        self.check(file, user, open_needs(mode))?;
+        let attributes = self.tree.attributes(file)?;
+        check_open_mode(mode, attributes.is_dir())?;
+        self.check(&attributes, user, open_needs(mode))?;
         if mode & ORCLOSE != 0 {
             self.check_above(file, user)?;
         }
-        if file_mode & DMEXCL != 0
+        if attributes.mode & DMEXCL != 0
             && self.fids.values().any(|fid| fid.file == file && fid.open.is_some())
         {
             return Err(ERR_EXCL);
         }
         self.tree.open(file)?;
-        let is_emptied = mode & OTRUNC != 0 && file_mode & DMAPPEND == 0;
+        let is_emptied = mode & OTRUNC != 0 && attributes.mode & DMAPPEND == 0;
         let emptied = match is_emptied {
             true => self.change(user, |tree, by| tree.empty(file, by)),
             false => Ok(()),
@@ -430,18 +434,22 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
     ) -> Result<R<'static>, &'static str> {
         let (dir, user) = self.closed_fid(fid)?;
         check_open_mode(mode, perm & DMDIR != 0)?;
-        let above = self.tree.access(dir)?.mode;
-        if above & DMDIR != 0 {
-            self.check(dir, user, WRITE)?;
+        let above = self.tree.attributes(dir)?;
+        if above.is_dir() {
+            self.check(&above, user, WRITE)?;
         }
-        let perm = new_mode(perm, above);
+        let perm = new_mode(perm, above.mode);
         self.tree.check_open_room()?;
         let file = self.change(user, |tree, by| tree.create(dir, name, perm, by))?;
         if let Err(err) = self.tree.open(file) {
             let _ = self.change(user, |tree, by| tree.remove(file, by));
             return Err(err);
         }
-        let qid = self.finish_open(fid, file, mode, Ok(()))?;
+        let opened = self.finish_open(fid, file, mode, Ok(()));
+        if opened.is_err() {
+            let _ = self.change(user, |tree, by| tree.remove(file, by));
+        }
+        let qid = opened?;
         Ok(R::Create { qid, iounit: self.max_data() })
     }
 
@@ -456,7 +464,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         done: Result<(), &'static str>,
     ) -> Result<Qid, &'static str> {
         let opened = done.and_then(|()| {
-            let qid = self.tree.qid(file)?;
+            let qid = self.tree.attributes(file)?.qid;
             let fid = self.fids.get_mut(fid).ok_or(ERR_NOFID)?;
             fid.file = file;
             fid.open = Some(Open::new(mode));
@@ -486,7 +494,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         }
         let count = count.min(self.max_data()) as usize;
         let buf = &mut records[..count];
-        let len = if self.tree.access(file)?.mode & DMDIR != 0 {
+        let len = if self.tree.attributes(file)?.is_dir() {
             self.read_dir(fid, offset, buf)?
         } else {
             let len = self.tree.read(file, offset, buf)?;
@@ -525,7 +533,8 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
 
     /// Make the changes that `wanted` has over what the file `id` is, when `user` may make each
     /// of them as the file is now.  A value the file has already is no change, and the type and
-    /// device are not looked at, as the kernel puts its own there.
+    /// device are not looked at, as the kernel puts its own there.  A new length sets the mtime and
+    /// the muid, so with one a value given for these is a change in any case.
     fn wstat(
         &mut self,
         id: Id,
@@ -534,23 +543,27 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         records: &mut [u8; MSIZE],
     ) -> Result<(), &'static str> {
         const KEEP: Stat<'static> = Stat::unchanged();
-        let len = self.tree.stat(id, records)?;
-        let now = Stat::decode(&records[..len])?;
-        let changes = Stat {
-            ty: KEEP.ty,
-            dev: KEEP.dev,
-            qid: change(wanted.qid, now.qid, KEEP.qid),
-            mode: change(wanted.mode, now.mode, KEEP.mode),
-            atime: change(wanted.atime, now.atime, KEEP.atime),
-            mtime: change(wanted.mtime, now.mtime, KEEP.mtime),
-            length: change(wanted.length, now.length, KEEP.length),
-            name: change(wanted.name, now.name, KEEP.name),
-            uid: change(wanted.uid, now.uid, KEEP.uid),
-            gid: change(wanted.gid, now.gid, KEEP.gid),
-            muid: change(wanted.muid, now.muid, KEEP.muid),
-        };
+        let mut changes = Stat { ty: KEEP.ty, dev: KEEP.dev, ..*wanted };
+        if changes == KEEP {
+            return self.change(user, |tree, by| tree.wstat(id, &KEEP, by));
+        }
+        let now = self.tree.attributes(id)?;
+        keep_equal(&mut changes.qid, now.qid, KEEP.qid);
+        keep_equal(&mut changes.mode, now.mode, KEEP.mode);
+        keep_equal(&mut changes.atime, now.atime, KEEP.atime);
+        keep_equal(&mut changes.length, now.length, KEEP.length);
+        keep_equal(&mut changes.uid, now.uid.as_str(), KEEP.uid);
+        keep_equal(&mut changes.gid, now.gid.as_str(), KEEP.gid);
+        if changes.length == KEEP.length {
+            keep_equal(&mut changes.mtime, now.mtime, KEEP.mtime);
+            keep_equal(&mut changes.muid, now.muid.as_str(), KEEP.muid);
+        }
+        if changes.name != KEEP.name {
+            let len = self.tree.stat(id, records)?;
+            keep_equal(&mut changes.name, Stat::decode(&records[..len])?.name, KEEP.name);
+        }
         if self.has_checks {
-            self.check_changes(id, user, &changes)?;
+            self.check_changes(id, &now, user, &changes)?;
         }
         if (changes.qid, changes.atime) != (KEEP.qid, KEEP.atime) {
             return Err(ERR_FIXED);
@@ -561,29 +574,35 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         self.change(user, |tree, by| tree.wstat(id, &changes, by))
     }
 
-    /// Fail unless `user` may make each of `changes` to the file `id`.
-    fn check_changes(&mut self, id: Id, user: u8, changes: &Stat<'_>) -> Result<(), &'static str> {
+    /// Fail unless `user` may make each of `changes` to the file `id`, which is `file`.
+    fn check_changes(
+        &mut self,
+        id: Id,
+        file: &Attributes,
+        user: u8,
+        changes: &Stat<'_>,
+    ) -> Result<(), &'static str> {
         const KEEP: Stat<'static> = Stat::unchanged();
         if changes.name != KEEP.name {
             self.check_above(id, user)?;
         }
         if changes.length != KEEP.length {
-            self.check(id, user, WRITE)?;
+            self.check(file, user, WRITE)?;
         }
-        let file = self.tree.access(id)?;
-        let user = self.users[user as usize];
-        let user = user.as_str();
+        let user = self.users[user as usize].as_str();
         let is_administered = (changes.mode, changes.mtime) != (KEEP.mode, KEEP.mtime);
-        let is_refused = is_administered && !self.groups.may_administer(&file, user)
-            || changes.gid != KEEP.gid && !self.groups.may_regroup(&file, user, changes.gid)
+        let is_refused = is_administered && !self.groups.may_administer(file, user)
+            || changes.gid != KEEP.gid && !self.groups.may_regroup(file, user, changes.gid)
             || (changes.uid, changes.muid) != (KEEP.uid, KEEP.muid);
         if is_refused { Err(ERR_PERM) } else { Ok(()) }
     }
 }
 
-/// `wanted`, or `keep` when it is what there is `now`.
-fn change<U: PartialEq>(wanted: U, now: U, keep: U) -> U {
-    if wanted == now { keep } else { wanted }
+/// Have `wanted` be `keep`, which stands for no change, when it is what there is `now`.
+fn keep_equal<U: PartialEq>(wanted: &mut U, now: U, keep: U) {
+    if *wanted == now {
+        *wanted = keep;
+    }
 }
 
 /// The permissions for a file that an open with `mode` needs.
