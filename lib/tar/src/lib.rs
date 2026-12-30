@@ -22,7 +22,7 @@ mod tests;
 
 use alloc::string::String;
 
-pub use header::{Format, end, header};
+pub use header::{Format, Header, end, header};
 pub use names::{destination, is_asked_for};
 pub use options::{Options, Verb};
 pub use reader::{Reader, Source};

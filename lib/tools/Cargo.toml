@@ -8,3 +8,4 @@ cformat = { path = "../cformat" }
 command = { path = "../command" }
 ninep = { path = "../ninep" }
 regexp = { path = "../regexp" }
+tar = { path = "../tar" }

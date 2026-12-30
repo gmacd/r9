@@ -42,20 +42,20 @@ An error is printed on the standard error and is the exit status as for r9's oth
 **r9** The list is r9's own, of what is met on r9 and beside it. Formats are known by the marks that their own specifications give:
 
 - At the start: ELF, with its machine and whether it is a program, an object, a library or a dump; gzip, bzip2, xz, zstd, zip; `ar`; PNG, GIF, JPEG,
-  TIFF, BMP; PDF, PostScript; WAVE, AVI, AIFF, FLAC, Ogg, MP3 with an ID3 tag; a flattened device tree; `cpio` with a header in ASCII; a DOS program;
+  TIFF, BMP; PDF, PostScript; WAVE, AVI, AIFF, FLAC, Ogg, MP3 with an ID3 tag; a flattened device tree; Doom's game data; WebAssembly; WebP, MP4; `cpio` with a header in ASCII; a DOS program;
   UTF-16 and UTF-8 with a mark of the byte order.
 - `#!` and a path is a script of the program whose name ends the path.
 - A `tar` archive by the sum in its header, as `lib/tar` knows it.
-- Images as r9's own programs write them: five numbers of 11 places, each with a blank after it, the first the depth or the channels. A subfont is an image
-  with three more such numbers behind it. A font is a text of two numbers, and then lines of two or three numbers and a name.
+- Images of Plan 9: five fields of 11 places, each with a blank after it, the first the depth or the channels, the others the corners. A subfont begins in the same way
+  and isn't told from an image. A font is a text with two numbers on the first line, and then lines of two or three numbers and a name.
 - A page of the manual or another text for `troff`: the first line begins with `.` and one of its common requests.
 - Mail: three or more header lines at the start, among them of `from`, `to`, `date`, `subject`, `received`. A mailbox begins with `From `.
 - HTML: the text begins with `<!doctype html` or `<html`, in letters of either case.
-- Sources, from words at the start of lines. Rust: `use`, `pub`, `fn`, `impl`, `mod`, `let`. C: `#include`, `#define`, `typedef`, `static`, `struct`, `void`, `int`.
+- Sources, from words at the start of lines. Rust: `use`, `pub`, `fn`, `impl`, `mod`, `let`, `#[` and `///`. C: `#include`, `#define`, `typedef`, `static`, `struct`, `void`, `int`, `char`.
   Three such lines are needed, and a `;` or a `{`. The language with more of them is taken.
 - English: ASCII, at least 100 bytes, four of five of them letters or blanks, a blank for every 12 bytes or more, and `e` and `t` among the five most frequent letters.
 - Random bytes, as of an unknown compressed or encrypted file, are called binary, like other bytes. Plan 9 calls them encrypted, which is a guess.
-- What is no file of a server, no pipe and no file of the boot archive is a device. It isn't read, as that can wait or change something.
+- What is no file of a server or of the boot archive, no pipe and no variable is a device, and so is a window's console. It isn't read, as that can wait or change something.
 - An error is printed on the standard error too, and is the status.
 
 ## bc
@@ -75,7 +75,7 @@ An error is printed on the standard error and is the exit status as for r9's oth
 - **p9** `length` of 0 is 0, and zeros at the front don't count: that of `.05` is 1. That of 100 is 3.
 - `+ - * / % ^`, `++ --` before and behind, `== <= >= != < >`, `= += -= *= /= %= ^=`.
 - **p9** `^` binds tightest and to the right, then `* / %`, then `+ -`, both to the left, then assignment, to the right. A `-` in front binds like the one between:
-  `-2^2` is -4.
+  `-2^2` is -4. **r9** Behind another operator it takes the power that follows and no more: `8/-2*2` is -8. In Plan 9 all that binds tighter than `-` belongs to it.
 - **p9** Comparisons are only for `if`, `while` and `for`. There an expression without one is true if it isn't 0.
 - **p9** `.` alone is the number that was printed last.
 - Statements: `E`, `{ S ; ... }`, `print E`, `if (E) S`, `while (E) S`, `for (E; E; E) S`, nothing, `break`, `quit`, `"text"`, `return E`, `return`.
@@ -83,6 +83,7 @@ An error is printed on the standard error and is the exit status as for r9's oth
 - `define f(a, b[]) {`, newline, `auto c, d[]`, statements, `}`. Arguments go by value, arrays too. `auto` variables are 0 at first, and what they were before is there
   again after the call. All others are global, and a function that is called sees the `auto` ones of its caller.
 - **p9** A function without `return` gives 0.
+- **r9** The statement of an `if`, `while` or `for` can stand on the next line. In Plan 9 a newline there is an empty statement.
 - **r9** `print E, E` isn't there. An `auto` line can stand only at the beginning. There can be several.
 
 ### What is printed
@@ -104,7 +105,7 @@ An error is printed on the standard error and is the exit status as for r9's oth
 - `%`: a - b * (a/b), with the quotient at s digits. **p9** Its scale is max(s+sb, sa). It has the sign of a.
 - `^`: the fraction of the exponent is dropped. min(sa*|b|, max(s, sa)). **p9** For a negative exponent, 1 is divided by that, at s digits.
 - **p9** A number read in another base has as many decimal digits after the point as it has digits there, cut.
-- `scale` is 0 at first, `ibase` and `obase` are 10. **r9** An assignment to them takes the whole part. `scale` goes from 0 to 1000 (99 in Plan 9), `ibase` from 2 to 16,
+- `scale` is 0 at first, `ibase` and `obase` are 10. **r9** An assignment to them takes the whole part. `scale` goes from 0 to 100000 (99 in Plan 9), `ibase` from 2 to 16,
   `obase` from 2 to 1000000. All else is an error.
 - **p9** An index is a whole number from 0, the fraction is dropped. Plan 9 has 2048 places. **r9** 65536.
 - Division by 0 and the root of a negative number are errors.
@@ -114,11 +115,11 @@ An error is printed on the standard error and is the exit status as for r9's oth
 - **r9** An error is printed with the file's name and the line. What was typed or read of that statement is dropped, what the functions had put aside is back in place,
   and it goes on with the next line. At the end the status says so. Plan 9 prints errors among the results.
 - **r9** An interrupt ends what is being calculated, and not `bc`, if it reads from a terminal.
-- **r9** There are limits, so that no input can use up the memory or the stack: digits in a number (100000), calls in each other (1000), and brackets and statements in each other (100).
+- **r9** There are limits, so that a slip of the finger doesn't use up the memory or the time: digits in a number (1000000), calls in each other (1000), and brackets and statements in each other (100).
 
 ### The library
 
 `-l` sets `scale` to 50 (**p9**) and has `s(x)` sine, `c(x)` cosine, `e(x)`, `l(x)` logarithm to e, `a(x)` arctangent and `j(n, x)` the Bessel function of whole order n.
 
 - **r9** The functions are written anew, from the series that any textbook has. They calculate with more digits, and cut the result to `scale`. Whatever `ibase` is, they work.
-  `l` of 0 or less is an error. In Plan 9 it is a large negative number.
+  `l` of 0 or less is an error, that of a division by 0 or of the root of a negative number. In Plan 9 it is a large negative number.
