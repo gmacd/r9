@@ -30,7 +30,7 @@ use core::cell::UnsafeCell;
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Qid};
-use crate::dev::{self, Connection, Dev};
+use crate::dev::{self, Connection, Dev, Owner};
 use crate::mcslock::IrqLock;
 use crate::proc::note;
 use crate::qlock::QLock;
@@ -356,9 +356,13 @@ impl Dev for Pipes {
         Ok(())
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Caller
+    }
+
     /// An end is for the processes that hold it.
-    fn perm(&self, _qid: Qid) -> u32 {
-        0o600
+    fn perm(&self, _qid: Qid) -> crate::Result<u32> {
+        Ok(0o600)
     }
 
     /// The stat record of an end: its length is the bytes waiting for it.

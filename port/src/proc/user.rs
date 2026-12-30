@@ -32,7 +32,7 @@ pub struct User {
 
 impl User {
     /// The host's owner until [`set_host_owner`] names another.
-    pub(super) const FIRST: User = User::known(crate::dev::OWNER);
+    pub(super) const FIRST: User = User::known("r9");
 
     /// The user of the name `name`, which keeps the rules.
     const fn known(name: &str) -> User {
@@ -60,6 +60,21 @@ impl User {
 /// The host's owner.
 pub fn host_owner() -> User {
     with_table(|table| table.owner)
+}
+
+/// The user of the running process, or the host's owner when there is none.
+pub fn user() -> User {
+    with_table(|table| asker(table))
+}
+
+/// Whether the running process is the host's owner's, as is what runs without one.
+pub fn is_host_owner() -> bool {
+    with_table(|table| asker(table) == table.owner)
+}
+
+fn asker(table: &Table) -> User {
+    let me = up().and_then(|me| table.slot_of(me));
+    me.map_or(table.owner, |idx| table.procs[idx].user)
 }
 
 /// Have the running process belong to `user` from now on, in a new note group, and stop after an

@@ -1,0 +1,152 @@
+//! Who may do what with the files of the devices.
+
+use super::*;
+use crate::namespace::{self, Nspace};
+use crate::proc::{become_user, lock_for_test, regroup, reset_for_test, run_for_test};
+use crate::syscall::{OEXEC, ORCLOSE, RFENVG, RFFDG, RFNAMEG};
+
+/// What each file of the kernel lets the host's owner do, and everybody else: 4 to read, 2 to
+/// write and 1 to execute.
+const FILES: [(&str, u32, u32); 34] = [
+    ("/", 5, 5),
+    ("/boot", 5, 5),
+    ("/dev", 5, 5),
+    ("/dev/cons", 6, 6),
+    ("/dev/null", 6, 6),
+    ("/dev/zero", 6, 6),
+    ("/dev/consctl", 2, 2),
+    ("/dev/pid", 4, 4),
+    ("/dev/ppid", 4, 4),
+    ("/dev/time", 6, 4),
+    ("/dev/user", 6, 6),
+    ("/dev/hostowner", 6, 4),
+    ("#w", 5, 5),
+    ("#w/wdctl", 6, 4),
+    ("#$/pci", 5, 5),
+    ("#f", 5, 5),
+    ("#f/fb", 6, 0),
+    ("#f/fbctl", 6, 0),
+    ("#i", 5, 5),
+    ("#i/mouse", 4, 0),
+    ("#i/kbd", 4, 0),
+    ("#i/mousein", 2, 0),
+    ("#i/kbdin", 2, 0),
+    ("#A", 5, 5),
+    ("#A/audio", 2, 0),
+    ("#A/volume", 6, 0),
+    ("#A/audiostat", 4, 4),
+    ("#S", 5, 5),
+    ("#u/usb", 5, 5),
+    ("#u/usb/ctl", 4, 4),
+    ("/srv", 7, 7),
+    ("#g", 7, 7),
+    ("/env", 7, 7),
+    ("/env/v", 6, 6),
+];
+
+/// A running process of the user `name`, and its name space.
+fn run_as(name: &str) -> Arc<Nspace> {
+    drop(run_for_test(name));
+    if name != "r9" {
+        become_user(User::new(name.as_bytes()).expect("a name")).expect("the owner may");
+    }
+    let ns = namespace::boot().expect("there is memory");
+    drop(namespace::create(&ns, b"/env/v", OWRITE, 0).expect("the environment is one's own"));
+    ns
+}
+
+#[test]
+fn each_file_is_for_whom_it_says() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    for name in ["r9", "ann", "none"] {
+        let ns = run_as(name);
+        for (path, host, others) in FILES {
+            let chan = namespace::lookup(&ns, path.as_bytes(), true).expect(path);
+            let dev = DEVICES[chan.dev()].dev;
+            let allowed = if name == "r9" { host } else { others };
+            for needs in 1..8 {
+                let is_allowed = needs & !allowed == 0;
+                let result = check(dev, chan.qid(), needs);
+                assert_eq!(
+                    result,
+                    if is_allowed { Ok(()) } else { Err(ERR_PERM) },
+                    "{path} {name}"
+                );
+            }
+        }
+    }
+    reset_for_test();
+}
+
+/// An open needs what it is for, by whatever name the file is reached, and a refused one is not
+/// seen by the device.
+#[test]
+fn an_open_needs_what_it_is_for() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let ns = run_as("ann");
+    let open = |path: &str, mode| {
+        namespace::lookup(&ns, path.as_bytes(), true).and_then(|chan| open(chan, mode)).err()
+    };
+    let bin = namespace::lookup(&ns, b"/bin", false).expect("it is there");
+    let console = namespace::lookup(&ns, b"#c", true).expect("it is there");
+    ns.bind(&console, &bin, crate::syscall::MREPL).expect("it binds");
+    for path in ["/dev/time", "#c/time", "/bin/time"] {
+        assert_eq!(open(path, OREAD), None);
+        for mode in [OWRITE, ORDWR, OREAD | OTRUNC, OWRITE | ORCLOSE] {
+            assert_eq!(open(path, mode), Some(ERR_PERM), "{path} {mode}");
+        }
+        assert_eq!(namespace::create(&ns, path.as_bytes(), OWRITE, 0o666).err(), Some(ERR_PERM));
+    }
+    assert_eq!(open("/dev/cons", OEXEC), Some(ERR_PERM));
+    assert_eq!(open("#i/kbd", OREAD), Some(ERR_PERM));
+    drop(run_for_test("owner"));
+    assert_eq!(open("#i/kbd", OREAD), None);
+    reset_for_test();
+}
+
+/// Only the host's owner takes a name away that is the host's, and everybody a variable.
+#[test]
+fn a_remove_is_for_the_owner() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    drop(run_for_test("owner"));
+    let ns = namespace::boot().expect("there is memory");
+    for (path, perm) in [("/srv/post", 0o666), ("#g/segment", ninep::DMDIR | 0o777)] {
+        let mode = if perm & ninep::DMDIR != 0 { OREAD } else { OWRITE };
+        drop(namespace::create(&ns, path.as_bytes(), mode, perm).expect(path));
+    }
+    let owner = crate::proc::up();
+    let anns = run_as("ann");
+    for path in ["/srv/post", "#g/segment"] {
+        assert_eq!(namespace::remove(&anns, path.as_bytes()), Err(ERR_PERM));
+    }
+    assert_eq!(namespace::remove(&anns, b"/env/v"), Ok(()));
+    regroup(RFFDG | RFNAMEG | RFENVG).expect("there is memory");
+    crate::mach::mach().current.store(owner.expect("it runs"), Ordering::Relaxed);
+    for path in ["/srv/post", "#g/segment"] {
+        assert_eq!(namespace::remove(&ns, path.as_bytes()), Ok(()));
+    }
+    reset_for_test();
+}
+
+/// A file's record names whoever is the host's owner now, and a variable's whoever asks.
+#[test]
+fn a_record_has_the_owners_name() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    drop(run_for_test("owner"));
+    crate::proc::set_host_owner(User::new(b"eve").expect("a name")).expect("it is the first");
+    drop(run_for_test("other"));
+    become_user(User::new(b"ann").expect("a name")).expect("the owner may");
+    let ns = namespace::boot().expect("there is memory");
+    for (path, uid) in [("/dev/cons", "eve"), ("/env", "ann")] {
+        let chan = namespace::lookup(&ns, path.as_bytes(), true).expect(path);
+        let mut buf = [0; RECORD_MAX];
+        let len = stat(&chan, &mut buf).expect("a record");
+        let stat = ninep::Stat::decode(&buf[..len]).expect("it decodes");
+        assert_eq!((stat.uid, stat.gid, stat.muid), (uid, "eve", uid));
+    }
+    reset_for_test();
+}

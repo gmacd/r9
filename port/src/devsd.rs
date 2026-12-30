@@ -41,7 +41,7 @@ use disktable::{Partition, WHOLE};
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{
     self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_EXISTS, ERR_NOENT, ERR_NOMEM, ERR_PERM,
-    ERR_UNSUPPORTED, Name, Text,
+    ERR_UNSUPPORTED, Name, Owner, Text,
 };
 use crate::devfb::ERR_INUSE;
 use crate::mcslock::IrqLock;
@@ -533,14 +533,18 @@ impl Dev for Disks {
         }
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
     /// The partitions of a read-only disk only read.
-    fn perm(&self, qid: Qid) -> u32 {
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
         let is_read_only = |n: usize| self.is_read_only(n) == Ok(true);
-        match File::of(qid) {
+        Ok(match File::of(qid) {
             File::Root | File::Disk(_) => 0o555,
             File::Part(n, _) if is_read_only(n) => 0o440,
             File::Part(..) | File::Ctl(_) => 0o660,
-        }
+        })
     }
 
     /// `OTRUNC` does nothing to the files, whose lengths can't change.

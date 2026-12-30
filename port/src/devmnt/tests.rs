@@ -21,6 +21,7 @@ use crate::proc::{
 };
 use crate::syscall::{ORDWR, OREAD, OWRITE};
 use crate::testalloc::{aside, unlimited, with_allocations, without_allocation};
+use ninep::Stat;
 use ninep::msg::Qids;
 
 mod interrupt;
@@ -351,7 +352,19 @@ impl Server {
             }
             T::Stat { .. } => {
                 let name = format!("n{}", qid.path);
-                return encoded(tag, &R::Stat { stat: dev::record_of(3, qid, &name) });
+                let names =
+                    Stat { name: &name, uid: "r9", gid: "r9", muid: "r9", ..Stat::unchanged() };
+                let stat = Stat {
+                    ty: b'e'.into(),
+                    dev: 0,
+                    qid,
+                    mode: 0o600,
+                    atime: 0,
+                    mtime: 0,
+                    length: 0,
+                    ..names
+                };
+                return encoded(tag, &R::Stat { stat });
             }
             T::Wstat { .. } => R::Wstat,
             T::Auth { .. } | T::Flush { .. } => {
@@ -425,6 +438,14 @@ impl Script {
 }
 
 impl Dev for Script {
+    fn owner(&self, _qid: Qid) -> dev::Owner {
+        dev::Owner::Server
+    }
+
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(if qid.is_dir() { 0o555 } else { 0o666 })
+    }
+
     fn read(&self, chan: &Chan, _offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         self.next_bytes(chan, buf, Wait::Interruptible)
     }
@@ -1307,7 +1328,8 @@ fn a_record_has_users_a_terminal_can_show() {
     let plain = dev::record_of(3, ROOT, "x");
     let of_users = |[uid, gid, muid]: [&str; 3]| {
         let mut buf = vec![0; 2 * dev::RECORD_MAX];
-        let len = ninep::Stat { uid, gid, muid, ..plain }.encode(&mut buf).expect("a record");
+        let len =
+            ninep::Stat { uid, gid, muid, ..plain.stat() }.encode(&mut buf).expect("a record");
         buf.truncate(len);
         buf
     };

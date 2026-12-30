@@ -31,7 +31,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_BADFD, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name};
+use crate::dev::{
+    self, Dev, ERR_BADARG, ERR_BADFD, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name, Owner,
+};
 use crate::mcslock::IrqLock;
 use crate::syscall::{ORCLOSE, OTRUNC, OWRITE};
 
@@ -65,6 +67,8 @@ struct Post {
     path: u64,
     name: Name,
     is_for_mounts: bool,
+    /// Who may do what with it, as whoever made it said.
+    perm: u32,
     chan: Option<Arc<Chan>>,
 }
 
@@ -130,18 +134,22 @@ impl Dev for Srv {
         dev::record_of(dev::SRV, chan.qid(), name.as_str()).encode(buf)
     }
 
-    /// Files are made in the directory.  What anyone can do with a file is what its
-    /// Chan was opened for, and nothing before one is posted.
-    fn perm(&self, qid: Qid) -> u32 {
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
+    /// Files are made in the directory.  What can be done with a file is what whoever made it
+    /// allows, and once a Chan is posted no more than that was opened for.
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
         if qid.is_dir() {
-            return 0o777;
+            return Ok(0o777);
         }
         POSTS.with(|posts| {
             let post = posts.iter().flatten().find(|post| post.path == qid.path);
-            post.map_or(0, |post| {
-                let kind = if post.is_for_mounts { ninep::DMMOUNT } else { 0 };
-                kind | post.chan.as_ref().map_or(0, |chan| chan.access_bits() * 0o111)
-            })
+            let post = post.ok_or(ERR_NOENT)?;
+            let kind = if post.is_for_mounts { ninep::DMMOUNT } else { 0 };
+            Ok(kind
+                | post.perm & post.chan.as_ref().map_or(0o777, |chan| chan.access_bits() * 0o111))
         })
     }
 
@@ -172,7 +180,8 @@ impl Dev for Srv {
         }
         let path = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
         let is_for_mounts = perm & ninep::DMMOUNT != 0;
-        let post = Post { path, name: Name::new(name)?, is_for_mounts, chan: None };
+        let post =
+            Post { path, name: Name::new(name)?, is_for_mounts, perm: perm & 0o666, chan: None };
         let chan = dir.child(Node::from(post.qid()), name)?;
         POSTS.with(|posts| {
             if posts.iter().flatten().any(|other| other.name.as_str() == post.name.as_str()) {
@@ -246,7 +255,8 @@ mod tests {
     use super::*;
     use crate::arch::preempt_after;
     use crate::chan::tests::{closes, masked_closes};
-    use crate::dev::{ERR_BADUSE, ERR_NOMEM};
+    use crate::dev::ERR_NOMEM;
+    use crate::dev::ERR_PERM;
     use crate::fd::FdGroup;
     use crate::proc::{lock_for_test, run_for_test};
     use crate::syscall::{OEXEC, ORDWR, OREAD};
@@ -279,7 +289,7 @@ mod tests {
     }
 
     fn make(name: &str, mode: u64) -> crate::Result<Arc<Chan>> {
-        dev::create(&root(), name.as_bytes(), mode, 0)
+        dev::create(&root(), name.as_bytes(), mode, 0o666)
     }
 
     fn walk(name: &str) -> crate::Result<Arc<Chan>> {
@@ -393,13 +403,14 @@ mod tests {
             dev::write(&post, 0, format!("{fd}").as_bytes()).expect("it posts");
             let allowed = |asked: u64| asked == mode || mode == ORDWR;
             for asked in [OREAD, OWRITE, ORDWR] {
-                let want = (!allowed(asked)).then_some(ERR_BADUSE);
+                let want = (!allowed(asked)).then_some(ERR_PERM);
                 assert_eq!(open(name, asked).err(), want);
             }
-            for refused in [OEXEC, OREAD | ORCLOSE] {
-                assert_eq!(open(name, refused).err(), Some(ERR_BADARG));
-            }
-            assert_eq!(open(name, OWRITE | OTRUNC).err(), Some(ERR_EXISTS));
+            assert_eq!(open(name, OEXEC).err(), Some(ERR_PERM));
+            let refused = if mode == OWRITE { ERR_PERM } else { ERR_BADARG };
+            assert_eq!(open(name, OREAD | ORCLOSE).err(), Some(refused));
+            let refused = if mode == OREAD { ERR_PERM } else { ERR_EXISTS };
+            assert_eq!(open(name, OWRITE | OTRUNC).err(), Some(refused));
         }
         assert_eq!(listing(), ["r", "w", "rw"]);
         let walked = walk("r").expect("it is there");
@@ -487,7 +498,7 @@ mod tests {
         let is_free = |fd: u64| group.get(fd).unwrap().for_process(|| Ok(())) == Ok(());
 
         let post = make("m").expect("it is made");
-        assert_eq!(mode("m"), ninep::DMMOUNT);
+        assert_eq!(mode("m"), ninep::DMMOUNT | 0o600);
         assert_eq!(dev::write(&post, 0, b"1"), Err(crate::devmnt::ERR_BADCONN));
         assert!(is_free(1));
         let refused = conn.for_process(|| Ok(dev::write(&post, 0, b"0")));
@@ -500,7 +511,7 @@ mod tests {
         assert!(is_free(0) && mode("usual") & ninep::DMMOUNT == 0);
 
         dev::write(&post, 0, b"0").expect("it posts");
-        assert_eq!(mode("m"), ninep::DMMOUNT | 0o666);
+        assert_eq!(mode("m"), ninep::DMMOUNT | 0o600);
         for chan in [open("m", ORDWR), open("usual", ORDWR), group.get(0)] {
             let transfer = chan.unwrap().for_process(|| Ok(()));
             assert_eq!(transfer, Err(crate::chan::ERR_CLAIMED));
@@ -625,7 +636,7 @@ mod tests {
                 }
                 Err(err) => {
                     lost |= err == ERR_NOENT;
-                    assert!(err == ERR_NOENT || mode == OWRITE && err == ERR_BADUSE);
+                    assert!(err == ERR_NOENT || mode == OWRITE && err == ERR_PERM);
                 }
             }
             assert_eq!((closes(), masked_closes()), (before + 1, masked));

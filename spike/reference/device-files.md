@@ -11,12 +11,12 @@ For M20-T2 to T4, written on 2026-12-30 before their code. The design is `users.
 - **What a create gives** can do all that belongs to the making, whoever has it: post the descriptor in `#s`, say the size in `#g`, and take the name away with `ORCLOSE`. So `none` can use what it makes. After that only the host removes it.
 - An open to read needs `r`, to write `w`, for both both, to execute `x`. `OTRUNC` needs `w`. `ORCLOSE` needs what a remove needs.
 - A create needs `w` in the directory. One of a name that is there is an open with `OTRUNC`, and needs what that needs.
-- A remove needs what the table says of the directory. No device has a wstat.
+- A remove is for the file's owner and the host. No device has a wstat.
 - A walk needs nothing: each directory of a device is `x` for all. A stat needs nothing either. So everybody can see which files, processes and names there are.
 - The check is in one place, before the device does anything. The device says who owns a file and what the mode is, and has a default for neither. What it checked before it still checks.
 - Reads and writes of an open file aren't checked again, but where the table says so.
 - `#M` is left out: there the server decides, by `permissions.md`.
-- The error is `permission denied`. A file that is gone says that instead.
+- The error is `permission denied`. A file that is gone, or a descriptor that isn't open, says that instead.
 
 In a stat record the uid and muid are the owner, and the gid is the host's owner.
 
@@ -101,10 +101,15 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 **Kept for the host**, beside the list of 7.3: some of the 64 segments. Not kept: the 8 records of crashes and the processes that are kept after a fault, which others can push out.
 
 - Until T9 every process is the host's, and nothing is refused that was allowed, but for a mode that a file doesn't have: a write to `pid` says `permission denied` and not `bad argument`.
-- A disk that is only read says today what it is when it is opened for writing. The check must not hide that. The device keeps 660 for the check, or the error stays its own: T2 decides by what `diskfs` does with the error.
+- A disk that is only read says `permission denied` when it is opened for writing, as before.
 - `ls -l` shows other modes. The checks at the prompt that have them must change.
 
-## 5. Attacks to try, by T2 to T4
+## 5. What is done
+
+- T2: the check at open, create and remove, for all of section 2 but the owners in `#s` and `#g`. There everything is still the host's, so what another user makes they can't open again: T4. The code is `check` in `port/src/dev.rs`, tests in `port/src/dev/tests.rs` and the selftest's `users.rs`.
+- In `/proc` the modes are still today's, and all is the host's: T3.
+
+## 6. Attacks to try, by T2 to T4
 
 1. Each file of the table, in each mode, as the host, as `ann` and as `none`: the result is the table's.
 2. The same by another way in: `#c/time` and `/dev/time`, a bind of the device elsewhere, `/fd/N` of a descriptor open for less.

@@ -159,7 +159,7 @@ use alloc::sync::Arc;
 use crate::chan::{Chan, Node, Private, QTDIR, Qid};
 use crate::dev::{
     self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_INTERRUPTED, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED,
-    Lines, Text,
+    Lines, Owner, Text,
 };
 use crate::mcslock::IrqLock;
 use crate::once::Once;
@@ -745,15 +745,19 @@ impl Dev for Usb {
         dev::record_of(dev::USB, chan.qid(), file.name().as_ref()).encode(buf)
     }
 
-    fn perm(&self, qid: Qid) -> u32 {
-        match File::of(qid) {
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(match File::of(qid) {
             File::Root | File::Usb | File::Directory(..) => 0o555,
             File::UsbCtl => 0o444,
             File::Data(_, Pipe::CONTROL) => 0o600 | ninep::DMEXCL,
             File::Data(_, pipe) if pipe.sends() => 0o400 | ninep::DMEXCL,
             File::Data(..) => 0o200 | ninep::DMEXCL,
             File::Ctl(..) => 0o660,
-        }
+        })
     }
 
     /// `OTRUNC` does nothing, as no file here has a length.

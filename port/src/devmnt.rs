@@ -93,7 +93,7 @@ use ninep::msg::{
 use crate::chan::{Chan, NAME_LEN, Node, Private, Qid};
 use crate::dev::{
     self, Connection, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_INTERRUPTED, ERR_LONGNAME,
-    ERR_NOMEM, ERR_SERVER,
+    ERR_NOMEM, ERR_SERVER, Owner,
 };
 use crate::mcslock::IrqLock;
 use crate::qlock::QLock;
@@ -1146,6 +1146,15 @@ impl Dev for Mount {
             crate::proc::set_errstr(core::str::from_utf8(before.as_bytes()).unwrap_or(""));
         }
         qid.ok().map(|qid| qid.version).filter(|&version| version != 0)
+    }
+
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Server
+    }
+
+    /// The server's records have the right ones.
+    fn perm(&self, _qid: Qid) -> crate::Result<u32> {
+        Ok(0)
     }
 
     /// The Chan is the same one: the qid of the reply is not looked at.

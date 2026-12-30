@@ -36,7 +36,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, Private, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_NOMEM, ERR_PERM, ERR_UNSUPPORTED, Text};
+use crate::dev::{
+    self, Dev, ERR_BADARG, ERR_NOENT, ERR_NOMEM, ERR_PERM, ERR_UNSUPPORTED, Owner, Text,
+};
 use crate::devcons::{self, RawHold};
 use crate::proc::{self, Pid, User};
 use crate::qlock::QLock;
@@ -189,6 +191,22 @@ impl Dev for Console {
                 .ok_or(ERR_NOENT)?
         };
         dev::record_of(dev::CONSOLE, qid, name).encode(buf)
+    }
+
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        if qid.is_dir() {
+            return Ok(0o555);
+        }
+        Ok(match qid.path {
+            CONSCTL_PATH => 0o222,
+            PID_PATH | PPID_PATH => 0o444,
+            TIME_PATH | HOSTOWNER_PATH => 0o644,
+            _ => 0o666,
+        })
     }
 
     /// The files have no length to cut, so `OTRUNC`, which a create of a file

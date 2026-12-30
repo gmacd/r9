@@ -89,7 +89,7 @@ use core::fmt::Write as _;
 
 use crate::arch::{FpState, UserRegisters};
 use crate::chan::{Chan, Node, Place, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Lines, Name, Text};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Lines, Name, Owner, Text};
 use crate::devmnt;
 use crate::devsrv;
 use crate::namespace::Order;
@@ -529,16 +529,20 @@ impl Dev for Processes {
         dev::record_of(dev::PROC, chan.qid(), name).encode(buf)
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
     /// Each file goes the ways that it opens.
-    fn perm(&self, qid: Qid) -> u32 {
-        match file_at(qid).1 {
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(match file_at(qid).1 {
             File::Dir => 0o555,
             file => match file.ways() {
                 (true, true) => 0o666,
                 (true, false) => 0o444,
                 _ => 0o222,
             },
-        }
+        })
     }
 
     /// Open each file the way it goes.  A create of one that is written
@@ -1384,13 +1388,21 @@ mod tests {
                     "1/note" | "1/notepg" => mode & !OTRUNC == OWRITE,
                     _ => mode == OREAD,
                 };
-                assert_eq!(open(path, mode).err(), (!is_right).then_some(ERR_BADARG));
+                let is_dir = path.len() < 2;
+                let is_written = ["1/ctl", "1/regs", "1/fpregs", "1/mem"].contains(&path);
+                let has_right = match mode {
+                    OEXEC => is_dir,
+                    ORCLOSE => !path.starts_with("1/note") || path == "1/noteid",
+                    _ => is_written,
+                };
+                let err = if has_right { ERR_BADARG } else { ERR_PERM };
+                assert_eq!(open(path, mode).err(), (!is_right).then_some(err), "{path} {mode}");
             }
         }
         let ns = crate::namespace::boot().expect("there is memory");
         let made = |path: &[u8]| crate::namespace::create(&ns, path, OWRITE, 0).err();
         assert_eq!(made(b"/proc/1/ctl"), None);
-        assert_eq!(made(b"/proc/1/new"), Some(ERR_UNSUPPORTED));
+        assert_eq!(made(b"/proc/1/new"), Some(ERR_PERM));
         assert_eq!(made(b"/proc/2/ctl"), Some(ERR_GONE));
     }
 

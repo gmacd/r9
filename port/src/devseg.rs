@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{
-    self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name, Text,
+    self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name, Owner, Text,
 };
 use crate::mcslock::IrqLock;
 use crate::shared::Shared;
@@ -166,6 +166,19 @@ impl Dev for Segments {
         dev::record_with_len(dev::SEGMENT, chan.qid(), name, file_len(number, file)).encode(buf)
     }
 
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
+    /// Segments are made in the root.
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(match qid {
+            _ if qid == root_qid() => 0o777,
+            _ if qid.is_dir() => 0o555,
+            _ => 0o666,
+        })
+    }
+
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         if chan.qid() == root_qid() {
             dev::open_directory(mode)?;
@@ -282,6 +295,7 @@ mod tests {
 
     use super::*;
     use crate::arch::{test_aspace_number, test_loaded_aspace};
+    use crate::dev::ERR_PERM;
     use crate::dev::{ERR_BADADDR, ERR_BADUSE, ERR_NOMEM};
     use crate::proc::{
         ERR_ATTACHED, MAX_ATTACHED, attach, current_aspace, detach, lock_for_test, reset_for_test,
@@ -375,9 +389,8 @@ mod tests {
         let mut record = [0; 256];
         let n = dev::stat(&*walk("one/data").unwrap(), &mut record).expect("a record");
         assert_eq!(ninep::Stat::decode(&record[..n]).expect("it decodes").length, 8192);
-        for mode in [OWRITE, OEXEC] {
-            assert_eq!(open("one/data", mode).err(), Some(ERR_BADARG));
-        }
+        assert_eq!(open("one/data", OWRITE).err(), Some(ERR_BADARG));
+        assert_eq!(open("one/data", OEXEC).err(), Some(ERR_PERM));
         dev::remove(walk("one").unwrap()).expect("it goes");
         assert_eq!((walk("one").err(), shared_pages()), (Some(ERR_NOENT), 0));
     }
