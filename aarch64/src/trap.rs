@@ -905,16 +905,39 @@ pub unsafe extern "Rust" fn arch_note_enter(
     // SAFETY: as the function's safety comment says, and a context has the room and
     // the alignment of a frame.
     unsafe {
-        let frame = frame as *mut TrapFrame;
+        let frame = &mut *(frame as *mut TrapFrame);
         kept.cast::<TrapFrame>().write(*frame);
-        let regs = frame.cast::<u64>();
-        regs.write_bytes(0, core::mem::offset_of!(TrapFrame, sp) / size_of::<u64>());
-        (*frame).x0 = sp as u64;
-        (*frame).x1 = len as u64;
-        (*frame).sp_el0 = sp as u64;
-        (*frame).elr_el1 = handler as u64;
-        (*frame).spsr_el1 = 0;
+        start_at(frame, handler, sp, [sp, len]);
     }
+}
+
+/// Change `frame` so that the exception return goes to `pc` at EL0, with every interrupt unmasked,
+/// the stack pointer `sp`, the arguments `args`, and every other general register zero.
+fn start_at(frame: &mut TrapFrame, pc: usize, sp: usize, args: [usize; 2]) {
+    let general = frame as *mut TrapFrame as *mut [u64; 31];
+    // SAFETY: x0 to x30 are the first 31 words of a frame.
+    unsafe { *general = [0; 31] };
+    [frame.x0, frame.x1] = args.map(|arg| arg as u64);
+    (frame.sp_el0, frame.elr_el1, frame.spsr_el1) = (sp as u64, pc as u64, 0);
+}
+
+/// Change `frame` so that the exception return starts the program at `entry` as
+/// [`arch_enter_user_args`] does.
+///
+/// # Safety
+/// As for [`arch_user_sp`].
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_start(
+    frame: usize,
+    entry: usize,
+    sp: usize,
+    argc: usize,
+    argv: usize,
+) {
+    // SAFETY: as the function's safety comment says.
+    let frame = unsafe { &mut *(frame as *mut TrapFrame) };
+    start_at(frame, entry, sp, [argc, argv]);
+    frame.tpidr_el0 = 0;
 }
 
 /// Copy `kept` back to `frame`, and return its x0, which the return of a system call
@@ -1039,6 +1062,17 @@ mod tests {
         let registers = registers_of(&frame);
         assert_eq!(registers[..31], words[..31]);
         assert_eq!(registers[31..], [frame.sp_el0, frame.elr_el1, frame.spsr_el1]);
+    }
+
+    /// A new program has its arguments and nothing of the one that was there before.
+    #[test]
+    fn a_program_starts_clean() {
+        // SAFETY: a frame is words, and any value is one of them.
+        let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+        port::arch::user_start(&raw mut frame as usize, 0x1_2340, 0x7_0000, 3, 0x7_0010);
+        let registers = registers_of(&frame);
+        assert_eq!((registers[0], registers[1], &registers[2..31]), (3, 0x7_0010, &[0; 29][..]));
+        assert_eq!((registers[31..].to_vec(), frame.tpidr_el0), (vec![0x7_0000, 0x1_2340, 0], 0));
     }
 
     /// A frame with a different value in each word.

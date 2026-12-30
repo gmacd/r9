@@ -154,7 +154,7 @@ pub(super) fn start_context(idx: usize, stack: KStackHandle) {
 }
 
 impl Table {
-    /// Make the process in the slot `idx`, which is new or was asleep, ready to run, with
+    /// Make the process in the slot `idx`, which is new, was asleep or was stopped, ready to run, with
     /// a whole slice, and have a CPU [look](Table::call_cpu) for it.  While a CPU is still on its
     /// stack no other may pick it, so [`leave`] puts it on the run queue, and that CPU looks next.
     pub(crate) fn make_ready(&mut self, idx: usize) {
@@ -461,7 +461,7 @@ impl Remains {
 
 /// Let go of the process `pid`, which has switched away from this CPU and whose space is not
 /// loaded here any more.  One that is ready by now goes on the run queue, where any CPU
-/// may pick it, and one that sleeps goes there when it is woken.  So the scheduler does
+/// may pick it, and one that sleeps or is stopped goes there when it is woken or started.  So the scheduler does
 /// not look at either again.  Of one that has ended this returns what is left.
 ///
 /// This calls no CPU for the one it queues, since this one looks at the queue next.
@@ -479,7 +479,8 @@ fn leave(pid: Pid) -> Option<Remains> {
                     user_state: proc.user_state.take(),
                 });
             }
-            _ => debug_assert!(proc.state == State::Sleeping),
+            State::Sleeping | State::Stopped => stop::tell_if_still(table, idx),
+            _ => debug_assert!(false, "a process left its CPU as it was"),
         }
         None
     })

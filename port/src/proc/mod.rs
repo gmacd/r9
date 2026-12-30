@@ -104,6 +104,7 @@ mod info;
 mod inspect;
 pub mod note;
 mod sched;
+mod stop;
 pub mod text;
 mod times;
 
@@ -120,6 +121,10 @@ pub use inspect::{
     text_file,
 };
 pub use sched::{preempt_check, sched, scheduler, yield_now};
+pub use stop::{
+    ERR_IN_USE, ERR_NOT_STOPPED, Reason, set_hang, start, start_and_wait, stop, stop_reason,
+    wait_stopped,
+};
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};
 
@@ -249,6 +254,9 @@ pub enum State {
     /// Asleep on a [`Rendez`](crate::sleep::Rendez) or in a timed sleep,
     /// until a wakeup or a timeout makes it ready again.
     Sleeping,
+    /// Kept out of its program for a debugger, as [`stop`](mod@stop) says, until it is started or
+    /// killed.
+    Stopped,
     /// Ended, with a reason in its slot.  The scheduler frees its stack and address space
     /// after switching away from it, never while running on it, and then frees the slot, or
     /// makes it a [`Zombie`](State::Zombie) when the process has a parent.
@@ -313,6 +321,8 @@ pub(crate) struct Proc {
     /// Set by [`kill`] on a process marked to die at its next return to
     /// user mode, where [`note::before_user`] checks the mark.
     dying: bool,
+    /// What debuggers want of it, and what it waits for as one.
+    stops: stop::Stops,
     /// What a user process has for notes, until it ends.  A kernel process has none.
     pub(crate) notes: Option<Box<note::Notes>>,
     /// The number of the group of processes that get a note together, or 0 for a
@@ -409,6 +419,7 @@ impl Proc {
             made_at: 0,
             user_state: None,
             dying: false,
+            stops: stop::Stops::NONE,
             notes: None,
             note_group: 0,
             reason: DeathReason::new(),
@@ -463,6 +474,7 @@ impl Proc {
         self.parent = 0;
         self.reason = DeathReason::new();
         self.has_registers = false;
+        self.stops = stop::Stops::NONE;
         self.state = State::Free;
     }
 }
@@ -841,6 +853,25 @@ pub(crate) fn kill_for_test(pid: Pid) {
         let idx = table.slot_of(pid).expect("the process lives");
         exit::mark_to_die(table, idx);
     })
+}
+
+/// Have the process `pid` stop, which must have a reason to, after an exec if `is_new`, and no
+/// CPU have it.
+#[cfg(test)]
+pub(crate) fn stop_for_test(pid: Pid, is_new: bool) {
+    let stops = |proc: &mut Proc| {
+        proc.has_registers = !is_new;
+        assert!(stop::is_to_stop(proc), "it goes on");
+        Ok(())
+    };
+    info::with_live(pid, stops).expect("it lives");
+}
+
+/// Have the running process count as one that waits for the process `pid`.
+#[cfg(test)]
+pub(crate) fn wait_for_test(pid: Pid) {
+    let me = up().expect("a process");
+    info::with_live(pid, |proc| Ok(proc.stops.waiter = me)).expect("it lives");
 }
 
 /// Take back a [`kill_for_test`], for a test that goes on as the same process.

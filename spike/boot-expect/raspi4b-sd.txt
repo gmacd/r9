@@ -115,6 +115,7 @@ scripts: stat ok
 scripts: seek ok
 segments: ok
 inspect: ok
+stops: ok
 vectors: ok
 hello from bind
 unmount:  /bin: bad path

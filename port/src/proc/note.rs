@@ -128,6 +128,12 @@ impl Note {
         }
     }
 
+    /// The text up to its first newline.
+    pub fn first_line(&self) -> &str {
+        let text = core::str::from_utf8(self.as_bytes()).unwrap_or("");
+        text.lines().next().unwrap_or("")
+    }
+
     fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
     }
@@ -196,6 +202,11 @@ impl Notes {
     /// Whether a note is to be delivered.
     pub(super) fn is_due(&self) -> bool {
         self.count > 0 && !self.is_handling
+    }
+
+    /// The oldest of the notes that wait.
+    pub(super) fn oldest(&self) -> Option<Note> {
+        self.waiting[..self.count].first().copied()
     }
 
     /// Whether the process caused itself a note that ends it.
@@ -364,6 +375,7 @@ pub(crate) fn ring(table: &mut Table, idx: usize, now: u64) {
 /// What a process on its way to user mode does.
 enum Next {
     Go,
+    Stop,
     End(DeathReason),
     Handle(usize, Note),
 }
@@ -374,6 +386,8 @@ enum Next {
 /// handle to what the return to user mode restores.  Every way to user mode calls this
 /// with interrupts masked, and keeps them masked until user mode is entered.  One that
 /// restores no frame gives `None`, and the handler is called at the next that does.
+/// Before a note is delivered the process stops, if a debugger wants that, as
+/// [`stop`](super::stop) says, which needs the frame too, and goes on here when it is started.
 /// From here on, time is the program's, and what is at the top of the kernel stack when the
 /// process next sleeps is its registers.
 /// The caller holds no lock, and nothing on its stack that must be released, as
@@ -382,27 +396,39 @@ pub fn before_user(frame: Option<usize>) {
     if up().is_none() {
         return;
     }
-    let next = with_me(|proc| {
-        if proc.dying {
-            return Next::End(DeathReason::from_bytes(b"killed"));
+    let next = loop {
+        match with_me(|proc| next_step(proc, frame.is_some())) {
+            Next::Stop => sched(),
+            next => break next,
         }
-        if let Some(note) = proc.notes.as_mut().and_then(|notes| notes.fatal.take()) {
-            return Next::End(note.reason());
-        }
-        let next = match proc.notes.as_mut().filter(|notes| notes.is_due()) {
-            Some(notes) if notes.handler == 0 => return Next::End(notes.take().reason()),
-            Some(notes) if frame.is_some() => Next::Handle(notes.handler, notes.take()),
-            _ => Next::Go,
-        };
-        proc.has_registers = true;
-        next
-    });
+    };
     match (next, frame) {
         (Next::End(reason), _) => user_died(reason),
         (Next::Handle(handler, note), Some(frame)) => enter_handler(frame, handler, &note),
         _ => {}
     }
     times::leave_kernel();
+}
+
+/// What the running process `proc` does on its way to user mode, for which it has a frame or
+/// not.  To stop, it is marked as stopped already.
+fn next_step(proc: &mut Proc, has_frame: bool) -> Next {
+    if proc.dying {
+        return Next::End(DeathReason::from_bytes(b"killed"));
+    }
+    if let Some(note) = proc.notes.as_mut().and_then(|notes| notes.fatal.take()) {
+        return Next::End(note.reason());
+    }
+    if has_frame && stop::is_to_stop(proc) {
+        return Next::Stop;
+    }
+    proc.has_registers = true;
+    proc.stops.passes_note = false;
+    match proc.notes.as_mut().filter(|notes| notes.is_due()) {
+        Some(notes) if notes.handler == 0 => Next::End(notes.take().reason()),
+        Some(notes) if has_frame => Next::Handle(notes.handler, notes.take()),
+        _ => Next::Go,
+    }
 }
 
 /// Have the return to user mode that restores `frame` go to `handler` with `note`.

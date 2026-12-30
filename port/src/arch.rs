@@ -177,6 +177,7 @@ unsafe extern "Rust" {
     fn arch_aspace_switch(aspace: usize);
     fn arch_aspace_kernel();
     fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize);
+    fn arch_user_start(frame: usize, entry: usize, sp: usize, argc: usize, argv: usize);
     fn arch_fork_state(frame: usize) -> usize;
     fn arch_fork_state_free(handle: usize);
     fn arch_enter_user_state(handle: usize);
@@ -647,15 +648,15 @@ pub(crate) fn fp_for_test() -> Option<u64> {
     words.iter().all(|&word| word == words[0]).then_some(words[0])
 }
 
-/// Run `f` when this thread next enters a program with [`enter_user_args`],
+/// Run `f` when this thread next enters a program with [`enter_user_args`] or [`user_start`],
 /// before the unwinding that ends the call there frees anything.
 #[cfg(test)]
 pub fn at_test_entry(f: impl FnOnce() + 'static) {
     TEST_ENTRY.set(Some(std::boxed::Box::new(f)));
 }
 
-/// What a call that enters a program unwinds with in a test, since it does not
-/// return: the arguments of [`enter_user_args`], and whether interrupts were
+/// What a call that enters a program unwinds with in a test, which has no program to go to:
+/// the arguments of [`enter_user_args`] or [`user_start`], and whether interrupts were
 /// masked.  They are enabled for the unwinding, as they are in user mode.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -674,6 +675,12 @@ unsafe fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize
     }
     let entered = TestEntered { entry, sp, argc, argv, masked: TEST_MASKED.replace(false) };
     std::panic::resume_unwind(crate::testalloc::unlimited(|| std::boxed::Box::new(entered)));
+}
+
+#[cfg(test)]
+unsafe fn arch_user_start(_frame: usize, entry: usize, sp: usize, argc: usize, argv: usize) {
+    // SAFETY: in a test this enters nothing.
+    unsafe { arch_enter_user_args(entry, sp, argc, argv) };
 }
 
 /// Mask interrupts, returning their previous state.
@@ -926,6 +933,16 @@ pub unsafe fn enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize)
     fp_clear();
     // SAFETY: as the function's safety comment says.
     unsafe { arch_enter_user_args(entry, sp, argc, argv) };
+}
+
+/// Change `frame`, the machine's handle to the trap frame of the running process's current system
+/// call, so that the return from the call starts a program as [`enter_user_args`] does, once
+/// `argc` has been written as the call's result.  Nothing of the program that made the call is
+/// left in the registers.
+pub fn user_start(frame: usize, entry: usize, sp: usize, argc: usize, argv: usize) {
+    fp_clear();
+    // SAFETY: as for `user_sp`.
+    unsafe { arch_user_start(frame, entry, sp, argc, argv) };
 }
 
 /// Make the saved user state a child of the running process starts from:

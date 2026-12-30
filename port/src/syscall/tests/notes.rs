@@ -4,7 +4,7 @@
 use super::exec::{PARTS, exec_call, serve};
 use super::mount::{failed_with, in_a_process, live, mount_call};
 use super::*;
-use crate::arch::{TestFrame, at_next_switch, at_test_entry, preempt_after, set_test_monotonic_ns};
+use crate::arch::{TestFrame, at_next_switch, preempt_after, set_test_monotonic_ns};
 use crate::chan::Chan;
 use crate::dev::{ERR_BADARG, ERR_INTERRUPTED, ERR_PERM};
 use crate::devmnt::tests::{jam, resume, server, stall_in_request};
@@ -158,14 +158,16 @@ fn a_note_keeps_the_fp_registers() {
 /// A program starts with its floating-point registers clean, whatever had them before.
 #[test]
 fn a_new_program_has_clean_fp_registers() {
-    use crate::arch::{enter_user_args, fp_for_test, set_fp_for_test};
+    use crate::arch::{enter_user_args, fp_for_test, set_fp_for_test, user_start};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     let _lock = crate::proc::lock_for_test();
-    set_fp_for_test(7);
     // SAFETY: in a test this enters nothing.
     let enter = || unsafe { enter_user_args(0, 0, 0, 0) };
-    let _ = catch_unwind(AssertUnwindSafe(enter));
-    assert_eq!(fp_for_test(), Some(0));
+    for start in [&enter as &dyn Fn(), &|| user_start(0, 0, 0, 0, 0)] {
+        set_fp_for_test(7);
+        let _ = catch_unwind(AssertUnwindSafe(start));
+        assert_eq!(fp_for_test(), Some(0));
+    }
 }
 
 /// Notes that come while a handler runs wait, wake nobody, and are handled after it, in
@@ -645,9 +647,9 @@ fn an_exec_forgets_the_handler() {
         note(me, "first");
         go_back(&mut program_in(page));
         note(me, "second");
-        at_test_entry(|| panic!("the program was entered"));
-        assert_eq!(dies(|| path_call(page, EXEC, b"/bin/f1", [0, 0])), "second");
-        at_test_entry(|| {});
+        exec_call(page, b"/bin/f1", &[]).expect("it is ready");
+        let mut frame = program_in(page);
+        assert_eq!(dies(|| go_back(&mut frame)), "second");
         set_running(me);
     });
 }

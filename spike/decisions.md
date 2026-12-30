@@ -538,6 +538,14 @@ no file, as they are loaded from the archive in memory; a read says `process has
 
 `mem` loads the other space for each copy, rather than map its page by its address: a walk by hand needs a temporary mapping, with its own invalidation, for each of four tables and the page.
 
+## 74. A new program is entered through the frame of its exec
+
+2026-12-30, M17-T6. A process that hangs after an exec must have registers when it stops, and T8 will write them. An exec used to jump to its program and leave the frame of its call unused. Now it writes the
+program's first registers over that frame, and returns as any call does. So there is one way back to user mode for a process that came from there, notes and stops need no case for an exec, and nothing has to be dropped by hand
+before a jump. The first run of a process still jumps, as it has no frame, and can't be stopped before its first instruction.
+
+Where we leave Plan 9 in the stops: a wait is over for a process asleep in a call too (decision 67); a `start` takes back a stop that has not come, and ends another's wait with `process not stopped`.
+
 ## 80. `kill` prints each command in a subshell
 
 2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),

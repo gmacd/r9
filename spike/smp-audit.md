@@ -163,13 +163,25 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 
 `regs` and `mem` of `/proc` read a process that may have run on any CPU a moment before (`proc/inspect.rs`).
 
-- **Still** means asleep, and `cpu` is `None`. Both are read in the hold in which the copy is made. A CPU clears `cpu` in `leave`, after it has
+- **Still** means asleep or Stopped, and `cpu` is `None`. Both are read in the hold in which the copy is made. A CPU clears `cpu` in `leave`, after it has
   switched away and unloaded the space, so then the registers are in memory and no CPU can walk the space. It takes the same lock to be woken, picked, or ended.
-- The frame of the last entry from user mode is at the top of the kernel stack, since every way to user mode leaves the stack pointer there: the trap's return, an exec, and the child of a fork, which left it deeper
-  before. `has_registers` says that there is one. It is set in the hold of `before_user`, after which the process can't sleep before it was in user mode, and cleared in the hold of an exec that changes the program.
+- The frame of the last entry from user mode is at the top of the kernel stack, since every way to user mode leaves the stack pointer there: the trap's return, which an exec takes too, and the first run of a process.
+  `has_registers` says that there is one. It is set in the hold of `before_user`, and cleared in the hold of an exec that changes the program. After the first the process is either Stopped, with the frame that it is about to
+  return through, or can't sleep before it was in user mode.
 - The space: only its own process changes the entries, and that sleeps outside of any change. So nobody else writes the tables or frees a page of it during the copy.
   An `attach` lists the segment before it maps it, and one that ends unmaps what is still listed, so an address in a segment may have no page. The walk finds that out, and the read fails.
 - The reader's own space is loaded again before interrupts come on, so the scheduler finds loaded what it left. Each of the two changes flushes this CPU's TLB, as at a switch.
+
+## Stops
+
+`stop` and its like (`proc/stop.rs`) take no lock but `procs`, and add none to the order.
+
+- A process becomes Stopped in the hold of `before_user` that finds the reason, with interrupts masked until it has switched away. A kill, a note and a wait that come before that hold are seen in it. One that comes after finds it Stopped.
+- **No wake is lost.** What was asked, who waits and what the waiter is told are read and written under `procs`. The waiter tests what it was told in the hold in which it goes to sleep.
+- The waiter is told in the hold in which it happens: `leave`, when the process is still; `die`; or a `start`. So it never looks for the process afterwards, whose slot may be another's by then.
+  A pid names the waiter, and it takes its pid out of the slot before it returns, whatever woke it. So a slot never names a waiter that doesn't wait.
+- A Stopped process that is started or killed while its CPU still has it is Ready with `cpu` set, as one that is woken early, and `leave` puts it on the queue.
+- A Stopped process holds no lock and is in no call. But it keeps its files open, and whoever waits for its end or for an answer of it waits until it is started.
 
 ## Two holds, where the second acts on what the first saw
 
@@ -232,6 +244,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 |---|---|
 | `memory` | the heap, with small and large blocks, and pages, each its own |
 | `crowd` | processes, copies on write, a segment; then one descriptor group, one name space, a server that is mounted, one pipe and many |
+| `crowd`, stops | three processes stop, start, kill and send notes to the children of three others, which compute, sleep, exec and end; a fourth starts them all |
 | in `user` | a process is killed, and is all gone after the wait before a leak check |
 | in boot | no other CPU schedules before it may |
 

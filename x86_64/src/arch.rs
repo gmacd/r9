@@ -221,6 +221,18 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
     panic!("x86_64: user mode is not implemented");
 }
 
+/// Have the return from the system call with the trap frame `frame` start a program.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_start(
+    _frame: usize,
+    _entry: usize,
+    _sp: usize,
+    _argc: usize,
+    _argv: usize,
+) {
+    panic!("x86_64: user mode is not implemented");
+}
+
 /// Make the saved user state a child of a fork starts from: the machine's
 /// copy of the trap frame the handle `frame` — the machine's opaque handle
 /// to the current system call's trap frame — names, with the call's

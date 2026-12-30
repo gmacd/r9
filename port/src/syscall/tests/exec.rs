@@ -57,7 +57,6 @@ pub(super) fn exec_call(
         Ok(value) => return Err(value),
         Err(payload) => payload.downcast().unwrap_or_else(|payload| resume_unwind(payload)),
     };
-    assert!(entered.masked, "interrupts are on at the entry");
     Ok(*entered)
 }
 
@@ -166,8 +165,7 @@ pub(super) fn without_each_allocation(start: impl Fn(&mut UserPage, &Arc<Chan>))
     failures
 }
 
-/// Nothing the call held is held any more when the program is entered, from
-/// where the kernel's stack is never unwound: once the process lets go of its program,
+/// Nothing the call held is held any more when the program is ready to be entered: once the process lets go of its program,
 /// the text and the file, no file is open and the heap is as it was before the call.
 #[test]
 fn an_exec_holds_nothing_at_the_entry() {

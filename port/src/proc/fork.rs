@@ -228,7 +228,7 @@ fn fork_aspace(from: AddrSpace, text: Option<&Hold>) -> Option<AddrSpace> {
 /// own.  It shares the text the caller runs, with the file that came from, and the memory it
 /// has attached, at the same addresses.
 /// It has the caller's name and arguments until it execs.  It has the
-/// caller's note handler, and is in its note group unless [`RFNOTEG`] starts a new one.
+/// caller's note handler, stops after an exec if the caller would, and is in its note group unless [`RFNOTEG`] starts a new one.
 /// A caller that was killed or got a note meanwhile fails with
 /// [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED): a note to its group would have
 /// missed the child.
@@ -270,6 +270,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         };
         let parent = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
         let (name, args, mut note_group) = (parent.name, parent.args, parent.note_group);
+        let stops = parent.stops.inherited();
         if let (Some(child), Some(parent)) = (&mut child_notes, &parent.notes) {
             child.inherit(parent);
         }
@@ -284,6 +285,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.start_times();
         proc.name = name;
         proc.args = args;
+        proc.stops = stops;
         proc.parent = if flags & RFNOWAIT != 0 { 0 } else { me };
         proc.entry = None;
         proc.user_entry = None;

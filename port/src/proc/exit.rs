@@ -65,6 +65,7 @@ pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
             && table.procs[idx].text.is_none()
     );
     table.procs[idx].reason = reason;
+    stop::tell(table, idx, Err(ERR_GONE));
     free_children(table, pid);
     table.procs[idx].state = State::Dead;
 }
@@ -88,7 +89,7 @@ fn free_children(table: &mut Table, pid: Pid) {
 /// [`note::before_user`] ends it.  A process in a system call runs the call to
 /// its end first, and one asleep in a call is woken when its sleep can be
 /// interrupted: the sleep fails, and the call with it.  A sleep that cannot be ends
-/// with its own wakeup.  Success means the process is marked, not that it will end as
+/// with its own wakeup.  One that is [`Stopped`](State::Stopped) goes on, to end.  Success means the process is marked, not that it will end as
 /// `killed`: one that exits or faults first ends with that reason.  Fails with
 /// [`ERR_GONE`] when no live process is `pid`, and with
 /// [`ERR_PERM`] for a kernel process, which never returns to user mode.
@@ -104,9 +105,12 @@ pub fn kill(pid: Pid) -> crate::Result<()> {
     })
 }
 
-/// Mark the process in the slot `idx` to die, and end its sleep.
+/// Mark the process in the slot `idx` to die, and end its sleep or its stop.
 pub(super) fn mark_to_die(table: &mut Table, idx: usize) {
     table.procs[idx].dying = true;
+    if table.procs[idx].state == State::Stopped {
+        table.make_ready(idx);
+    }
     crate::sleep::interrupt(table, idx);
 }
 

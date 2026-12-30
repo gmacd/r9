@@ -17,9 +17,14 @@
 //! are joined with single spaces, so where one ends is ambiguous when an argument
 //! is empty or holds a space, and they may hold any bytes.
 //!
-//! `ctl` takes the message `kill`, with space around it or not, which marks
+//! `ctl` takes a message, with space around it or not, and opens to read too.  `kill` marks
 //! the process to die as [`kill`](crate::proc::kill) says: one that is asleep
-//! dies when something else wakes it.
+//! dies when something else wakes it.  The others are for debuggers, and [`proc::stop`] says what
+//! a stop is.  `stop` asks for one and waits until the process is still, `waitstop` only waits,
+//! `start` has a stopped process go on or takes back a stop that has not come yet, and
+//! `startstop` starts one and waits.  `hang` has the process, and children that it forks from then
+//! on, stop after each exec, and `nohang` ends that.  A read gives the pid and, when it is stopped,
+//! why: `stop`, `hang`, or `note` and the note, or `pending` when it is to stop; and a newline.
 //!
 //! What is written to `note` is sent to the process, and to `notepg` to every process
 //! in its note group but the one that writes, as [`note`](crate::proc::note) says: up to
@@ -59,9 +64,9 @@ use crate::arch::UserRegisters;
 use crate::chan::{Chan, Node, Place, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Lines, Name, Text};
 use crate::proc::note::{self, Note};
-use crate::proc::{self, Pid, State};
+use crate::proc::{self, Pid, Reason, State};
 use crate::segment::{Kind, Segment};
-use crate::syscall::{IOUNIT, OREAD, OTRUNC, OWRITE};
+use crate::syscall::{IOUNIT, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The device of processes.
 pub struct Processes;
@@ -74,6 +79,9 @@ const NAME_WIDTH: usize = 27;
 
 /// The most bytes a status line holds, with both pids of twenty digits and times of up to three years.
 const LINE_MAX: usize = NAME_WIDTH + 1 + 12 + 2 * 21 + 6 * 12;
+
+/// The most bytes that `ctl` reads as.
+const CTL_MAX: usize = 20 + " note ".len() + proc::NOTE_LEN + 1;
 
 /// The bytes of `regs`.
 const REGISTERS_LEN: usize = size_of::<UserRegisters>();
@@ -105,9 +113,13 @@ enum File {
 }
 
 impl File {
-    /// Whether the file opens to write, and not to read.
-    fn is_written(self) -> bool {
-        matches!(self, File::Ctl | File::Note | File::NoteGroup)
+    /// Whether the file opens to read, and whether to write.
+    fn ways(self) -> (bool, bool) {
+        match self {
+            File::Ctl => (true, true),
+            File::Note | File::NoteGroup => (false, true),
+            _ => (true, false),
+        }
     }
 }
 
@@ -185,6 +197,7 @@ fn state_name(state: State) -> &'static str {
         State::Ready => "Ready",
         State::Running => "Running",
         State::Sleeping => "Sleeping",
+        State::Stopped => "Stopped",
         State::Dead => "Dead",
         State::Zombie => "Zombie",
     }
@@ -205,6 +218,20 @@ fn status_line(info: &proc::Info) -> Text<LINE_MAX> {
          {their_user:>11} {their_system:>11} {their_real:>11}\n",
         ""
     ))
+}
+
+/// What the `ctl` of the process `pid` reads as.
+#[inline(never)]
+fn ctl_line(pid: Pid) -> crate::Result<Text<CTL_MAX>> {
+    Ok(match proc::stop_reason(pid)? {
+        None => Text::format(format_args!("{pid}\n")),
+        Some(Reason::Pending) => Text::format(format_args!("{pid} pending\n")),
+        Some(Reason::Asked) => Text::format(format_args!("{pid} stop\n")),
+        Some(Reason::Exec) => Text::format(format_args!("{pid} hang\n")),
+        Some(Reason::Note(note)) => {
+            Text::format(format_args!("{pid} note {}\n", note.first_line()))
+        }
+    })
 }
 
 /// Read the `regs` of the process `pid` at `offset` into `buf`.
@@ -309,24 +336,32 @@ impl Dev for Processes {
         dev::record_of(dev::PROC, chan.qid(), name).encode(buf)
     }
 
-    /// Each file goes one way.
+    /// Each file goes one way, but `ctl`.
     fn perm(&self, qid: Qid) -> u32 {
         match file_at(qid).1 {
             File::Dir => 0o555,
-            file if file.is_written() => 0o222,
-            _ => 0o444,
+            file => match file.ways() {
+                (true, true) => 0o666,
+                (true, false) => 0o444,
+                _ => 0o222,
+            },
         }
     }
 
-    /// Open each file the one way it goes.  A create of one that is written
+    /// Open each file the way it goes.  A create of one that is written
     /// comes here with [`OTRUNC`], and there is nothing to truncate.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         if !is_root(&chan) {
             let (pid, file) = file_of(&chan);
             proc::info(pid)?;
-            if file.is_written() {
-                return if mode & !OTRUNC == OWRITE { Ok(chan) } else { Err(ERR_BADARG) };
-            }
+            let (is_read, is_written) = file.ways();
+            let is_open = match mode & !OTRUNC {
+                OREAD => is_read && mode == OREAD,
+                OWRITE => is_written,
+                ORDWR => is_read && is_written,
+                _ => false,
+            };
+            return if is_open { Ok(chan) } else { Err(ERR_BADARG) };
         }
         if mode == OREAD { Ok(chan) } else { Err(ERR_BADARG) }
     }
@@ -361,20 +396,30 @@ impl Dev for Processes {
             File::Segments => read_segments(pid, offset, buf),
             File::Descriptors => read_files(pid, offset, buf),
             File::Text => dev::read(&*proc::text_file(pid)?, offset, buf),
-            File::Ctl | File::Note | File::NoteGroup => Err(ERR_UNSUPPORTED),
+            File::Ctl => Ok(dev::read_at(ctl_line(pid)?.as_bytes(), offset, buf)),
+            File::Note | File::NoteGroup => Err(ERR_UNSUPPORTED),
         }
     }
 
     /// Send the note in `buf`, or do what the message in it says to the process, which
-    /// is looked up again in the hold that does it.
+    /// is looked up again in the hold that does it.  A message that waits for a stop returns
+    /// after it.
     fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
         let (pid, file) = file_of(chan);
         proc::info(pid)?;
         match file {
             File::Note => note::post(pid, &Note::new(buf)?)?,
             File::NoteGroup => note::post_group(pid, &Note::new(buf)?)?,
-            _ if buf.trim_ascii() == b"kill" => proc::kill(pid)?,
-            _ => return Err(ERR_BADCTL),
+            _ => match buf.trim_ascii() {
+                b"kill" => proc::kill(pid)?,
+                b"stop" => proc::stop(pid)?,
+                b"waitstop" => proc::wait_stopped(pid)?,
+                b"start" => proc::start(pid)?,
+                b"startstop" => proc::start_and_wait(pid)?,
+                b"hang" => proc::set_hang(pid, true)?,
+                b"nohang" => proc::set_hang(pid, false)?,
+                _ => return Err(ERR_BADCTL),
+            },
         }
         Ok(buf.len())
     }
@@ -393,11 +438,11 @@ mod tests {
     use crate::arch::preempt_after;
     use crate::dev::ERR_PERM;
     use crate::proc::{
-        ERR_GONE, ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_RUNNING, NPROC, end_for_test,
+        ERR_GONE, ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_NOT_STOPPED, ERR_RUNNING, NPROC, end_for_test,
         is_killed_for_test, kproc, lock_for_test, reset_for_test, run_for_test, up, with_table,
     };
     use crate::segment::{Perms, USTACK_SIZE, USTKTOP};
-    use crate::syscall::{OEXEC, ORCLOSE, ORDWR};
+    use crate::syscall::{OEXEC, ORCLOSE};
 
     /// A user process, running, that every process made after it is a child
     /// of, and its pid.
@@ -929,7 +974,7 @@ mod tests {
         for message in [&b"kill"[..], b"kill\n", b" kill "] {
             let pid = child("victim");
             let ctl = open(&format!("{pid}/ctl"), OWRITE).expect("it opens");
-            for wrong in [&b""[..], b"\n", b"kil", b"killed", b"kill 1", b"KILL", b"stop", b"\xff"]
+            for wrong in [&b""[..], b"\n", b"kil", b"killed", b"kill 1", b"KILL", b"stopp", b"\xff"]
             {
                 assert_eq!(dev::write(&ctl, 0, wrong), Err(ERR_BADCTL));
             }
@@ -940,20 +985,57 @@ mod tests {
         let kernel = kproc("kernel", |_| {}, 0);
         let ctl = open(&format!("{kernel}/ctl"), OWRITE).expect("it opens");
         assert_eq!(dev::write(&ctl, 0, b"kill"), Err(ERR_PERM));
-        assert_eq!(dev::write(&ctl, 0, b"stop"), Err(ERR_BADCTL));
+        assert_eq!(dev::write(&ctl, 0, b"stop"), Err(ERR_PERM));
         assert!(!is_killed_for_test(kernel));
     }
 
-    /// `ctl` and the files of notes open to write, as a create of one does too, and the
+    /// Each message for a debugger does what it says, and a read tells what became of it.
+    #[test]
+    fn ctl_stops_and_starts() {
+        let (_guard, _maker) = setup();
+        let pid = sleeper();
+        let ctl = open(&format!("{pid}/ctl"), ORDWR).expect("it opens");
+        let reads = || contents(&format!("{pid}/ctl")).expect("it reads");
+        let write = |message: &[u8]| dev::write(&ctl, 0, message).map(|_| ());
+        assert_eq!(reads(), format!("{pid}\n"));
+        for message in ["stop", "waitstop\n"] {
+            assert_eq!(write(message.as_bytes()), Ok(()));
+            assert_eq!(reads(), format!("{pid} pending\n"));
+        }
+        assert_eq!(write(b"startstop"), Err(ERR_NOT_STOPPED));
+        assert_eq!(write(b"start"), Ok(()));
+        assert_eq!((reads(), write(b"start")), (format!("{pid}\n"), Err(ERR_NOT_STOPPED)));
+
+        let long = [b'n'; 200];
+        for (message, waits, state) in [(&b"stop"[..], false, "stop"), (b"hang", true, "hang")] {
+            make_still(pid);
+            assert_eq!(write(message), Ok(()));
+            crate::proc::stop_for_test(pid, waits);
+            assert_eq!(reads(), format!("{pid} {state}\n"));
+            assert!(contents(&format!("{pid}/status")).expect("it reads").contains(" Stopped "));
+            assert_eq!((write(b"stop"), write(b"nohang")), (Ok(()), Ok(())));
+            assert_eq!(write(b"start"), Ok(()));
+        }
+        make_still(pid);
+        note::post(pid, &Note::new(&long).expect("a note")).expect("it lives");
+        crate::proc::wait_for_test(pid);
+        crate::proc::stop_for_test(pid, false);
+        assert_eq!(reads(), format!("{pid} note {}\n", "n".repeat(proc::NOTE_LEN)));
+    }
+
+    /// The files of notes open to write, as a create of one does too, `ctl` both ways, and the
     /// rest to read.
     #[test]
-    fn each_file_opens_one_way() {
+    fn each_file_opens_as_it_is_used() {
         let (_guard, _maker) = setup();
         let files = FILES.map(|(_, name)| format!("1/{name}"));
         for path in ["", "1"].into_iter().chain(files.iter().map(String::as_str)) {
             for mode in [OREAD, OWRITE, OWRITE | OTRUNC, ORDWR, OEXEC, OREAD | OTRUNC, ORCLOSE] {
-                let is_written = ["1/ctl", "1/note", "1/notepg"].contains(&path);
-                let is_right = if is_written { mode & !OTRUNC == OWRITE } else { mode == OREAD };
+                let is_right = match path {
+                    "1/ctl" => mode == OREAD || [OWRITE, ORDWR].contains(&(mode & !OTRUNC)),
+                    "1/note" | "1/notepg" => mode & !OTRUNC == OWRITE,
+                    _ => mode == OREAD,
+                };
                 assert_eq!(open(path, mode).err(), (!is_right).then_some(ERR_BADARG));
             }
         }

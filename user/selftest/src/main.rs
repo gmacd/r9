@@ -51,6 +51,7 @@ mod scripts;
 mod segments;
 mod shares;
 mod shell;
+mod stops;
 mod texts;
 mod times;
 mod usb;
@@ -264,6 +265,7 @@ extern "C" fn main() {
             crowd::check();
             shares::check();
             inspect::stress();
+            stops::stress();
             return;
         }
         _ => {}
@@ -363,6 +365,7 @@ fn check_all() {
     forks::check();
     texts::check();
     inspect::check();
+    stops::check();
     vectors::check();
     check_namespace();
     check_watchdog();
@@ -2461,7 +2464,7 @@ fn check_proc() -> u64 {
     if !proc_lists(own) || !proc_lists(child) {
         libr9::exits("selftest: /proc did not list a process");
     }
-    if write_ctl(child, b"stop") || !last_error_is("bad process control message") {
+    if write_ctl(child, b"halt") || !last_error_is("bad process control message") {
         libr9::exits("selftest: a ctl took a message it does not know");
     }
     if write_ctl(KERNEL_PID, b"kill") || !last_error_is("permission denied") {

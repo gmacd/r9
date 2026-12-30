@@ -117,12 +117,12 @@ impl Program {
 /// [`OCEXEC`], replace the process's address space and segments, set the
 /// process's name to the last path element and its recorded arguments to
 /// the ones given, as [`Args`](crate::proc::Args) keeps them, detach its shared
-/// memory, free the old address space, and enter the program with the argument
-/// count in x0, the pair array's address in x1, and the stack pointer 16-byte
-/// aligned below them; that entry never returns, so every reference the call holds is
-/// dropped before it.  A process killed during the call ends there instead
+/// memory, free the old address space, and change `frame`, the machine's handle to the frame of this call,
+/// so that the return from it enters the program with the argument
+/// count in x0, which is what this returns, the pair array's address in x1, and the stack pointer
+/// 16-byte aligned below them.  A process killed during the call ends on that way instead
 /// of entering the program, and so does one with a note, since the handler goes
-/// with the old program.  Any failure before it returns [`ERR`] with the
+/// with the old program.  Any failure returns [`ERR`] with the
 /// process's error string set and leaves the caller intact, its own address
 /// space loaded, and a new address space built before a failure is freed.
 ///
@@ -135,7 +135,7 @@ impl Program {
 /// The text comes from a process that runs the same file, when there is one, as
 /// [`text`](crate::proc::text) says.  When the file changes meanwhile the call starts again
 /// and reads all of it.
-pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
+pub(super) fn exec([path, len, argv, argc]: [u64; 4], frame: usize) -> u64 {
     if argc > MAX_ARGS as u64 {
         return failed(ERR_MANYARGS);
     }
@@ -162,13 +162,8 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     drop(chan);
     crate::proc::free_replaced(old);
     crate::arch::aspace_switch(aspace);
-    crate::arch::splhi();
-    crate::proc::note::before_user(None);
-    // SAFETY: `aspace_switch` loaded the new address space, and `entry`,
-    // `sp` and the pair array at `argv` are the addresses `load_image`
-    // placed in it.
-    unsafe { crate::arch::enter_user_args(entry, sp, entered_argc, entered_argv) };
-    unreachable!("exec entered the program")
+    crate::arch::user_start(frame, entry, sp, entered_argc, entered_argv);
+    entered_argc as u64
 }
 
 /// Load the file the path at `path`, a pointer, and `len` its byte length names, or

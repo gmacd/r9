@@ -340,6 +340,20 @@ stop, a note stops the process before it is delivered, as Plan 9's manual has it
 stops it, except under `startsyscall`. One process at a time can wait for a target; a second gets `in use`. An interrupted wait leaves the stop pending. If the debugger dies, the process stays
 Stopped, and a `start` from the shell frees it.
 
+What that leaves open, settled for T6:
+
+- **`start` while another waits.** It ends the other's wait with `process not stopped`, whether the stop was pending or had just come. Else the other would wait for a stop that is over.
+  A waiter is told what became of its wait when that happens, and doesn't look at the target later.
+- **`stop` for one that is Stopped** returns at once, and leaves no mark. `stop`, `waitstop` and `startstop` that fail with `in use` have done nothing.
+- **A note under a wait.** After `start` or `startstop` that one note is delivered, though somebody waits. The next note stops the process again. A note that the handler caused itself, and a kill, end the process without a stop.
+- **`stop` to oneself** is taken: the call returns, and the process is Stopped on its way back to the program. `waitstop` to oneself waits until a note.
+- **`hang`.** The registers must be there at the stop, but an exec used to enter its program with no frame. It now writes the program's first registers over the frame of its own call, and goes back through that.
+  So any stop that is pending at an exec comes before the first instruction, too.
+- **A process that has not run yet** (a fork's child, a program of the boot) has no frame, so it can't stop before its first instruction. It enters its program and stops at its next interrupt or call.
+- **The read of `ctl`** gives the pid, then a blank and the reason when there is one, and a newline. A stop that is pending shows as `pending`, so that `stack` can tell whether somebody else asked. Of a note, the text up to the first newline.
+- **`status`** says `Stopped`. **Kernel processes** refuse all these messages, as `kill`: `permission denied`.
+- **Who may write.** Anybody, as with `kill`; `ctl` opens to read, to write, or both.
+
 ### States
 
 - **Stopped**: the process stops itself in `note::before_user`, the one place that every way to user mode goes through. So it holds no lock and is

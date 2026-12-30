@@ -1,7 +1,8 @@
 //! What a debugger reads of a process: its registers, its memory, its segments, its open files
 //! and the file it runs.
 //!
-//! Registers and memory are read only from a process that is still: asleep, and no CPU has it.
+//! Registers and memory are read only from a process that is still: asleep or stopped, and no CPU
+//! has it.
 //! Then its registers are at the top of its kernel stack, no CPU has its space loaded, and
 //! nothing changes either while the table lock is held.  So each piece is copied in one hold of
 //! that lock, a page at most, into a buffer of the kernel: the process can neither run nor end
@@ -31,7 +32,7 @@ pub const ERR_NO_TEXT: &str = "process has no text";
 /// holds the table lock.
 fn with_still<R>(pid: Pid, f: impl FnOnce(&Proc) -> crate::Result<R>) -> crate::Result<R> {
     with_live(pid, |proc| {
-        if proc.state != State::Sleeping || proc.cpu.is_some() {
+        if !matches!(proc.state, State::Sleeping | State::Stopped) || proc.cpu.is_some() {
             return Err(ERR_RUNNING);
         }
         f(proc)

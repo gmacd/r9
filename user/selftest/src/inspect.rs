@@ -10,14 +10,14 @@ use super::*;
 use libr9::File;
 
 /// The registers that a check gives a value, and the words of a page.
-const FIRST: usize = 9;
+pub(super) const FIRST: usize = 9;
 const GIVEN: usize = 7;
 const PAGE: usize = 4096;
 const WORDS: usize = PAGE / size_of::<u64>();
 
 /// Where the stack pointer, the program counter and the state are among the registers.
-const SP: usize = 31;
-const PC: usize = 32;
+pub(super) const SP: usize = 31;
+pub(super) const PC: usize = 32;
 const STATE: usize = 33;
 
 /// The number of the system call `pread`.
@@ -55,7 +55,7 @@ pub fn check() {
 }
 
 /// Open the file `name` of the process `pid`.
-fn open(pid: u64, name: &str) -> File {
+pub(super) fn open(pid: u64, name: &str) -> File {
     let path = alloc::format!("/proc/{pid}/{name}");
     File::open(&path, libr9::OREAD).unwrap_or_else(|err| libr9::fail(&path, err))
 }
@@ -74,14 +74,14 @@ fn read_whole(file: &File, buf: &mut [u8], offset: usize) -> bool {
 
 /// The registers of the process `pid`, which is asleep.
 #[track_caller]
-fn registers(pid: u64) -> [u64; 34] {
+pub(super) fn registers(pid: u64) -> [u64; 34] {
     let mut bytes = [0; 34 * 8];
     expect(read_whole(&open(pid, "regs"), &mut bytes, 0), "the registers can't be read");
     core::array::from_fn(|i| u64::from_le_bytes(core::array::from_fn(|byte| bytes[i * 8 + byte])))
 }
 
 /// The segments of the process `pid`: the type, the start, the end, and the holders.
-fn segments(pid: u64) -> Vec<(String, usize, usize, usize)> {
+pub(super) fn segments(pid: u64) -> Vec<(String, usize, usize, usize)> {
     let text = String::from_utf8(read_file(&alloc::format!("/proc/{pid}/segment")));
     let text = text.unwrap_or_else(|_| libr9::exits("selftest: the segments are no text"));
     let parse = |line: &str| {
@@ -95,7 +95,7 @@ fn segments(pid: u64) -> Vec<(String, usize, usize, usize)> {
 }
 
 /// Whether `addr` is in a segment of the type `kind` in `segments`.
-fn is_in(segments: &[(String, usize, usize, usize)], kind: &str, addr: u64) -> bool {
+pub(super) fn is_in(segments: &[(String, usize, usize, usize)], kind: &str, addr: u64) -> bool {
     segments
         .iter()
         .any(|(name, base, top, _)| name == kind && (*base..*top).contains(&(addr as usize)))
