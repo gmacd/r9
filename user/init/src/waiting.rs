@@ -17,7 +17,7 @@ use core::sync::atomic::Ordering;
 
 use libr9::{Error, File, Forked, Process};
 
-use crate::{HALT, HALTING, HALTS};
+use crate::{ENDS, HALT, HALTING, HALTS};
 
 /// How long the programs have, in nanoseconds, and when it is said that some still run.
 const LIMIT: i64 = 10_000_000_000;
@@ -225,13 +225,13 @@ fn read_window(said: &str, init: u64) -> Result<(), Error> {
     read_halts(&console, init)
 }
 
-/// Send [`HALT`] to the process `init` whenever that line is typed at `console`.
+/// Send [`HALT`] to the process `init` whenever a line of [`ENDS`] is typed at `console`.
 fn read_halts(console: &File, init: u64) -> Result<(), Error> {
     let init = format!("/proc/{init}/note");
     let mut line = [0; 128];
     loop {
         match console.read(&mut line) {
-            Ok(len) if line[..len].trim_ascii() == HALT.as_bytes() => {
+            Ok(len) if ENDS.iter().any(|end| line[..len].trim_ascii() == end.as_bytes()) => {
                 File::open(&init, libr9::OWRITE)?.write(HALT.as_bytes())?;
             }
             Ok(0) => drop(libr9::sleep(LOOK_MS)),

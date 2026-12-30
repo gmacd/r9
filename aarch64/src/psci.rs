@@ -1,4 +1,4 @@
-//! Resetting the machine and starting its CPUs through PSCI, the Arm Power State
+//! Resetting the machine, switching it off and starting its CPUs through PSCI, the Arm Power State
 //! Coordination Interface (Arm DEN 0022), which the firmware provides.
 
 use core::arch::asm;
@@ -8,9 +8,12 @@ use port::fdt::DeviceTree;
 use port::mem::PhysAddr;
 use port::once::Once;
 
-/// The device tree nodes of the PSCI versions that have SYSTEM_RESET, and fixed
+/// The device tree nodes of the PSCI versions that have SYSTEM_RESET and SYSTEM_OFF, and fixed
 /// function IDs.
 const COMPATIBLE: [&str; 2] = ["arm,psci-0.2", "arm,psci-1.0"];
+
+/// The function ID of SYSTEM_OFF.
+const SYSTEM_OFF: u64 = 0x8400_0008;
 
 /// The function ID of SYSTEM_RESET.
 const SYSTEM_RESET: u64 = 0x8400_0009;
@@ -28,7 +31,7 @@ enum Conduit {
 static CONDUIT: Once<Conduit> = Once::new();
 
 /// Find out how to call PSCI.  A machine without it, such as the Raspberry
-/// Pi 4, can't be reset.
+/// Pi 4, can't be reset or switched off.
 pub fn init(dt: &DeviceTree) {
     if let Some(conduit) = find_conduit(dt) {
         let _ = CONDUIT.set(conduit);
@@ -44,7 +47,7 @@ fn find_conduit(dt: &DeviceTree) -> Option<Conduit> {
     }
 }
 
-/// Whether [`system_reset`] has a PSCI to call.
+/// Whether [`system_reset`] and [`system_off`] have a PSCI to call.
 pub fn present() -> bool {
     CONDUIT.get().is_some()
 }
@@ -53,6 +56,12 @@ pub fn present() -> bool {
 pub fn system_reset() -> Result<()> {
     call(SYSTEM_RESET, [0; 3])?;
     Err("psci returned from a reset")
+}
+
+/// Switch the machine off.  Returns only if that fails.
+pub fn system_off() -> Result<()> {
+    call(SYSTEM_OFF, [0; 3])?;
+    Err("psci returned from switching off")
 }
 
 /// Have the firmware start the CPU with `affinity`, as MPIDR_EL1 shows it, at `entry`, with
