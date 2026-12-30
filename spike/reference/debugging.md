@@ -432,3 +432,16 @@ Not in this list: `snap`, watchpoints, a server for `gdb` on the host, inlined f
 - That the kernel's kept context of a note can be walked as T3 now says: seen in the comments of `note.rs`, not tried.
 - Whether the Pi's firmware leaves the OS lock set, and whether QEMU models it. T9 clears it in any case.
 - The time a copy of 4 KiB under `procs` takes, and the cost of frame pointers in time, on the Pi.
+
+## 11. Times
+
+For T11. Read: the manual pages wait(2), proc(3), cons(3) and ps(1), of Plan 9 on 9p.io, and wait(2), proc(3) and ps(1) in 9front's `sys/man`. **No source was read**, so how those kernels
+measure is not said here; r9's way is decision 72.
+
+- A process has six times, in milliseconds: in user mode, in system calls, and real; and the same three for its children that have ended, with their descendants.
+- `status` shows them in that order after the state, 11 characters wide each. The manual doesn't say there which is which; cons(3) does.
+- What `await` gives is text: the pid, the user, system and real time, and the exit string, which can be split as a command line is, so an empty one is a pair of quotes. The user time
+  has the descendants of the child in it. For the system time the page doesn't say so in the text, but the comment at the structure says it of all three.
+- A message that is too long for the buffer is cut in Plan 9, and the rest is lost.
+- `ps` shows the user and the system time after the pid, and with `-r` the real time before them. The form of the numbers is not stated; minutes and seconds are r9's choice.
+- Open in the manual, and decided for r9: the real time of the children is the sum of those of the children alone, and in a wait message it is the child's own.
