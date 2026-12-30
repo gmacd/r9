@@ -119,6 +119,10 @@ pub use fileserver::{By, ERR_GONE, Id};
 pub use fs::{Fs, NOPEN, ROOT, format};
 pub use layout::{BLOCKS_MIN, BLOCKS_PER_INODE, FILE_MAX, Layout, NAME_MAX, OWNER_MAX};
 
+/// What the name of a file has at its end while another takes its place, as `libr9` does it.  The
+/// file gets its name back from [`Fs::settle`] when that was cut short.
+pub const ASIDE: &str = ".~old";
+
 /// The bytes of a block.
 pub const BLOCK: usize = 4096;
 

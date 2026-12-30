@@ -409,7 +409,21 @@ fn check_cp() {
     let is_part = |stat: OwnedStat| stat.length > 0 && stat.length < LARGE;
     expect(path_stat("full/large").is_ok_and(is_part), "cp did not leave the part it wrote");
     expect_file("full/new", b"new", 0o640);
+    works("rm", &["full/large"]);
+    fails("cp", &["large", "full/new"], &[("full/new", "file system full")]);
+    expect_file("full/new", b"new", 0o640);
+    prints("ls", &["full"], "full/new\n");
     unbind("full");
+
+    make_file("bound", b"old", 0o644);
+    make_file("under", b"under", 0o644);
+    let bound = libr9::path_bind("bound", "under", libr9::MREPL);
+    bound.unwrap_or_else(|err| libr9::fail("under", err));
+    works("cp", &["new", "under"]);
+    unbind("under");
+    expect_file("bound", b"new", 0o644);
+    expect_file("under", b"under", 0o644);
+    works("cp", &["new", "/dev/null"]);
 
     let wrong: [&[&str]; 5] = [&[], &["-x"], &["a"], &["-g", "a", "c"], &["a", "b", "c"]];
     misused("cp", "[-x] file ... target", &wrong);
@@ -463,9 +477,9 @@ fn check_mv() {
     make_file("a", b"a", 0o644);
     make_file("b", b"b", 0o644);
     bind_null("a");
-    let faults = [("b", "removed but not replaced"), ("a", "unsupported")];
-    fails("mv", &["a", "b"], &faults);
+    fails("mv", &["a", "b"], &[("a", "unsupported")]);
     unbind("a");
+    expect_file("b", b"b", 0o644);
     expect_file("a", b"a", 0o644);
 
     keeps_twice_mounted("mv", SELF);

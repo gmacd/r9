@@ -656,6 +656,40 @@ impl<D: Device> Fs<D> {
         self.flush()
     }
 
+    /// Give each file that is called something with [`ASIDE`] at the end its name back, if nothing
+    /// else has that, and tell `report` the name.  The power went then after the old file had been
+    /// put aside and before the new one was in its place.  Nothing is removed: where there is a
+    /// file of the name, the one put aside stays.
+    pub fn settle(&mut self, by: By<'_>, mut report: impl FnMut(&str)) -> Result<(), &'static str> {
+        for ino in ROOT_INO..self.layout.inodes {
+            let dir = self.read_inode(ino)?;
+            if !dir.is_used || !dir.is_dir() {
+                continue;
+            }
+            for at in 0..blocks_in(dir.length) * SLOTS {
+                let Some(entry) = self.read_entry(&dir, at)? else { continue };
+                let name = entry.name().strip_suffix(ASIDE).filter(|name| check_name(name).is_ok());
+                let Some(name) = name else { continue };
+                let file = self.read_used(entry.ino)?;
+                if file.is_dir() || self.find(&dir, Want::Name(name))?.entry.is_some() {
+                    continue;
+                }
+                let wanted = Stat { name, muid: file.muid.as_str(), ..Stat::unchanged() };
+                self.wstat(file.id(entry.ino), &wanted, by)?;
+                report(name);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entry in the slot `at` of the directory `dir`.
+    #[inline(never)]
+    fn read_entry(&mut self, dir: &Inode, at: u32) -> Result<Option<Entry>, &'static str> {
+        let mut block = [0; BLOCK];
+        self.read_file_block(dir, at / SLOTS, &mut block)?;
+        Entry::decode(&block, at % SLOTS, &self.layout)
+    }
+
     /// The slot to write when the file `id` is to be called `name`: `None` when it is
     /// already, or `name` is empty.
     fn check_rename(

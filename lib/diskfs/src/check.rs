@@ -5,7 +5,7 @@ use core::fmt;
 
 use crate::fs::read_layout;
 use crate::layout::*;
-use crate::{BLOCK, Block, Device, ERR_DAMAGED, ERR_SCRATCH};
+use crate::{ASIDE, BLOCK, Block, Device, ERR_DAMAGED, ERR_SCRATCH};
 
 /// One thing that is wrong.  Files are given by the number of their inode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,6 +90,8 @@ pub struct Summary {
     pub repairable: u32,
     /// The other findings.
     pub damage: u32,
+    /// The names that have [`ASIDE`] at their end, for [`Fs::settle`](crate::Fs::settle).
+    pub aside: u32,
 }
 
 /// The bytes of memory that a check of `dev` needs: a bit for each block, a byte for
@@ -386,6 +388,7 @@ impl<D: Device> Checker<'_, D> {
                 }
             };
             self.marks[dir as usize] |= FULL;
+            self.summary.aside += entry.name().ends_with(ASIDE) as u32;
             let ino = entry.ino;
             let marks = self.marks[ino as usize];
             if marks & USED == 0 || self.read_inode(ino)?.parent != dir {

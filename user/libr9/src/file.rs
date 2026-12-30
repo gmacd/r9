@@ -187,7 +187,7 @@ pub fn path_remove(path: &str) -> Result<(), Error> {
     check(syscall::remove(path))
 }
 
-/// What the name of a file has at its end while another takes its place.
+/// What the name of a file has at its end while another takes its place.  `diskfs -r` knows it too.
 const ASIDE: &str = ".~old";
 
 /// Put the file at `new` in the place of the one at `path`, which need not be there.  Both are in
@@ -248,7 +248,7 @@ pub fn finish_replace(path: &str) -> Result<(), Error> {
 
 /// Find out whether what `name` in the directory `dir` leads to, `file`, has its place there: a
 /// directory lists what it holds, whatever is bound to that.
-fn check_place(dir: &str, name: &str, file: &OwnedStat) -> Result<(), Error> {
+pub(crate) fn check_place(dir: &str, name: &str, file: &OwnedStat) -> Result<(), Error> {
     let mut entries = Dir::open(if dir.is_empty() { "/" } else { dir })?;
     while let Some(entry) = entries.next_entry()? {
         if entry.name == name && OwnedStat::from(&entry).is_same_file(file) {
@@ -260,7 +260,7 @@ fn check_place(dir: &str, name: &str, file: &OwnedStat) -> Result<(), Error> {
 
 /// Find out whether the file `new` is in the directory that holds `name`: only there it can't
 /// have that name too.
-fn check_beside(new: &str, name: &str) -> Result<(), Error> {
+pub(crate) fn check_beside(new: &str, name: &str) -> Result<(), Error> {
     let file = File::open(new, crate::OREAD).or_else(|_| File::open(new, crate::OWRITE))?;
     if file.wstat(&Stat { name, ..Stat::unchanged() }).is_err() {
         return Ok(());
@@ -274,7 +274,7 @@ fn set_name(path: &str, name: &str) -> Result<(), Error> {
 }
 
 /// The directory and the name in `path`.
-fn split(path: &str) -> (&str, &str) {
+pub(crate) fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or((".", path))
 }
 

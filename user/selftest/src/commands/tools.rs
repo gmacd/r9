@@ -282,30 +282,20 @@ fn check_sort() {
 
 /// What a `sort -o` that was cut short, or that has no room, leaves.
 fn check_sort_leftovers() {
-    let exists = "file already exists: remove it first";
     make_file("f", b"2\n1\n", 0o644);
-    make_file("f.~sort", b"other", 0o644);
-    fails("sort", &["-o", "f", "f"], &[("f.~sort", exists)]);
-    expect_file("f.~sort", b"other", 0o644);
-    works("rm", &["f.~sort"]);
-    make_dir("f.~sort");
-    fails("sort", &["-o", "f", "f"], &[("f.~sort", exists)]);
-    expect_file("f", b"2\n1\n", 0o644);
-    works("rm", &["-r", "f.~sort"]);
-
     rename("f", "f.~old");
     fails("sort", &["-c", "-o", "f", "f"], &[("f", NOT_FOUND)]);
     works("sort", &["-o", "f", "f"]);
     expect_file("f", b"1\n2\n", 0o644);
-    expect(is_gone("f.~old") && is_gone("f.~sort"), "sort left a file");
+    expect(is_gone("f.~old"), "sort left a file");
 
     make_dir("full");
     works("ramfs", &["-m", "1", "full"]);
     let large = "2\n1\n".repeat(150_000);
     make_file("full/f", large.as_bytes(), 0o640);
-    fails("sort", &["-o", "full/f", "full/f"], &[("full/f.~sort", "file system full")]);
+    fails("sort", &["-o", "full/f", "full/f"], &[("full/f", "file system full")]);
     expect_file("full/f", large.as_bytes(), 0o640);
-    expect(is_gone("full/f.~sort"), "sort left a part of a file");
+    prints("ls", &["full"], "full/f\n");
     unbind("full");
 }
 
@@ -324,7 +314,7 @@ fn check_sort_mounts() {
     bound.unwrap_or_else(|err| libr9::fail("other/g", err));
     works("sort", &["-o", "other/g", "one/f"]);
     expect_file("other/f", b"1\n2\n", 0o644);
-    expect(is_gone("other/g.~sort"), "sort left a file");
+    prints("ls", &["other"], "other/f\nother/g\n");
     unbind("other/g");
 
     works("sort", &["-o", "two/f", "one/f"]);

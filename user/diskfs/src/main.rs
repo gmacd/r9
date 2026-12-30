@@ -7,7 +7,8 @@
 //! The file system is checked first, and when anything is wrong with it that is printed and
 //! nothing is served.  `-r` repairs it, prints what that was, and serves it, unless something
 //! cannot be repaired: then nothing is changed.  Neither is done when `/srv` has the name
-//! already.  A partition that is served can't be opened for writing, nor can one that shares
+//! already.  `-r` also gives a file its name back that was put aside, as `name.~old`, for another
+//! that did not come to take its place.  A partition that is served can't be opened for writing, nor can one that shares
 //! a sector with it, so it is not served again, repaired or formatted.  Any other file that
 //! can be written can be: that destroys files.  The check needs memory: a bit for each block of 4096 bytes and a
 //! byte for every four, which is 104 kilobytes for a gigabyte.
@@ -115,16 +116,19 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
     if libr9::path_stat(&format!("/srv/{name}")).is_ok() {
         return Err(ERR_POSTED.into());
     }
-    if is_writable {
-        check(file, &mut disk, is_repair)?;
-    } else {
-        let is_repair = false;
-        check(file, &mut disk, is_repair)
-            .map_err(|err| if err == ERR_REPAIR { ERR_LOCKED.into() } else { err })?;
-    }
+    let is_repair = is_repair && is_writable;
+    let aside = check(file, &mut disk, is_repair).map_err(|err| {
+        if err == ERR_REPAIR && !is_writable { ERR_LOCKED.into() } else { err }
+    })?;
     let data = disk.file.fd();
     let keep = [data, disk.control.as_ref().map_or(data, File::fd)];
-    let fs = Fs::mount(disk)?;
+    let mut fs = Fs::mount(disk)?;
+    if is_repair && aside > 0 {
+        let by = By { uid: USER, time: Clock::open().now() };
+        fs.settle(by, |name| {
+            libr9::eprintln!("diskfs: {file}: {name}: the old one, as the new one was cut short");
+        })?;
+    }
     let fs = Box::new(if is_writable { fs } else { fs.read_only() });
     let server = libr9::start_server(&keep, move |connection| {
         let mut clock = Clock::open();
@@ -138,8 +142,9 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
 }
 
 /// Look over the file system on `disk`, which is in `file`, and print what is wrong with
-/// it, which must be nothing unless it `is_repair` and that has put it right.
-fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<(), Error> {
+/// it, which must be nothing unless it `is_repair` and that has put it right.  Return how many files
+/// may have been put aside.
+fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<u32, Error> {
     let len = diskfs::scratch_len(disk)?;
     let mut scratch: Vec<u8> = Vec::new();
     scratch.try_reserve_exact(len).map_err(|_| diskfs::ERR_SCRATCH)?;
@@ -149,15 +154,16 @@ fn check(file: &str, disk: &mut Disk, is_repair: bool) -> Result<(), Error> {
         libr9::eprintln!("diskfs: {file}: {finding}{note}");
     };
     if is_repair {
-        let repaired = diskfs::repair(disk, &mut scratch, report)?.repairable;
+        let diskfs::Summary { repairable: repaired, aside, .. } =
+            diskfs::repair(disk, &mut scratch, report)?;
         if repaired > 0 {
             libr9::eprintln!("diskfs: {file}: {repaired} repaired");
         }
-        return Ok(());
+        return Ok(aside);
     }
     let summary = diskfs::check(disk, &mut scratch, report)?;
     match (summary.damage, summary.repairable) {
-        (0, 0) => Ok(()),
+        (0, 0) => Ok(summary.aside),
         (0, _) => Err(ERR_REPAIR.into()),
         _ => Err(diskfs::ERR_DAMAGED.into()),
     }

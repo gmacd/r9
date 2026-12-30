@@ -3,7 +3,11 @@
 //! directory.  A new file takes the mode of the one it is copied from and an
 //! existing one keeps its own, unless `-x` sets it.  `-x` does not set the
 //! modification time until there is a clock.  A file that cannot be copied is
-//! reported and the next gets its turn; what was written of it by then stays.
+//! reported and the next gets its turn; what was written of a new file by then stays.
+//!
+//! A file that is there is replaced only once the copy is whole, so it is the old one or the new
+//! one also when the power goes, and there must be room for both.  What can't be replaced, such as
+//! a device, is written in place.
 //!
 //! `cannot copy a file onto itself` can also mean two files on two mounts that have the same
 //! number and name, when they are alike in all else, with what is in them, or while the first is
@@ -20,6 +24,7 @@ use libr9::Copying;
 /// error reported.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
+    let _ = libr9::on_note(libr9::remove_unfinished);
     let mut flags = libr9::flags();
     let mut preserve = false;
     while let Some(flag) = flags.next_flag() {

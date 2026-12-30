@@ -615,7 +615,10 @@ fn a_check_says_what_it_finds_and_mends_what_it_can() {
     let dir = dir_id as u32;
     let (_, summary) = check_disk(&mut fs.dev);
     let free_blocks = fs.free_blocks();
-    assert_eq!(summary, Summary { files: 1, dirs: 3, free_blocks, repairable: 0, damage: 0 });
+    assert_eq!(
+        summary,
+        Summary { files: 1, dirs: 3, free_blocks, repairable: 0, damage: 0, aside: 0 }
+    );
     let inode_at = |ino: u32| layout.inode_place(ino).1;
     let table = layout.table;
     let first =
