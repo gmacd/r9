@@ -4,3 +4,7 @@ xtask = "run --package xtask --"
 # Avoid the future-incompatibility warnings for sse and neon intrinsics in core
 [future-incompat-report]
 frequency = "never"
+
+# No test may take all of the machine's memory.
+[target.'cfg(target_os = "linux")']
+runner = "spike/limited.sh"
