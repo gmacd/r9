@@ -27,7 +27,8 @@
 //! on, stop after each exec, and `nohang` ends that.  A read gives the pid and, when it is stopped,
 //! why: `stop`, `hang`, or `note` and the note, or `pending` when it is to stop, or `broken` and the
 //! reason when a fault ended it and it is kept; and a newline.  To such a one `kill` is all that
-//! still does something, and it has given back all it had when the write returns.
+//! still does something.  It has given back all it had when the write returns, unless a CPU still
+//! has it or another process is ending it.
 //!
 //! What is written to `note` is sent to the process, and to `notepg` to every process
 //! in its note group but the one that writes, as [`note`](crate::proc::note) says: up to

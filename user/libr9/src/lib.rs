@@ -98,7 +98,9 @@ pub use newfile::{NewFile, remove_unfinished, replace_file};
 pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use note::on_note;
 pub use output::Output;
-pub use process::{Ended, change_groups, fork, new_note_group, own_pid, process, processes, wait};
+pub use process::{
+    Ended, change_groups, fork, has_ended, new_note_group, own_pid, process, processes, wait,
+};
 pub use server::{Clock, post_server, start_server};
 pub use syscall::{
     ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, NCONT, NDFLT, NOTE_CLOSED_PIPE,
@@ -194,8 +196,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 ///
 /// A note handler may call this, but there the kernel gives the program no notes, and one that it
 /// causes itself ends it.  So a child writes in its place, which the program doesn't wait for: what
-/// it says can come after its end.  The child stays while a pipe is full that somebody may still
-/// read.
+/// it says can come after its end.  The child has all the program's descriptors, and stays while a
+/// pipe is full that somebody may still read; only a kill ends it then.  When it can't be made
+/// nothing is printed.
 pub fn abort(why: core::fmt::Arguments) -> ! {
     if !IS_ABORTING.swap(true, Ordering::Relaxed) {
         if syscall::is_handling_note() {

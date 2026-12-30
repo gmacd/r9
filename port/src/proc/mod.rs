@@ -532,6 +532,8 @@ pub(crate) struct Table {
     broken_limit: usize,
     /// The number of the next.
     next_broken: usize,
+    /// How many that were kept have been freed.
+    freed_broken: usize,
 }
 
 impl Table {
@@ -544,6 +546,7 @@ impl Table {
             is_idle: [false; MAX_CPUS],
             broken_limit: 0,
             next_broken: 1,
+            freed_broken: 0,
         }
     }
 

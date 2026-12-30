@@ -2,10 +2,10 @@
 //! and the file it runs.
 //!
 //! Registers and memory are read only from a process that is still: asleep, stopped or kept after a
-//! fault, and no CPU has it.  Then its registers are at the top of its kernel stack, no CPU has its space loaded, and
-//! nothing changes either while the table lock is held.  So each piece is copied in one hold of
-//! that lock, a page at most, into a buffer of the kernel: the process can neither run nor end
-//! meanwhile, and there is nothing to give back.  Between two pieces it may do both.
+//! fault, and no CPU has it.  Then its registers are at the top of its kernel stack, no CPU has
+//! its space loaded, and nothing changes either while the table lock is held.  So each piece is
+//! copied in one hold of that lock, a page at most, into a buffer of the kernel: the process can
+//! neither run nor end meanwhile, and there is nothing to give back.  Between two pieces it may do both.
 //!
 //! What else is told of a process is copied out in one hold too, references to its files among
 //! it, which the caller lets go of with no lock held, since that may close them.

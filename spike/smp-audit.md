@@ -195,6 +195,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 - **The free unloads the space of the caller.** A process that does it loads its own again after; the scheduler has none.
 - **The parent** collects it only when no CPU has it, and is woken in `leave`, as at the end of any process. Then the slot has no parent. If it is ended first, it becomes a Zombie, and the parent is woken again.
 - **A shortage** frees outside `procs`, and waits, by yielding, for those that others are freeing. They need no lock that the caller may hold: only `texts`, `as_roots`, `page_alloc` and `procs`, all held shortly.
+- **A shortage that another ends.** The other can be done between the failure and the look, so that there is nothing left to end. `freed_broken` counts, in the hold that ends the process, after its memory is back. When it has changed since before the request, that is tried again.
 - `own_page` at a fault in user mode has interrupts masked. They are enabled while the kept processes are freed, which can take long; no lock is held there.
 
 ## Two holds, where the second acts on what the first saw

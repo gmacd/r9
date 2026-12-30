@@ -339,11 +339,11 @@ fn posts() -> Vec<String> {
 }
 
 /// What the checks leave behind, if it doesn't go in the time it is given: a process that
-/// is younger than this one and not kept after a fault, or a post that is not one of `posts`.  The shell's `halt`
-/// would clear it away before the kernel looks for leaks.
+/// is younger than this one and not kept after a fault, or a post that is not one of `posts`.
+/// The shell's `halt` would clear it away before the kernel looks for leaks.
 fn left_behind(posts: &[String]) -> Option<String> {
     let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err));
-    let is_left = |process: &libr9::Process| process.pid > own && process.state != "Broken";
+    let is_left = |process: &libr9::Process| process.pid > own && !process.is_broken();
     let find = || {
         let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
         let process = processes.into_iter().find(is_left);

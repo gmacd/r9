@@ -58,6 +58,11 @@ pub(super) struct Stops {
 }
 
 impl Stops {
+    /// Forget that the process is to stop.
+    pub(super) fn take_back(&mut self) {
+        self.is_asked = false;
+    }
+
     pub(super) const NONE: Stops = Stops {
         is_asked: false,
         hangs: false,

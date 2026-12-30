@@ -112,7 +112,8 @@ pub(super) fn free_children(table: &mut Table, pid: Pid) {
 /// its end first, and one asleep in a call is woken when its sleep can be
 /// interrupted: the sleep fails, and the call with it.  A sleep that cannot be ends
 /// with its own wakeup.  One that is [`Stopped`](State::Stopped)
-/// goes on, to end, and one that is [kept after a fault](broken) is freed before this returns.
+/// goes on, to end, and one that is [kept after a fault](broken) is freed before this returns, unless its CPU
+/// has not let go of it yet or another process is ending it.
 /// Success means the process is marked, not that it will end as
 /// `killed`: one that exits or faults first ends with that reason.  Fails with
 /// [`ERR_GONE`] when no live process is `pid`, and with

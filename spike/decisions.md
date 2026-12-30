@@ -567,8 +567,9 @@ that is short of memory. So:
 
 - It gives back at the fault all that it shares: its files, the file of its program too, and attached memory, which may be a device's or keep one open. Its own memory, its text and its registers stay. So `text` of a Broken process
   says `process has no text`, and a crash doesn't keep a disk in use (S-73). `/proc/crash` has the program's path and edition, from which a debugger gets the names.
-- It never runs again. Whoever ends it frees it on the spot: the write of `kill` returns when its memory is back.
-- A shortage ends all of them, and the request is tried once more: a fork, an exec, `brk`, a page to be copied for a write, shared memory. The kernel heap isn't among these, as they hold almost nothing there.
+- It never runs again. Whoever ends it frees it on the spot: the write of `kill` returns when its memory is back, unless its CPU hasn't let go of it yet or another process is ending it.
+- A shortage ends all of them, and the request is tried once more, also when another process has just ended them: a fork, an exec, `brk`, a page to be copied for a write, shared memory. The kernel heap isn't among these, as they hold almost nothing there.
+- So "it is in `/proc`" isn't "it runs" any more. `libr9::has_ended` tells, and `init`, `rc` and `doom` use it. `halt` doesn't wait for a `diskfs` that crashed.
 - 4 are kept, `/proc/broken` takes 0 to 8, and one of more than 64 MiB is not kept. During the kernel's own checks at boot the number is 0.
 - `ps` shows them as `Broken`, and they count as processes: `kill name` prints their line too. `broke` prints the lines for all of them.
 

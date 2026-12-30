@@ -116,8 +116,8 @@ pub(super) fn format_await(ended: &crate::proc::Ended, dst: &mut [u8]) -> Option
 /// [`Layout::brk_move`](crate::proc::Layout::brk_move), the machine maps the growing pages eagerly
 /// one page at a time and unmaps and frees the shrinking ones, and the
 /// segment's end is set only once the pages are in place.  A grow that runs
-/// out partway, when no process that is kept after a fault is left to end, frees the pages mapped so far and changes nothing.  A shrink
-/// cannot fail: the range it unmaps is always fully mapped, every accepted
+/// out partway, when no process that is kept after a fault is left to end, frees the pages mapped
+/// so far and changes nothing.  A shrink cannot fail: the range it unmaps is always fully mapped, every accepted
 /// move leaving the data segment mapped up to its end and no other path
 /// unmapping its pages, so the unmap check is a guard rather than a failure
 /// path.

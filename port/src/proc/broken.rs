@@ -45,6 +45,7 @@ pub(super) fn keep(table: &mut Table, pid: Pid, reason: DeathReason) -> bool {
     let proc = &mut table.procs[idx];
     proc.reason = reason;
     proc.has_registers = true;
+    proc.stops.take_back();
     proc.broken_number = table.next_broken;
     proc.state = State::Broken;
     table.next_broken += 1;
@@ -104,20 +105,15 @@ pub fn set_broken_limit(limit: usize) -> crate::Result<()> {
 }
 
 /// End all that are kept, for a caller that is short of memory or of a slot, and wait for those
-/// that others are ending.  Returns whether there was any, so that it is worth another try.
-/// The caller holds no lock but a [`QLock`](crate::qlock::QLock).
-pub fn end_all_broken() -> bool {
-    let mut has_ended = false;
+/// that others are ending.  The caller holds no lock but a [`QLock`](crate::qlock::QLock).
+fn end_all_broken() {
     while let Some(ending) = with_table(|table| end_excess(table, 0)) {
         free(ending);
-        has_ended = true;
     }
     let is_ending = |proc: &Proc| proc.state == State::Dead && proc.broken_number != 0;
     while with_table(|table| table.procs.iter().any(is_ending)) {
-        has_ended = true;
         yield_now();
     }
-    has_ended
 }
 
 /// The errors that say that there is no memory or no slot.
@@ -130,17 +126,22 @@ const SHORTAGES: [&str; 6] = [
     fork::ERR_NOSTACKS,
 ];
 
-/// Do `f`, and once more when it was short of memory or of a slot and there were processes to
-/// [end](end_all_broken).
+/// Do `f`, and once more when it was short of memory or of a slot and any process that was kept
+/// has been freed since it began, by this one, which [ends all](end_all_broken), or by another.
 pub fn with_room<T>(mut f: impl FnMut() -> crate::Result<T>) -> crate::Result<T> {
-    match f() {
-        Err(err) if SHORTAGES.contains(&err) && end_all_broken() => f(),
-        done => done,
+    let freed = || with_table(|table| table.freed_broken);
+    let before = freed();
+    let done = f();
+    if !done.as_ref().is_err_and(|err| SHORTAGES.contains(err)) {
+        return done;
     }
+    end_all_broken();
+    if freed() != before { f() } else { done }
 }
 
 /// [`arch::own_page`](crate::arch::own_page) for the running process, which ends those that are
-/// kept when there is no memory.  Interrupts are enabled for that, and then as they were.
+/// kept when there is no memory, and tries again.  Interrupts are enabled for that, and then as
+/// they were.
 pub fn own_page(addr: usize) -> Owned {
     let owned = crate::arch::own_page(addr);
     if !matches!(owned, Owned::NoMemory) {
@@ -148,8 +149,8 @@ pub fn own_page(addr: usize) -> Owned {
     }
     let status = crate::arch::splhi();
     crate::arch::splx(IntrStatus::Enabled);
-    let has_ended = end_all_broken();
+    end_all_broken();
     crate::arch::splhi();
     crate::arch::splx(status);
-    if has_ended { crate::arch::own_page(addr) } else { owned }
+    crate::arch::own_page(addr)
 }

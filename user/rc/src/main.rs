@@ -176,9 +176,8 @@ impl Machine for System {
         Err(error(libr9::last_error()))
     }
 
-    /// `/proc` leaves out a process that ended, also before its parent has waited for it.
     fn has_ended(&mut self, pid: u64) -> bool {
-        matches!(libr9::process(pid), Ok(None))
+        libr9::has_ended(pid)
     }
 
     /// A note that has come already doesn't end the kernel's wait, so there is a look first.

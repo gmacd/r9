@@ -407,6 +407,67 @@ fn a_page_is_found() {
     assert_eq!(broken(), []);
 }
 
+/// When another ends the one that is kept while a request fails, that is tried again too, wherever
+/// the other cuts in.
+#[test]
+fn a_shortage_that_another_ends_is_over() {
+    let (_guard, _) = setup(1);
+    let me = child();
+    set_running(me);
+    crate::arch::aspace_switch(current_aspace().expect("a space"));
+    for after in 0.. {
+        let kept = keep_one();
+        let kill = move || assert!(matches!(kill(kept), Ok(()) | Err(ERR_GONE)));
+        let fork = || with_free_pages(0, || rfork(RFPROC, 1));
+        let (forked, has_cut_in) = preempt_after(after, kill, fork);
+        let forked = forked.unwrap_or_else(|err| panic!("after {after}: {err}"));
+        while pop_ready().is_some() {}
+        end_for_test(forked);
+        with_table(|table| while collect_zombie(table, me, 0).is_some() {});
+        if !has_cut_in {
+            break;
+        }
+    }
+}
+
+/// So is a write to a page that needs a copy, and others run meanwhile though it came with
+/// interrupts masked.
+#[test]
+fn a_page_that_another_frees_is_found() {
+    let (_guard, _) = setup(1);
+    set_running(child());
+    crate::arch::aspace_switch(current_aspace().expect("a space"));
+    assert!(rfork(RFPROC, 1).is_ok());
+    let segments = segments_for_test();
+    let data = segments.find_kind(Kind::Data).expect("it is there");
+    let kept = keep_one();
+    let status = splhi();
+    let has_run = std::rc::Rc::new(std::cell::Cell::new(false));
+    let runs = has_run.clone();
+    let kill = move || {
+        runs.set(true);
+        assert_eq!(kill(kept), Ok(()));
+    };
+    let copy = || (with_free_pages(0, || own_page(data.top - 1)), has_run.get());
+    assert_eq!(preempt_after(0, kill, copy).0, (Owned::Yes, true));
+    crate::arch::splx(status);
+}
+
+/// A stop that was asked for before the fault is not there to be taken back.
+#[test]
+fn a_kept_process_is_not_started() {
+    let (_guard, me) = setup(1);
+    let pid = child();
+    set_running(me);
+    set_cpu_for_test(pid, Some(0));
+    let faults = move || {
+        fault(pid);
+        set_running(me);
+    };
+    let (stopped, _) = preempt_after(usize::MAX, faults, || stop(pid));
+    assert_eq!((stopped, start(pid)), (Ok(()), Err(ERR_NOT_STOPPED)));
+}
+
 /// A program that writes to a page that it shares with its child, or grows, does so though there
 /// was no page left, and finds its own space loaded.  Without one that is kept neither can be.
 #[test]

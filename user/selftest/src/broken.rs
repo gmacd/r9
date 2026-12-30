@@ -39,7 +39,7 @@ pub fn check() {
     check_broke();
     write_file(LIMIT, b"0\n");
     let pid = faulty();
-    expect(state(pid).is_none(), "one was kept though none should be");
+    expect(find(pid).is_none(), "one was kept though none should be");
     for wrong in ["9", "-1", "\n", "four"] {
         expect(try_write_file(LIMIT, wrong.as_bytes()).is_err(), "a wrong limit was taken");
     }
@@ -58,13 +58,15 @@ fn faulty() -> u64 {
     pid
 }
 
-/// The state of the process `pid`, or `None` when it has ended.
-fn state(pid: u64) -> Option<String> {
-    libr9::process(pid).unwrap_or_else(|err| libr9::fail("/proc", err)).map(|found| found.state)
+/// The process `pid`, or `None` when it is not even kept.
+fn find(pid: u64) -> Option<libr9::Process> {
+    libr9::process(pid).unwrap_or_else(|err| libr9::fail("/proc", err))
 }
 
 fn is_kept(pid: u64) -> bool {
-    state(pid).is_some_and(|state| state == "Broken")
+    let is_kept = find(pid).is_some_and(|process| process.is_broken());
+    expect(libr9::has_ended(pid), "it still runs");
+    is_kept
 }
 
 /// After its parent has waited for it, the memory and the registers of a process are there as they
@@ -89,7 +91,7 @@ fn check_one() {
     let note = try_write_file(&alloc::format!("/proc/{pid}/note"), b"x");
     expect(note.is_err() && is_kept(pid), "it took a note");
     write_file(&alloc::format!("/proc/{pid}/ctl"), b"kill");
-    expect(state(pid).is_none(), "it was not gone after a kill");
+    expect(find(pid).is_none(), "it was not gone after a kill");
 }
 
 /// The fifth ends the first.
@@ -101,7 +103,7 @@ fn check_the_oldest() {
 
 /// A fork that finds the table full ends all that are kept, and is made.
 fn check_a_full_table() {
-    let kept: Vec<u64> = [(); KEPT].map(|()| faulty()).into();
+    let kept = [(); KEPT].map(|()| faulty());
     let Some((r, w)) = libr9::pipe() else { libr9::exits("selftest: a pipe was not made") };
     let mut made = 0;
     let mut were_kept = true;
@@ -141,7 +143,7 @@ fn check_broke() {
     let lines = pids.map(|pid| alloc::format!("@ echo kill >/proc/{pid}/ctl\n"));
     ran.expect_ok(&lines.concat());
     run("{. /boot/rc/bin/broke} | rc").expect_ok("");
-    expect(pids.iter().all(|&pid| state(pid).is_none()), "broke left one");
+    expect(pids.iter().all(|&pid| find(pid).is_none()), "broke left one");
     write_file(&alloc::format!("/proc/{sleeper}/ctl"), b"kill");
     collect("killed");
 }
@@ -159,7 +161,7 @@ pub fn stress() {
     for own in 0..LOOKERS {
         child(libr9::RFFDG, || {
             let mut turn = own as u64;
-            while parents.iter().any(|&pid| state(pid).is_some()) {
+            while parents.iter().any(|&pid| find(pid).is_some()) {
                 look(turn);
                 turn += 1;
             }
@@ -174,7 +176,7 @@ pub fn stress() {
 fn look(turn: u64) {
     write_file(LIMIT, alloc::format!("{}", 1 + turn % 5).as_bytes());
     let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
-    for process in processes.iter().filter(|process| process.state == "Broken") {
+    for process in processes.iter().filter(|process| process.is_broken()) {
         let pid = process.pid;
         if (turn + pid).is_multiple_of(3) {
             _ = try_write_file(&alloc::format!("/proc/{pid}/ctl"), b"kill");

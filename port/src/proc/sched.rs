@@ -531,6 +531,7 @@ fn announce(pid: Pid) {
         let idx = table.slot_of(pid).expect("scheduler: dead process missing");
         let proc = &mut table.procs[idx];
         debug_assert!(proc.state == State::Dead);
+        table.freed_broken += usize::from(proc.broken_number != 0);
         let parent = proc.parent;
         if parent == 0 {
             proc.vacate();
