@@ -1,0 +1,31 @@
+.TH BASENAME 1
+.SH NAME
+basename \- the last part of a path
+.SH SYNOPSIS
+.B basename
+[
+.B -d
+]
+.I string
+[
+.I suffix
+]
+.SH DESCRIPTION
+.I Basename
+prints what follows the last slash of the
+.IR string ,
+without the
+.I suffix
+if it ends with that.
+With
+.B -d
+it prints what is before that slash, or
+.L .
+if there is none.
+.SH EXAMPLES
+.TP
+.L "basename /src/cat.c .c"
+prints
+.LR cat .
+.SH SEE ALSO
+.IR pwd (1)

@@ -1,0 +1,58 @@
+.TH MAN 1
+.SH NAME
+man \- print pages of this manual
+.SH SYNOPSIS
+.B man
+[
+.B -Snw
+] [
+.I section ...
+]
+.I title ...
+.SH DESCRIPTION
+.I Man
+prints the pages with the titles.
+A title is the name of a page, or any name in the NAME section at the top of one.
+Upper and lower case are the same.
+A title with a
+.L /
+in it is the path of a file, for one who writes a page.
+.PP
+A
+.I section
+is a number, and only pages of the sections given are printed, or of all if none is.
+.TP
+.B -S
+A title is only the name of a page, which saves the reading of the others.
+.TP
+.B -w
+Print the paths of the pages, and not the pages.
+.TP
+.B -n
+Print them as text, which is how it is without a flag.
+.SH EXAMPLES
+.TP
+.L "man 1 intro"
+The page that begins section 1.
+.TP
+.L "man mv | grep -n target"
+.TP
+.L "grep -l window /lib/man/4/*"
+Which pages have a word in them.
+.SH FILES
+.B /lib/man/*/*
+.SH SEE ALSO
+.IR intro (1),
+.IR man (6)
+.SH DIAGNOSTICS
+The status is
+.L "no man"
+if there was no page for a title, and else the error if a page could not be read.
+.SH BUGS
+Bold and italic letters are printed as all others.
+There are no
+.BR lookman ,
+.B sig
+and
+.BR troff ,
+and so none of the flags that need them.

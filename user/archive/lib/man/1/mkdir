@@ -1,0 +1,23 @@
+.TH MKDIR 1
+.SH NAME
+mkdir \- make directories
+.SH SYNOPSIS
+.B mkdir
+[
+.B -p
+] [
+.BI -m " mode"
+]
+.I name ...
+.SH DESCRIPTION
+.I Mkdir
+makes each directory named.
+.TP
+.B -p
+Make the directories that are missing on the way to it too, and don't mind one that is there.
+.TP
+.BI -m " mode"
+Give it these permissions, in octal, and not 0777.
+.SH SEE ALSO
+.IR chmod (1),
+.IR rm (1)

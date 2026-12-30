@@ -1,0 +1,77 @@
+.TH INTRO 1
+.SH NAME
+intro \- the commands of r9
+.SH DESCRIPTION
+This section has the commands that are run from the shell,
+.IR rc (1).
+Most are like those of Plan 9 with the same name, and their pages say where they differ.
+.IP
+.EX
+man ls
+lc /bin
+.EE
+.PP
+prints the page of
+.IR ls (1),
+and the names of all commands.
+.PP
+Section 4 has the programs that serve files, section 6 what the text in some files means, and
+section 8 how the machine is started and its disks are set up.
+.SS Status
+A command ends with a text as its status, which is empty when all went well.
+The shell has it in
+.LR $status .
+In most commands it is otherwise the last error that was printed, or
+.L usage
+if the command was called in a wrong way.
+.SS Operands
+Flags come first and can be put together, as in
+.LR "ls -lt" .
+The argument
+.L --
+ends them.
+Many commands read their standard input if no file is named, and take
+.L -
+for it where the page says so.
+.SS Files
+.TF /n/disk/usr/none
+.TP
+.B /bin
+the commands: programs and scripts
+.TP
+.B /dev
+devices, such as the console, the mouse and the disks
+.TP
+.B /env
+the variables of the shell
+.TP
+.B /fd
+the files that the process has open
+.TP
+.B /lib
+files that commands use, with this manual in
+.B /lib/man
+.TP
+.B /n/disk
+the file system on the disk, if there is one
+.TP
+.B /n/disk/usr/none
+the user's home,
+.LR $home
+.TP
+.B /proc
+a directory for each process
+.TP
+.B /srv
+connections to file servers, for
+.B mount
+.TP
+.B /tmp
+files that are gone when the machine stops
+.PD
+.SH SEE ALSO
+.IR man (1),
+.IR rc (1),
+.IR acme (1),
+.IR wsys (4),
+.IR init (8)

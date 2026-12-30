@@ -95,7 +95,7 @@ pub use file::{
 };
 pub use input::{Input, each_input};
 pub use newfile::{NewFile, remove_unfinished, replace_file};
-pub use ninep::{DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
+pub use ninep::{DMAPPEND, DMDIR, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use note::on_note;
 pub use output::Output;
 pub use process::{Ended, change_groups, fork, new_note_group, own_pid, process, processes, wait};

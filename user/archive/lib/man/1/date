@@ -1,0 +1,28 @@
+.TH DATE 1
+.SH NAME
+date \- print the date and time
+.SH SYNOPSIS
+.B date
+[
+.B -un
+] [
+.I seconds
+]
+.SH DESCRIPTION
+.I Date
+prints the date and time now, or
+.I seconds
+after the start of 1970.
+.TP
+.B -n
+Print the number of seconds.
+.TP
+.B -u
+Print the time in GMT, which it always is.
+.SH FILES
+.B /dev/time
+.SH SEE ALSO
+.IR cal (1),
+.IR time (1)
+.SH BUGS
+On a machine without a clock, time starts at 1970 with each start of the machine.

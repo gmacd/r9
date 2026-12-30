@@ -1,0 +1,58 @@
+.TH CHMOD 1
+.SH NAME
+chmod \- change who may use a file
+.SH SYNOPSIS
+.B chmod
+.I mode file ...
+.SH DESCRIPTION
+A
+.I mode
+is a number in octal, the sum of 4 to read, 2 to write and 1 to execute or to search a directory,
+with a digit each for the owner, the group and all others.
+Or it is
+.IR "who how what" ,
+without blanks:
+.TP
+.I who
+letters of
+.B u
+for the owner,
+.B g
+for the group,
+.B o
+for others and
+.B a
+for all, which it is without a letter
+.TP
+.I how
+.B +
+to allow,
+.B -
+to forbid and
+.B =
+to allow this and nothing else;
+the shell wants quotes around one with
+.B =
+.TP
+.I what
+letters of
+.BR r ,
+.B w
+and
+.BR x ,
+or
+.B a
+for a file that is only added to,
+.B l
+for one that is used by one at a time, and
+.B t
+for one that isn't kept
+.PP
+A number leaves the last three as they are.
+.SH EXAMPLES
+.TP
+.L "chmod go-w notes"
+.TP
+.L "chmod +x script"
+.SH SEE ALSO
+.IR ls (1)

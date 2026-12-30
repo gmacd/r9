@@ -1,0 +1,27 @@
+.TH FBTEXT 1
+.SH NAME
+fbtext, fbflip, screentest \- try the screen
+.SH SYNOPSIS
+.B fbtext
+.PP
+.B fbflip
+.I frames
+.PP
+.B screentest
+.SH DESCRIPTION
+.I Fbtext
+shows its standard input as white text on the whole screen or window, until it ends.
+.PP
+.I Fbflip
+moves a white bar over the screen for the number of frames given, and prints how long that took.
+On a display that can flip there is never a break in the bar.
+.PP
+.I Screentest
+draws bars in red, green, blue, white, yellow, cyan, magenta and grey over a grey ramp, with a white
+border of one pixel.
+If the border is cut off or the picture is slanted, the sizes in
+.B /dev/fbctl
+are wrong.
+.SH SEE ALSO
+.IR window (1),
+.IR wsys (4)

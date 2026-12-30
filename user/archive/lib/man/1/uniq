@@ -1,0 +1,36 @@
+.TH UNIQ 1
+.SH NAME
+uniq \- leave out lines that are repeated
+.SH SYNOPSIS
+.B uniq
+[
+.B -udc
+] [
+.BI - num
+] [
+.BI + num
+] [
+.I file
+]
+.SH DESCRIPTION
+.I Uniq
+copies the file, or its standard input, and writes only the first of equal lines that follow each
+other.
+.TP
+.B -u
+Write only lines that aren't repeated.
+.TP
+.B -d
+Write only one of each of those that are.
+.TP
+.B -c
+Write how often each came, and a tab, before it.
+.TP
+.BI - num
+Pass over so many fields when lines are compared.
+.TP
+.BI + num
+Pass over so many characters after them.
+.SH SEE ALSO
+.IR sort (1),
+.IR comm (1)

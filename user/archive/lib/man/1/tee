@@ -1,0 +1,25 @@
+.TH TEE 1
+.SH NAME
+tee \- copy the input to files and to the output
+.SH SYNOPSIS
+.B tee
+[
+.B -ai
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Tee
+writes what it reads to its standard output and to each file.
+.TP
+.B -a
+Add to the files, and don't empty them first.
+.TP
+.B -i
+Go on after an interrupt.
+.SH EXAMPLES
+.TP
+.L "ls | tee names | wc -l"
+.SH SEE ALSO
+.IR cat (1),
+.IR rc (1)

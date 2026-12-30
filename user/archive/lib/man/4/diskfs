@@ -1,0 +1,66 @@
+.TH DISKFS 4
+.SH NAME
+diskfs \- serve the file system on a disk
+.SH SYNOPSIS
+.B diskfs
+[
+.B -r
+] [
+.BI -s " name"
+]
+.I file
+.PP
+.B diskfs -f
+|
+.B -F
+.I file
+.SH DESCRIPTION
+.I Diskfs
+serves the file system in the file, which is a partition such as
+.BR /dev/sd0/fs ,
+a whole disk, or any other file.
+It posts the connection in
+.BR /srv ,
+for
+.B mount
+as in
+.IR bind (1),
+and ends, while a process goes on serving.
+.TP
+.BI -s " name"
+Post it with this name, and not with the last two parts of the file's path, such as
+.BR sd0fs .
+.TP
+.B -r
+Repair the file system first, and print what was wrong.
+Without it, one that needs that isn't served.
+.TP
+.B -f
+Make an empty file system of the size of the file, if it has none.
+.TP
+.B -F
+Make one also if it has.
+All files are lost.
+.PP
+Every change is on the disk before it is answered, so the machine can stop at any time, and
+.B -r
+sets right what was half done.
+It also gives a file that is called
+.I name.~old
+its name back if nothing has that, as
+.IR cp (1)
+says.
+A disk that is locked can be read.
+.SH EXAMPLES
+.EX
+diskfs -r /dev/sd1/fs
+mkdir /tmp/other
+mount -c /srv/sd1fs /tmp/other
+.EE
+.SH SEE ALSO
+.IR bind (1),
+.IR prep (8),
+.IR init (8)
+.SH BUGS
+Don't serve or make a file system in a common file that is served already: nothing stops that, and
+it destroys files.
