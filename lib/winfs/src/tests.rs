@@ -43,6 +43,8 @@ type Shared = Rc<RefCell<Vec<u8>>>;
 struct Segments {
     made: Rc<RefCell<Vec<Shared>>>,
     live: Rc<Cell<usize>>,
+    /// Nobody gets any more.
+    is_full: Rc<Cell<bool>>,
 }
 
 struct Segment {
@@ -55,6 +57,9 @@ impl Memory for Segments {
     type Pictures = Segment;
 
     fn make(&mut self, len: usize) -> Result<Segment, &'static str> {
+        if self.is_full.get() {
+            return Err("no memory");
+        }
         let bytes = Rc::new(RefCell::new(vec![0; len]));
         self.made.borrow_mut().push(bytes.clone());
         self.live.set(self.live.get() + 1);
@@ -1207,6 +1212,8 @@ fn a_new_program_shows_nothing_of_the_last_one() {
     assert_ne!(first, text);
     client.clunk(fb);
     assert_eq!(picture(&mut client), text);
+    let reader = client.open(root, "fb", OREAD).unwrap();
+    assert_eq!(client.read(reader).unwrap()[..4], *"\0\0\0\0");
     let fb = client.open(root, "fb", ORDWR).unwrap();
     assert_eq!(picture(&mut client), text);
     client.write(fb, "abcd").unwrap();
@@ -1219,9 +1226,27 @@ fn a_new_program_shows_nothing_of_the_last_one() {
     assert_eq!(client.read(fb).unwrap()[..4], *"\0\0\0\0", "nor after another size");
     client.write(fb, "abcd").unwrap();
     client.put(root, "wctl", "resize 0 30 50 24").unwrap();
+    client.get(root, "fbmem").unwrap();
     let again = client.open(root, "fb", ORDWR).unwrap();
     client.clunk(fb);
     assert_eq!(client.read(again).unwrap()[..5], *"abcd\0", "one's own stays");
+}
+
+/// Without memory for another picture the next program can't draw, until there is some.
+#[test]
+fn a_picture_waits_for_memory() {
+    let mut client = Client::new();
+    let root = client.attach("new -r 0 30 8 4").unwrap();
+    let text = picture(&mut client);
+    let fb = client.open(root, "fb", OWRITE).unwrap();
+    client.write(fb, "abcd").unwrap();
+    client.segments.is_full.set(true);
+    client.clunk(fb);
+    assert_eq!(client.open(root, "fb", ORDWR).unwrap_err(), "no memory");
+    assert_eq!(picture(&mut client), text);
+    client.segments.is_full.set(false);
+    let fb = client.open(root, "fb", ORDWR).unwrap();
+    assert_eq!(client.read(fb).unwrap()[..4], *"\0\0\0\0");
 }
 
 #[test]

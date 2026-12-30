@@ -97,6 +97,9 @@ fn text_is_selected_where_no_program_has_the_mouse() {
     select(&mut client, (0, 0), (3, 0));
     client.clunk(fb);
     assert_eq!(snarf(&mut client, root, "snarf"), "two\nth", "a picture was there");
+    client.open(root, "fb", OWRITE).unwrap();
+    select(&mut client, (0, 0), (3, 0));
+    assert_eq!(snarf(&mut client, root, "snarf"), "mor", "no picture was there yet");
 }
 
 #[test]

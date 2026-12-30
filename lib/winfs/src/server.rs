@@ -232,7 +232,8 @@ pub struct Server<M: Memory> {
     attaches: u32,
     /// The fid that has each window's `fb` open for writing.
     writers: BTreeMap<u32, u32>,
-    /// The windows whose memory a program may have, or that have the picture of one that is done.
+    /// The windows whose memory a program may have, or that have the picture of one that is
+    /// done, as there was no memory for another.
     given: Vec<u32>,
     flips: Vec<Flip>,
     inputs: Inputs,
@@ -626,7 +627,7 @@ impl<M: Memory> Server<M> {
         Ok(R::Open { qid: node.qid(), iounit: max_data(self.msize as u32) })
     }
 
-    /// Have the next program that draws in the window `id` get other memory.
+    /// Have the window `id` get other memory when a program is to draw there.
     fn give(&mut self, id: u32) {
         if !self.given.contains(&id) {
             self.given.push(id);
@@ -640,8 +641,11 @@ impl<M: Memory> Server<M> {
             && self.writers.get(&id) == Some(&fid)
         {
             self.writers.remove(&id);
-            self.give(id);
             let _ = self.desk.set_double(id, false).and_then(|()| self.desk.show_text(id));
+            match self.desk.renew(id, false) {
+                Ok(()) => self.given.retain(|&given| given != id),
+                Err(_) => self.give(id),
+            }
         }
         match closed.node {
             _ if closed.mode.is_none() => {}
