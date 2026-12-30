@@ -92,8 +92,8 @@ use crate::arch::{AddrSpace, FpState, KStackHandle};
 use crate::chan::Chan;
 use crate::devenv::EnvGroup;
 use crate::fd::FdGroup;
+use crate::lock::IrqLock;
 use crate::mach::{MAX_CPUS, NO_PROCESS, mach};
-use crate::mcslock::IrqLock;
 use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
 

@@ -9,7 +9,7 @@ use core::arch::naked_asm;
 use crate::{pagealloc, param::KSTACK_VA, vm};
 use port::{
     Result,
-    mcslock::IrqLock,
+    lock::IrqLock,
     mem::{PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange},
 };
 

@@ -83,7 +83,7 @@
 //! as the FIFO takes to have in it what raises that.
 
 use crate::arch::cpu_id;
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::once::Once;
 use crate::proc::note;
 use crate::qlock::QLock;

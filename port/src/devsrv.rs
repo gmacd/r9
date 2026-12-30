@@ -37,7 +37,7 @@ use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{
     self, Dev, ERR_BADARG, ERR_BADFD, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name, Owner,
 };
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::syscall::{ORCLOSE, OTRUNC, OWRITE};
 
 /// The most files the device holds.

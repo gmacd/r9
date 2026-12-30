@@ -44,7 +44,7 @@ use crate::dev::{
     ERR_UNSUPPORTED, Name, Owner, Text,
 };
 use crate::devfb::ERR_INUSE;
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::once::Once;
 use crate::qlock::QLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};

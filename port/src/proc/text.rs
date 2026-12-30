@@ -25,7 +25,7 @@ use crate::arch::AddrSpace;
 use crate::chan::{Chan, Place};
 use crate::dev::ERR_NOMEM;
 use crate::elf::{Load, PF_X};
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::segment::{Kind, MAX_SEGMENTS, Perms};
 use crate::shared::Shared;
 use alloc::sync::Arc;

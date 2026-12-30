@@ -11,7 +11,7 @@
 //! Each CPU looks whether another has come here when it takes an interrupt, before it takes a
 //! lock, and the one that prints sends them all one.  A CPU that runs with interrupts masked
 //! takes none until it unmasks them:
-//! - One that holds a lock of the [`IrqLock`](port::mcslock::IrqLock) kind goes on until it has
+//! - One that holds a lock of the [`IrqLock`](port::lock::IrqLock) kind goes on until it has
 //!   released it, so one that prints finishes its print first.
 //! - One that waits for a lock of the CPU that panicked never stops, and does nothing.
 //! - One in a long stretch goes on, and stops at the end of it.

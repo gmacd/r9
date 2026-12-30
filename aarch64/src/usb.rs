@@ -141,7 +141,7 @@ use port::Result;
 use port::devusb;
 use port::dma::{self, Shared};
 use port::fdt::{DeviceTree, Node};
-use port::mcslock::IrqLock;
+use port::lock::IrqLock;
 use port::mem::{PhysAddr, VirtRange};
 use port::once::Once;
 #[cfg(not(test))]

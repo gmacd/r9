@@ -161,7 +161,7 @@ use crate::dev::{
     self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_INTERRUPTED, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED,
     Lines, Owner, Text,
 };
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::once::Once;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 use crate::usb::{

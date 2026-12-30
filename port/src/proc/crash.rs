@@ -18,7 +18,7 @@ use core::fmt;
 use super::*;
 use crate::arch::Links;
 use crate::dev::ERR_NOMEM;
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::segment::Segment;
 
 /// The number of crashes that are kept.

@@ -21,7 +21,7 @@ use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Owner, Text};
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The error string for a restart of a countdown that is stopped.

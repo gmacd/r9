@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::vec::Vec;
 
 use crate::arch::{Forked, Owned};
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::mem::{PAGE_SIZE_4K, PhysAddr};
 use crate::pagecount::PageCounts;
 use crate::segment::{Perms, USTKTOP, UZERO};

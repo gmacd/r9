@@ -11,7 +11,7 @@ use port::Result;
 use port::devaudio::{AUDIO, Frame, Output};
 use port::fdt::DeviceTree;
 use port::iec60958::{BLOCK_FRAMES, Encoder};
-use port::mcslock::IrqLock;
+use port::lock::IrqLock;
 use port::mem::PAGE_SIZE_4K;
 use port::mem::{PhysAddr, PhysRange, VirtRange};
 use port::once::Once;

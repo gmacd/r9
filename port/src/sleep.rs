@@ -93,7 +93,7 @@ impl Wait {
 /// under the process table lock, so it must not sleep, take a
 /// [`QLock`](crate::qlock::QLock), or call into [`crate::proc`]: doing so
 /// sleeps or switches with the lock held, or takes it a second time.  It
-/// may take an [`IrqLock`](crate::mcslock::IrqLock) whose holders never
+/// may take an [`IrqLock`](crate::lock::IrqLock) whose holders never
 /// take the process table lock or wake anyone.
 pub struct Rendez {
     /// The pid of the one process sleeping here, or 0 when none does.

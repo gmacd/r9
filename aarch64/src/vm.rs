@@ -14,9 +14,9 @@ use core::{ptr::write_volatile, sync::atomic::AtomicUsize};
 use num_enum::{FromPrimitive, IntoPrimitive};
 use port::{
     arch::{cpu_id, islo, splhi, splx},
+    lock::IrqLock,
     mach::MAX_CPUS,
     maths::round_up2_usize,
-    mcslock::IrqLock,
     mem::{PAGE_SIZE_1G, PAGE_SIZE_2M, PAGE_SIZE_4K, PhysAddr, PhysRange, VirtRange},
     pagealloc::PageAllocError,
 };

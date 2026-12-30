@@ -155,9 +155,9 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 | `allocator`: cursor, `used` | the cursor is under the lock; `used` is exact when all is quiet, which is when it is looked at |
 | `cpus`, `kmem`, `timer`: `FREQ`, `PERIOD`; `watchdog` | set by CPU 0 before the others start |
 | `gic`: `INTERFACES`; `timer`: `TICKS` | see above; one for each CPU |
-| `mcslock`: a failed exchange, and the looks of who waits | nothing is read under the lock before an exchange succeeds, which is an acquire |
-| `mcslock`: the set of CPUs that wait | it is advice on whom to offer the lock to; when it is out of date, others take the lock after a while |
-| `mcslock`: closing a lock | it changes the word in one step, so the last release is still seen by the acquire that finds it over |
+| `lock`: a failed exchange, and the looks of who waits | nothing is read under the lock before an exchange succeeds, which is an acquire |
+| `lock`: the set of CPUs that wait | it is advice on whom to offer the lock to; when it is out of date, others take the lock after a while |
+| `lock`: closing a lock | it changes the word in one step, so the last release is still seen by the acquire that finds it over |
 | `cons`: `EPOCH`; `devcons`: raw mode | one value that orders nothing else |
 | `devcons`: `seized_by` | a CPU looks only for its own number, which only it writes |
 | `display`: `taken` | a `dsb` follows |

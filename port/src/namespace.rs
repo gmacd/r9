@@ -27,7 +27,7 @@ use crate::dev::{
     self, ERR_BADARG, ERR_BADPATH, ERR_INTERRUPTED, ERR_NOENT, ERR_NOMEM, ERR_NOTDIR, KeptError,
     PATH_MAX,
 };
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::syscall::{MAFTER, MBEFORE, MCREATE, MREPL, OTRUNC};
 
 /// The number of mount points a group holds.
