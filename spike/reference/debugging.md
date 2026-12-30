@@ -434,6 +434,30 @@ What this means:
 - The debugger must not step into a load-exclusive loop: it puts a breakpoint after the store-exclusive and runs to it.
 - Hardware breakpoints and watchpoints: not in M17's first round. A `watchpt` file like 9front's can come later; until then there is no such file, rather than one that does nothing.
 
+What that leaves open, settled for T8:
+
+- **Which state.** All writes need Stopped, else `process not stopped`, also for a process asleep in a call: its call may be reading the memory or about to set x0. A Broken one isn't written either, since it never runs again.
+- **`regs`** takes exactly 272 bytes at offset 0, else `bad argument`. All words are taken as they are, but for pstate, of which N, Z, C and V are taken and the rest stays. So what was read can be written back. A pc or sp
+  that is no use gives a fault of the program, not of the kernel.
+- **`fpregs`** is read as `regs` is, of any process that is still, and written whole. The kernel saves these registers at each switch, so they are in the process's slot.
+- **`mem`.** Each page is written in one hold. A write ends early where a read does, and says how much it wrote. The memory of a device gives `bad address`, a page that is never written and isn't text `permission denied`. Shared memory is written for all who have it.
+  When no page is left for a copy, the Broken ones are ended and the write is tried again, as for a program's own write.
+- **A text page** is copied at the first write to it. The copy belongs to the space, so it goes with it, and a second write finds it. A fork leaves it out and maps the shared text, as it does today. An exec replaces the space. Each write to it cleans the
+  data cache and drops the instruction caches of all CPUs, as a load does.
+- **A `brk`** also stops a process that has a stop pending, when the one that asked was interrupted. The reason is `breakpoint` then, and the pending stop is used up. The pc is at the `brk`: with `start` alone the process hits it again.
+- **The panic's `brk`** never stops: it is an end that the program chose, and it leaves a record.
+
+Settled for T9, as far as it can be before the Arm ARM is read:
+
+- **`step`** is `startstop` for one instruction, with the same waiter and the same errors. The reason is `step` when the instruction was done. When a note is due, it stops with `note` and nothing was run; the next `step` delivers the note and stops at the first instruction of the handler.
+- **A system call** under `step` runs whole, and the process stops after it. If it sleeps, the process is still, as with `stop`, and the step is pending. An `exec` stops before the first instruction of the new program; a fork's child doesn't step.
+- **An interrupt** may come before the instruction. The step then stays wanted: the mark is in the slot, not only in the frame, and the next way out sets both bits again. That is right only if the frame tells whether the instruction was done. **To be read** in the ARM, D2, "Software Step exceptions".
+- **`MDSCR_EL1` belongs to a CPU**, so it is set for the way out of a process that steps, and cleared at its next entry, before anything else can be scheduled. Interrupts are masked between.
+- **`db`** is a user of `/proc` only. `db <pid>` stops a process and takes it; `db <program> [arguments]` starts one with `hang`. Commands come from the standard input a line at a time, so a script can drive it. An address is a number in hex, a name, or a name `+` a number.
+- **Its breakpoints** are in the program only while it runs: they are taken out at each stop, so `mem` and `stack` show the real instructions, and a `db` that is killed at its prompt leaves none behind.
+  `cont` from a breakpoint steps once with none in, then puts all in and goes on. `quit` takes them out and starts the process.
+- **An atomic on the way.** Before a `step`, `db` looks at the instruction. At a load-exclusive it looks for the store-exclusive in the next 16 instructions, puts a breakpoint behind it and behind each branch that leaves the sequence, and runs to one of them. If it finds none, it says so and doesn't step.
+
 ### Names
 
 - Made by `xtask` on the host from the unstripped ELF: demangled, sorted by address, each with a 4-byte offset. Later the line table follows.
