@@ -107,7 +107,7 @@ boot() {
     : >"$dir/log"
     # shellcheck disable=SC2086
     qemu-system-aarch64 $args -display none -monitor "pipe:$dir/monitor" \
-        -kernel target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz <"$dir/keys" >"$dir/log" 2>&1 &
+        -kernel target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz <"$dir/keys" >>"$dir/log" 2>&1 &
     pid=$!
     wait_for "no shell was started" says "init: starting rc"
     shell "wsys && mount /srv/wsys /mnt && echo windows^' can come'" "windows can come"
@@ -272,6 +272,7 @@ off() {
     says "$halted" || fail "not all memory was given back"
     says "console: switching off" || fail "the machine wasn't switched off by the kernel"
     says "can't switch off" && fail "the firmware refused"
+    says "$again" || fail "a halt doesn't end the wait"
     cargo xtask fsck "$dir/disk" >/dev/null 2>&1 || fail "the disk is not in order"
 }
 # QEMU has ended, also when nobody has waited for it yet.
@@ -287,7 +288,10 @@ reboot() {
     echo reboot >&4
     wait_for "the machine doesn't start again" started_twice
     says "$halted" || fail "not all memory was given back"
+    says "console: resetting" || fail "the kernel didn't reset the machine"
     says "repaired" && fail "the disk wasn't left in order"
+    # What `ends` waits for is there from before the restart.
+    : >"$dir/log"
     echo halt >&4
     ends
 }

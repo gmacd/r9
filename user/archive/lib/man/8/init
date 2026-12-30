@@ -51,6 +51,8 @@ or
 .B /rc/lib/profile
 if the user has none, which starts the windows.
 One's own profile is best begun as a copy of that.
+A copy made earlier may lack functions that were added since, as
+.IR shutdown .
 If shells keep ending at once, the next reads none.
 .PP
 .I Halt
@@ -60,7 +62,8 @@ It ends every process, and the servers of disks last, so that the machine can be
 does the same and then switches it off, and
 .I reboot
 starts it again.
-A machine that can do neither says so on the console, and stays halted.
+A machine that can do neither says so on the serial console only, and stays halted.
+With windows, all that is to be seen of that is an empty screen, and it can be unplugged then.
 .PP
 Before that all windows are deleted, so that programs there can save what they have, and the shell that halts does its
 .IR sigexit .
@@ -68,8 +71,12 @@ They have 10 seconds.
 After 2 the console and a window name those that still run.
 Another
 .IR halt ,
+.I shutdown
+or
+.IR reboot ,
 typed in that window, then ends the wait, and one that was typed before does so too.
 It can be typed at the console if the first shell has ended or halts itself.
+What the machine does in the end is what was asked for first.
 .PP
 Programs without a window are ended without a word, and so are those that a shell started with
 .BR & .

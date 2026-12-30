@@ -335,8 +335,8 @@ const INIT_OK: [(&str, Option<devcons::Leave>); 3] = [
 /// descriptors 0, 1 and 2, wait for it to exit, and print the message it exited with.  Its
 /// arguments are `init` and, if the DTB at `dtb_va` has a boot argument `windows`, that one, as
 /// `windows=no`.  The message is the reason the process table keeps for it.  When that is
-/// one of [`INIT_OK`], the used bytes of the page allocator and of the kernel heap must have returned to
-/// where they began: init ends every other process before it exits so, and one that leaks a page of
+/// one of [`INIT_OK`], the used bytes of the page allocator and of the kernel heap must have
+/// returned to where they began: init ends every other process before it exits so, and one that leaks a page of
 /// its fork, or a reference that keeps a Chan, a descriptor group or a name-space group on the
 /// heap, fails the boot check.  Some may still give back theirs on other CPUs, which is waited
 /// for.  A line then says that all is back.  An init that ended in any other way, killed

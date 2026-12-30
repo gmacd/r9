@@ -1282,7 +1282,7 @@ impl End {
 /// This ends RP1's interrupts too.  The console's UART in RP1 needs none here: it sends and
 /// is read by the CPU's accesses to its registers, which go on, and [`crate::devcons`] looks
 /// for the reset keys itself after a panic.  Only if the firmware refuses the reset that they ask
-/// for may the console stay deaf, when nothing but its interrupt has it read.
+/// for, or to switch the machine off, may the console stay deaf, when nothing but its interrupt has it read.
 ///
 /// This takes no lock and allocates nothing, and handlers and a panic may call it, any number
 /// of times.  It takes [`STOP_LIMIT_NS`] at most, or for [`End::Idle`] [`HALT_LIMIT_NS`], in

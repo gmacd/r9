@@ -129,6 +129,8 @@ pub fn leave(how: Leave) {
         return;
     }
     println!("console: {doing}");
+    // This comes well before the call, so that one who feeds it just now is done by then.
+    let was_fed = crate::watchdog::forbid_feeding();
     crate::usb::stop(crate::usb::End::Now);
     crate::hdmi::silence();
     if let Some(ConsoleUart::Pl011(uart, _)) = CONSOLE.get() {
@@ -140,6 +142,9 @@ pub fn leave(how: Leave) {
     };
     if let Err(msg) = left {
         println!("console: {fails}: {msg}");
+    }
+    if was_fed {
+        crate::watchdog::allow_feeding();
     }
 }
 
