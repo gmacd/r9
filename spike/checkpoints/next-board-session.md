@@ -25,6 +25,9 @@ kernel in `target` that is no good for `--fallback`.
 
     spike/two-seds.sh
     cargo xtask image --header-uart --doom /home/dev/code/r9/r9-spike1/doom1.wad
+    spike/two-seds.sh remove
+
+The last line must come before step 1: a kernel that is built with the second `sed` still there has it in `/bin`, and `selftest` fails with `/bin listed what is not bound there`.
 
 **Write it to the card**: `hardware/H5.md`, step 1. Look at the size first: 16039018496, or stop. To keep what is on the card now, copy it before
 (`checkpoints/S-69.md`, SD card). **Don't put the card into the Pi yet.**
@@ -32,7 +35,7 @@ kernel in `target` that is no good for `--fallback`.
 ## 1. Network boot, the slot empty (10 minutes; don't skip)
 
 It comes first since this kernel reads registers of the Ethernet that r9 never read on the board. If that hangs, the board resets itself after 15 seconds and gets the
-good kernel. The address is that of the build machine, as in `hardware/H1.md`, section 5.
+good kernel. The address is the one that the board asks, which is in its EEPROM: 192.168.1.251 here. The build machine must have it (`hardware/H1.md`, section 5).
 
     cargo xtask netboot --arch aarch64 --header-uart --no-windows \
         --serve <address>/<prefix> --uart /dev/ttyACM0 \
@@ -159,7 +162,7 @@ Then `hardware/H5.md`, step 6, with the card in the computer. It only reads (5 m
   `--fallback`. Nothing is installed on the Pi, so it gets what that command serves.
 - **On the card:** write `/home/dev/code/r9/r9-good/target/r9-sd.img` to it as before, or the copy that you kept. All on the card is lost.
 
-At the end, on the build machine: `spike/two-seds.sh remove`, and `spike/no-records.sh remove` if you did step 1b.
+At the end, on the build machine: `spike/no-records.sh remove` if you did step 1b.
 
 ## What to send
 
