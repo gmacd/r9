@@ -327,6 +327,8 @@ T1, T2, T3 and T6 can go side by side. A desktop check: a click on `x.rs:12:5` i
 
 ## 9. Decisions for the user
 
+**Decided on 2026-12-30: all as recommended** (decision 85).
+
 1. **Plan 9's messages, files and rules, with the changes of 7.2 and 7.3.** Recommended: what is written for Plan 9 goes on working, and what surprised people there is mended. The other way is a smaller form of our own, such as a table of endings and programs: simpler, and less.
 2. **No rule that comes with r9 starts anything but `acme` and `man`, and none uses a shell.** Recommended, as text on the screen comes from anybody. You can write others for yourself.
 3. **The sources of r9 on the card, under `/src`**, so that a click on a panic or a stack opens the place. Recommended, for the card only and not for the core in memory. They are only to read, as r9 can't compile yet. The Rust files are about 9 MB today, with those of the kernel and the tests.

@@ -389,6 +389,8 @@ Tests: a selftest runs as `none` and as a second user, and tries each file of ea
 
 ## 9. Decisions for the user
 
+**Decided on 2026-12-30: all as recommended** (decision 84). The user is called `r9`.
+
 1. **A user is a name, one for each process, and there is no setuid.** Recommended; it is Plan 9's. The other way is numbers with a table, as in Linux and QNX.
 2. **The person at the machine is the host's owner**, who has all devices, as on a terminal of Plan 9. Recommended for a machine with one person. The other way is an owner apart, `adm`, and a shell with
    fewer rights: safer against one's own programs, and each use of a disk or of USB needs a step more.

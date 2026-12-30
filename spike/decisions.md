@@ -593,6 +593,28 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 2026-12-30, S-101. The limit is by size and not by count: a quarter of the stack, 16 bytes for each argument included. It replaces 64 arguments and 8 KiB. Plan 9 has
 400 KiB on a PC and 1 MiB on the Pi. More would need a larger stack, whose pages every process has from the start.
 
+## 84. Users and permissions (M20), decided by the user
+
+2026-12-30. All eight recommendations of section 9 of `reference/users.md`:
+
+- A user is a name, one for each process, and there is no setuid. The user of this machine is called `r9`.
+- The person at the machine is the host's owner, and may become any user by a write to `/dev/user`. `cap(3)` comes with the network.
+- Posts for mounts only, so that servers can believe the name. They come first, as they also cure S-85 and need no users.
+- `nologin` on the user's card for now. Passwords are in M20, and only the host's owner sets them.
+- One's own processes may read each other's memory, unless a program closes itself with `private`.
+- The cards that exist are changed once by hand by the user, after a copy. Nobody writes to a card before T9 is ready and that step is written.
+- Argon2id from the crate `argon2`, in `login` and `passwd` only. Before it goes in the user is shown its version, licence, size and what it brings with it.
+
+## 85. The plumber (M21), decided by the user
+
+2026-12-30. All six recommendations of section 9 of `reference/plumber.md`:
+
+- Plan 9's messages, files and rules, with the changes of 7.2 and 7.3. No rule that comes with r9 starts anything but `acme` and `man`, and none uses a shell.
+- The sources of r9 are on the card, under `/src`, and not in the core in memory.
+- Stacks have file and line: M17-T13 is decided so, and with r9-spike1-4d.
+- The windows' menu gets `Plumb`, and `acme` sends with button 3.
+- M21 starts after M20-T4.
+
 ## 90. Which programs replace a file whole, and which write in place
 
 2026-12-30, M15-T4.
