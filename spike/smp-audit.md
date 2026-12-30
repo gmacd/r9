@@ -33,7 +33,7 @@ The rules:
 | `session` | `fid` |
 | `srv` | `chan` |
 | `fd`, `ns` | the same lock of a new copy, which nobody else has yet |
-| `procs` | in the read of another process's memory: `as_roots` |
+| `procs` | in the read or write of another process's memory: `as_roots`; in the write also `page_alloc` |
 | `as_roots` | `page_alloc` |
 | `kernel_pagetable` | `page_alloc` |
 | `rp1` | `gic`; `cons`, when it prints |
@@ -59,7 +59,7 @@ Sleeping locks inside each other:
 
 | Lock | Guards | IRQ | Longest hold |
 |---|---|---|---|
-| `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack; a copy of 4 KiB out of another space, with two changes of the root table |
+| `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack; a copy of 4 KiB out of another space, with two changes of the root table; a write of 4 KiB into another space, with the copy of a page and its cache work besides |
 | `texts` | the table of shared texts | no | a walk; leaf |
 | `crashes` | the records of the last 8 crashes | no | a copy of all of them, some 5 KB; leaf |
 | `input` | the console's line and its echo | yes | one byte or character; leaf |
@@ -173,6 +173,20 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
   An `attach` lists the segment before it maps it, and one that ends unmaps what is still listed, so an address in a segment may have no page. The walk finds that out, and the read fails.
 - The reader's own space is loaded again before interrupts come on, so the scheduler finds loaded what it left. Each of the two changes flushes this CPU's TLB, as at a switch.
 
+## Writes to another process
+
+`mem`, `regs` and `fpregs` are written only when the process is Stopped and `cpu` is `None`, in one hold of `procs` for each page or set of registers (`proc/inspect.rs`). No lock is new.
+
+- **Why not one that is asleep.** It is inside a call, which may be about to copy from the page, to make it its own, or to write x0 into the frame. A Stopped process is in no call, and leaves that state only under `procs`.
+- **The entries.** The rule that only a space's own process changes its entries has this one exception. No CPU has the space loaded but the writer's, with interrupts masked, and the process can't run before the hold ends. So the steps of `own_page` are right here too:
+  the entry is cleared, no CPU has a translation, and the new entry is written.
+- **The count of a page.** The space that shares it may give it up at the same moment, on another CPU, under `page_alloc` alone. Then the page is copied though that was not needed, or taken over once the other is gone. A space that has a page can only be joined by a fork of its own process, which doesn't run.
+- **Text.** The shared text is never written, since a page that is marked as shared is copied first. The copy is not marked, so the space frees it, a fork leaves it out as text, and nobody else has it.
+  Each write cleans the lines of the page and then drops the instruction caches of all CPUs, before the hold ends. The process may be picked on any CPU after that, and its return to user mode is the `isb`.
+- **The writer's own space** is loaded again before interrupts come on, as after a read.
+- **No page left.** The hold ends with nothing changed, the kept processes are freed outside of it, and the write is tried in a new hold, which looks at everything again.
+- **A breakpoint.** Whether somebody waits is read in a hold at the trap, and the process stops in a second one, on its way back. Who waited may have gone in between. Then it is Stopped with nobody waiting, as after a wait that was interrupted.
+
 ## Stops
 
 `stop` and its like (`proc/stop.rs`) take no lock but `procs`, and add none to the order.
@@ -208,6 +222,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 | `remove` with a mount on the file | a bind that comes in between is not held off. It says so, as in Plan 9 |
 | `/proc`: a pid is looked up at each read and write | pids are not used again, so it is that process or none |
 | `mem` of `/proc`: each page is a hold of its own | each looks again whether the process is still, and where its segments are. What was read before is given |
+| a write to `mem` of `/proc`: each page is a hold of its own | as for a read. A process that is started in between has the first pages and not the rest, and the count that is given says so |
 | `segment` of `/proc`: the segments, then the holders of the text | the first hold gives a hold on the text. The number is of a moment later |
 | `text` of `/proc`: a reference to the file, then the read | the reference keeps it open. If the process ends meanwhile, the reader closes it, with no lock held |
 | `#s`, `#g`: made in one hold, filled in the next | the number is not used again, and the second looks for it |

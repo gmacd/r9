@@ -36,6 +36,7 @@
 
 extern crate alloc;
 
+mod breaks;
 mod broken;
 mod commands;
 mod cons;
@@ -294,6 +295,7 @@ extern "C" fn main() {
             shares::check();
             inspect::stress();
             stops::stress();
+            breaks::stress();
             broken::stress();
             return;
         }
@@ -398,6 +400,7 @@ fn check_all() {
     texts::check();
     inspect::check();
     stops::check();
+    breaks::check();
     broken::check();
     vectors::check();
     check_namespace();

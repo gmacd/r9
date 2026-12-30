@@ -134,6 +134,7 @@ crashes: ok
 stack: ok
 inspect: ok
 stops: ok
+breaks: ok
 broken: ok
 vectors: ok
 hello from bind

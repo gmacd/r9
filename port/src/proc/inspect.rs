@@ -1,5 +1,5 @@
-//! What a debugger reads of a process: its registers, its memory, its segments, its open files
-//! and the file it runs.
+//! What a debugger reads of a process, its registers, its memory, its segments, its open files
+//! and the file it runs, and what it writes: the registers and the memory.
 //!
 //! Registers and memory are read only from a process that is still: asleep, stopped or kept after a
 //! fault, and no CPU has it.  Then its registers are at the top of its kernel stack, no CPU has
@@ -7,15 +7,23 @@
 //! copied in one hold of that lock, a page at most, into a buffer of the kernel: the process can
 //! neither run nor end meanwhile, and there is nothing to give back.  Between two pieces it may do both.
 //!
+//! Only a [stopped](super::stop) process is written, in the same way.  One that is asleep may be in
+//! a call that uses its memory, or that sets a register when it is done.  A page that others have
+//! too is copied first, and so is one of text, so that a breakpoint is in one process alone.
+//!
 //! What else is told of a process is copied out in one hold too, references to its files among
 //! it, which the caller lets go of with no lock held, since that may close them.
 
 use super::info::with_live;
 use super::*;
-use crate::arch::{UserRegisters, aspace_copy_out, user_registers};
-use crate::dev::{ERR_BADADDR, ERR_NOMEM};
+use crate::arch::{
+    FpState, Owned, UserRegisters, aspace_copy_out, aspace_write, set_user_registers,
+    user_registers,
+};
+use crate::dev::{ERR_BADADDR, ERR_NOMEM, ERR_PERM};
 use crate::mem::PAGE_SIZE_4K;
 use crate::segment::{MAX_SEGMENTS, Segment};
+use core::ops::Range;
 
 /// The error string for registers or memory of a process that is not still.
 pub const ERR_RUNNING: &str = "process is running";
@@ -39,35 +47,63 @@ fn with_still<R>(pid: Pid, f: impl FnOnce(&Proc) -> crate::Result<R>) -> crate::
     })
 }
 
-/// The registers that the process `pid`, which must be still, had when it last left its program.
-pub fn registers(pid: Pid) -> crate::Result<UserRegisters> {
-    with_still(pid, |proc| {
-        let stack = proc.stack.filter(|_| proc.has_registers).ok_or(ERR_NO_REGISTERS)?;
-        Ok(user_registers(stack))
+/// Run `f` with the live process `pid`, or fail when there is none or it is not stopped, or its CPU
+/// has not let go of it yet.  This holds the table lock.
+fn with_stopped<R>(pid: Pid, f: impl FnOnce(&mut Proc) -> crate::Result<R>) -> crate::Result<R> {
+    with_live(pid, |proc| match (proc.state, proc.cpu) {
+        (State::Stopped, None) => f(proc),
+        (State::Stopped, _) => Err(ERR_RUNNING),
+        _ => Err(ERR_NOT_STOPPED),
     })
 }
 
-/// Copy the memory of the process `pid`, which must be still, from `addr` on into `buf`, and
-/// return how much: up to the end of the segment, or to where it was still no more.  Fails with
-/// [`ERR_BADADDR`] when no segment holds `addr` or it is the memory of a device, which a read
-/// might change.
-pub fn read_memory(pid: Pid, addr: usize, buf: &mut [u8]) -> crate::Result<usize> {
+/// The kernel stack of `proc`, with the registers of its program at the top.
+fn stack_of(proc: &Proc) -> crate::Result<KStackHandle> {
+    proc.stack.filter(|_| proc.has_registers).ok_or(ERR_NO_REGISTERS)
+}
+
+/// The registers that the process `pid`, which must be still, had when it last left its program.
+pub fn registers(pid: Pid) -> crate::Result<UserRegisters> {
+    with_still(pid, |proc| stack_of(proc).map(user_registers))
+}
+
+/// Have the program of the process `pid`, which must be stopped, go on with `registers`, as
+/// [`set_user_registers`] says.
+pub fn set_registers(pid: Pid, registers: &UserRegisters) -> crate::Result<()> {
+    with_stopped(pid, |proc| {
+        set_user_registers(stack_of(proc)?, registers);
+        Ok(())
+    })
+}
+
+/// The floating-point and vector registers of the process `pid`, as [`registers`].
+pub fn fp_registers(pid: Pid) -> crate::Result<FpState> {
+    with_still(pid, |proc| stack_of(proc).map(|_| proc.fp))
+}
+
+/// Have the program of the process `pid`, which must be stopped, go on with `state`.
+pub fn set_fp_registers(pid: Pid, state: &FpState) -> crate::Result<()> {
+    with_stopped(pid, |proc| {
+        proc.fp = *state;
+        Ok(())
+    })
+}
+
+/// Do `piece` for the `len` bytes of a process's memory from `addr` on, a page at most at a time,
+/// with an address and which of the bytes are there.  It returns how many of them it did, and where
+/// the segment ends.  This returns how many were done in all, up to the end of the first segment or
+/// to the first piece that failed, and fails when that was the first of all.
+fn in_pieces(
+    addr: usize,
+    len: usize,
+    mut piece: impl FnMut(usize, Range<usize>) -> crate::Result<(usize, usize)>,
+) -> crate::Result<usize> {
     let mut end = None;
     let mut done = 0;
-    while done < buf.len() && end.is_none_or(|end| addr + done < end) {
+    while done < len && end.is_none_or(|end| addr + done < end) {
         let at = addr + done;
-        let most = (PAGE_SIZE_4K - at % PAGE_SIZE_4K).min(buf.len() - done);
-        let piece = &mut buf[done..done + most];
-        let copied = with_still(pid, |proc| {
-            let segment = Layout::of(proc).readable(at).ok_or(ERR_BADADDR)?;
-            let len = piece.len().min(segment.top - at);
-            let aspace = proc.aspace.ok_or(ERR_BADADDR)?;
-            if !aspace_copy_out(aspace, at, &mut piece[..len]) {
-                return Err(ERR_BADADDR);
-            }
-            Ok((len, segment.top))
-        });
-        match copied {
+        let most = (PAGE_SIZE_4K - at % PAGE_SIZE_4K).min(len - done);
+        match piece(at, done..done + most) {
             Ok((len, top)) => {
                 done += len;
                 end.get_or_insert(top);
@@ -77,6 +113,48 @@ pub fn read_memory(pid: Pid, addr: usize, buf: &mut [u8]) -> crate::Result<usize
         }
     }
     Ok(done)
+}
+
+/// Copy the memory of the process `pid`, which must be still, from `addr` on into `buf`, and
+/// return how much: up to the end of the segment, or to where it was still no more.  Fails with
+/// [`ERR_BADADDR`] when no segment holds `addr` or it is the memory of a device, which a read
+/// might change.
+pub fn read_memory(pid: Pid, addr: usize, buf: &mut [u8]) -> crate::Result<usize> {
+    in_pieces(addr, buf.len(), |at, range| {
+        let piece = &mut buf[range];
+        with_still(pid, |proc| {
+            let segment = Layout::of(proc).readable(at).ok_or(ERR_BADADDR)?;
+            let len = piece.len().min(segment.top - at);
+            let aspace = proc.aspace.ok_or(ERR_BADADDR)?;
+            if !aspace_copy_out(aspace, at, &mut piece[..len]) {
+                return Err(ERR_BADADDR);
+            }
+            Ok((len, segment.top))
+        })
+    })
+}
+
+/// Write `bytes` to the memory of the process `pid`, which must be stopped, from `addr` on, and
+/// return how many: up to the end of the segment, or to where it could go on no more.  Fails as
+/// [`read_memory`] does, and with [`ERR_PERM`] for a segment that is only read and is not text.
+/// When there is no memory for the copy of a page it is tried again [without](with_room) the
+/// processes that are kept after a fault.
+pub fn write_memory(pid: Pid, addr: usize, bytes: &[u8]) -> crate::Result<usize> {
+    let write = |proc: &mut Proc, at: usize, piece: &[u8]| {
+        let segment = Layout::of(proc).readable(at).ok_or(ERR_BADADDR)?;
+        if !segment.perms.write && segment.kind != Kind::Text {
+            return Err(ERR_PERM);
+        }
+        let len = piece.len().min(segment.top - at);
+        match aspace_write(proc.aspace.ok_or(ERR_BADADDR)?, at, &piece[..len]) {
+            Owned::Yes => Ok((len, segment.top)),
+            Owned::NotWritable => Err(ERR_BADADDR),
+            Owned::NoMemory => Err(ERR_NOMEM),
+        }
+    };
+    in_pieces(addr, bytes.len(), |at, range| {
+        with_room(|| with_stopped(pid, |proc| write(proc, at, &bytes[range.clone()])))
+    })
 }
 
 /// The segments of the process `pid`, its own first and then what it has attached, each with how

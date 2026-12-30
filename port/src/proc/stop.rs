@@ -5,6 +5,8 @@
 //! the top of its kernel stack.  It stops there for one of these reasons, in this order, and a
 //! kill goes before them all:
 //!
+//! - It came to a breakpoint, and somebody waits for a stop or has asked for one that has not come,
+//!   which this one uses up.  Without either a breakpoint is a fault.
 //! - [`stop`] asked for it.  The stop uses that up.
 //! - It [hangs](set_hang) after an exec, and the program it is about to enter is new.
 //! - A note is due and somebody waits for a stop.  The note is delivered once the process is
@@ -35,6 +37,7 @@ pub const ERR_IN_USE: &str = "in use";
 /// Why a process is stopped.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Why {
+    Breakpoint,
     Asked,
     Exec,
     Note,
@@ -45,6 +48,8 @@ enum Why {
 pub(super) struct Stops {
     /// Whether it is to stop at its next way to user mode.
     is_asked: bool,
+    /// Whether it is to stop for the breakpoint that it has come to.
+    is_at_breakpoint: bool,
     /// Whether it stops after each exec.
     hangs: bool,
     /// Why it stopped last.
@@ -65,6 +70,7 @@ impl Stops {
 
     pub(super) const NONE: Stops = Stops {
         is_asked: false,
+        is_at_breakpoint: false,
         hangs: false,
         why: Why::Asked,
         passes_note: false,
@@ -83,6 +89,7 @@ impl Stops {
 pub enum Reason {
     /// It was asked to stop and has not yet.
     Pending,
+    Breakpoint,
     Asked,
     Exec,
     Note(Note),
@@ -95,7 +102,10 @@ pub enum Reason {
 pub(super) fn is_to_stop(proc: &mut Proc) -> bool {
     let is_note_due = proc.notes.as_ref().is_some_and(|notes| notes.is_due());
     let stops = &mut proc.stops;
-    stops.why = if core::mem::take(&mut stops.is_asked) {
+    let is_asked = core::mem::take(&mut stops.is_asked);
+    stops.why = if core::mem::take(&mut stops.is_at_breakpoint) {
+        Why::Breakpoint
+    } else if is_asked {
         Why::Asked
     } else if stops.hangs && !proc.has_registers {
         Why::Exec
@@ -107,6 +117,19 @@ pub(super) fn is_to_stop(proc: &mut Proc) -> bool {
     proc.has_registers = true;
     proc.state = State::Stopped;
     true
+}
+
+/// Have the running process, which has come to a breakpoint, stop on its way back to user mode, and
+/// return whether it will: only when somebody waits for that or has asked for a stop.  The
+/// program goes on at the breakpoint itself.
+pub fn stop_at_breakpoint() -> bool {
+    let me = up().expect("stop: no process at a breakpoint");
+    with_table(|table| {
+        let idx = table.slot_of(me).expect("stop: process has no slot");
+        let stops = &mut table.procs[idx].stops;
+        stops.is_at_breakpoint = stops.waiter != 0 || stops.is_asked;
+        stops.is_at_breakpoint
+    })
 }
 
 /// Whether `proc` runs no instruction of its program until it is started, and no CPU has it.
@@ -250,6 +273,7 @@ pub fn stop_reason(pid: Pid) -> crate::Result<Option<Reason>> {
             return Ok(proc.stops.is_asked.then_some(Reason::Pending));
         }
         Ok(match proc.stops.why {
+            Why::Breakpoint => Some(Reason::Breakpoint),
             Why::Asked => Some(Reason::Asked),
             Why::Exec => Some(Reason::Exec),
             Why::Note => proc.notes.as_ref().and_then(|notes| notes.oldest()).map(Reason::Note),
@@ -322,6 +346,7 @@ mod tests {
     fn reason(pid: Pid) -> Option<Why> {
         stop_reason(pid).expect("it lives").map(|reason| match reason {
             Reason::Pending | Reason::Broken(_) => panic!("it has not stopped"),
+            Reason::Breakpoint => Why::Breakpoint,
             Reason::Asked => Why::Asked,
             Reason::Exec => Why::Exec,
             Reason::Note(_) => Why::Note,
@@ -556,6 +581,40 @@ mod tests {
         let (_guard, _me, target) = setup();
         post(target, &Note::new(b"alone").expect("a note")).expect("it lives");
         assert_eq!(dies(target, || {}), "alone");
+    }
+
+    /// A process at a breakpoint stops when somebody waits or a stop is pending, which that uses
+    /// up, and comes to it again after a start.  Else it is not to stop.
+    #[test]
+    fn a_breakpoint_stops_a_process_that_is_waited_for() {
+        let (_guard, me, target) = setup();
+        let at_breakpoint = move || {
+            set_running(target);
+            stop_at_breakpoint()
+        };
+        assert!(!at_breakpoint());
+        enter(target, || panic!("nobody waits for it"));
+
+        with_proc(target, |proc| proc.stops.is_asked = true);
+        for waits in [false, true] {
+            with_proc(target, |proc| proc.stops.waiter = if waits { me } else { 0 });
+            assert!(at_breakpoint());
+            enter(target, move || {
+                assert_eq!(reason(target), Some(Why::Breakpoint));
+                leave(target);
+                assert!(!is_pending(target));
+                assert_eq!(start(target), Ok(()));
+                set_running(target);
+            });
+        }
+        assert!(!at_breakpoint());
+        with_proc(target, |proc| proc.stops.is_asked = true);
+        enter(target, move || {
+            assert_eq!(reason(target), Some(Why::Asked));
+            leave(target);
+            assert_eq!(start(target), Ok(()));
+            set_running(target);
+        });
     }
 
     /// A process that hangs stops once for each program, and one that has no frame yet does not

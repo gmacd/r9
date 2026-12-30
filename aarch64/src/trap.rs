@@ -412,6 +412,19 @@ fn is_write_to_read_only(esr: &EsrEl1) -> bool {
 /// the field Comment).
 const BRK_COMMENT: u32 = 0xffff;
 
+/// Whether the exception is a `brk` with the number of a panic.
+fn is_panic(esr: &EsrEl1) -> bool {
+    esr.iss() & BRK_COMMENT == port::proc::PANIC_TRAP.into()
+}
+
+/// Whether the running user process goes on after the exception that `esr` describes, since it is
+/// a breakpoint that a debugger waits for.
+fn is_stop(esr: &EsrEl1) -> bool {
+    esr.exception_class_enum() == Ok(ExceptionClass::Brk)
+        && !is_panic(esr)
+        && port::proc::stop_at_breakpoint()
+}
+
 /// A fixed buffer that [`core::fmt`] writes into, truncating at the end of
 /// the buffer, so a short string can be formatted without allocating.
 struct ReasonWriter<'a> {
@@ -455,8 +468,8 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
                 );
             }
             Ok(ExceptionClass::Brk) => {
-                let is_panic = frame.esr_el1.iss() & BRK_COMMENT == port::proc::PANIC_TRAP.into();
-                let _ = writer.write_str(if is_panic { "panic" } else { "breakpoint" });
+                let why = if is_panic(&frame.esr_el1) { "panic" } else { "breakpoint" };
+                let _ = writer.write_str(why);
             }
             Ok(class) => {
                 let _ = write!(writer, "fault: {class:?}");
@@ -500,8 +513,8 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
 /// the handle a call that makes a child of the running process builds the
 /// child's saved state from — and the result written back to x0, a write
 /// from EL0 to a page that is to be copied first is made again once
-/// [`port::proc::own_page`] has done that, with interrupts masked unless memory is short, and any
-/// other synchronous exception from EL0 ends the process with a short
+/// [`port::proc::own_page`] has done that, with interrupts masked unless memory is short, a `brk`
+/// that a debugger waits for stops the process, and any other synchronous exception from EL0 ends the process with a short
 /// reason.  An IRQ from EL0 that finds the process killed ends it after the
 /// preemption check, so a process killed while it was switched out there
 /// ends as soon as it runs again.  An `svc` from EL0 runs its dispatch with
@@ -552,7 +565,9 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
         } else {
             Owned::NotWritable
         };
-        if let Some(reason) = end_after_fault(frame, owned) {
+        if let Some(reason) = end_after_fault(frame, owned)
+            && !is_stop(&frame.esr_el1)
+        {
             port::proc::user_faulted(reason, &raw mut *frame as usize);
         }
         port::proc::note::before_user(Some(&raw mut *frame as usize));
@@ -956,6 +971,34 @@ pub unsafe extern "Rust" fn arch_user_registers(
     unsafe { registers.write(registers_of(&*(frame as *const TrapFrame))) };
 }
 
+/// The bits of SPSR_EL1 that a debugger may change: N, Z, C and V.
+const SPSR_FLAGS: u64 = 0xf << 28;
+
+/// Have the user registers in `frame` be `registers`.  Of the state only the [`SPSR_FLAGS`] are
+/// taken, so the return is to user mode as before.
+fn set_registers(frame: &mut TrapFrame, registers: &port::arch::UserRegisters) {
+    let general = frame as *mut TrapFrame as *mut [u64; 31];
+    // SAFETY: x0 to x30 are the first 31 words of a frame.
+    unsafe { (*general).copy_from_slice(&registers[..31]) };
+    (frame.sp_el0, frame.elr_el1) = (registers[31], registers[32]);
+    frame.spsr_el1 = frame.spsr_el1 & !SPSR_FLAGS | registers[33] & SPSR_FLAGS;
+}
+
+/// Change the trap frame at the top of the kernel stack `stack` as [`set_registers`] says.
+///
+/// # Safety
+/// As for [`arch_user_registers`], but `registers` must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_set_user_registers(
+    stack: usize,
+    registers: *const port::arch::UserRegisters,
+) {
+    let frame = crate::kstack::slot_top(stack) - size_of::<TrapFrame>();
+    // SAFETY: as in `arch_user_registers`, and nobody else uses the frame of a process that does
+    // not run.
+    unsafe { set_registers(&mut *(frame as *mut TrapFrame), &*registers) };
+}
+
 /// The registers in `context` from which the program's stack is walked.
 ///
 /// # Safety
@@ -1186,6 +1229,27 @@ mod tests {
         let mut kept = UserContext::empty();
         note_enter(&raw mut frame as usize, &mut kept, 0x1_2340, 0x7_0000, 9);
         is_right(port::arch::kept_links(&kept));
+    }
+
+    /// A debugger changes the registers and the flags, and neither the level that the return goes
+    /// to, nor the interrupts, nor anything else of a frame.
+    #[test]
+    fn registers_that_are_set_leave_the_level() {
+        for before in [0, 0x8000_0000, 0x5] {
+            // SAFETY: a frame is words, and any value is one of them.
+            let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+            frame.spsr_el1 = before;
+            let mut registers: port::arch::UserRegisters = core::array::from_fn(|i| 500 + i as u64);
+            registers[33] = !0x1000_0000;
+            set_registers(&mut frame, &registers);
+            let level = before & !SPSR_FLAGS;
+            assert_eq!(registers_of(&frame)[..33], registers[..33]);
+            assert_eq!(frame.spsr_el1, level | 0xe000_0000);
+            // SAFETY: as above.
+            let words: [u64; size_of::<TrapFrame>() / 8] = unsafe { core::mem::transmute(frame) };
+            let changed = [32, 34, 35];
+            assert!((31..words.len()).all(|i| changed.contains(&i) || words[i] == numbered()[i]));
+        }
     }
 
     /// A frame with a different value in each word.

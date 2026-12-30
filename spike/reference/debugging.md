@@ -446,6 +446,7 @@ What that leaves open, settled for T8:
   data cache and drops the instruction caches of all CPUs, as a load does.
 - **A `brk`** also stops a process that has a stop pending, when the one that asked was interrupted. The reason is `breakpoint` then, and the pending stop is used up. The pc is at the `brk`: with `start` alone the process hits it again.
 - **The panic's `brk`** never stops: it is an end that the program chose, and it leaves a record.
+- **For T9:** a process that is asleep in a call can't be written, so `db` can set a breakpoint in it only when the call has returned. `db` keeps those that are wanted and writes them at the next stop, and says so.
 
 Settled for T9, as far as it can be before the Arm ARM is read:
 

@@ -25,7 +25,7 @@
 //! `start` has a stopped process go on or takes back a stop that has not come yet, and
 //! `startstop` starts one and waits.  `hang` has the process, and children that it forks from then
 //! on, stop after each exec, and `nohang` ends that.  A read gives the pid and, when it is stopped,
-//! why: `stop`, `hang`, or `note` and the note, or `pending` when it is to stop, or `broken` and the
+//! why: `stop`, `hang`, `breakpoint`, or `note` and the note, or `pending` when it is to stop, or `broken` and the
 //! reason when a fault ended it and it is kept; and a newline.  To such a one `kill` is all that
 //! still does something.  It has given back all it had when the write returns, unless a CPU still
 //! has it or another process is ending it.
@@ -38,10 +38,16 @@
 //! after it.  Of Plan 9's files, the read of `note` and the write of `noteid` are left
 //! out.
 //!
-//! The rest is for debuggers, and only to read.  `regs` and `mem` can be read while the process is
-//! still, as [`inspect`](crate::proc::read_memory) says.  `regs` is x0 to x30, the stack pointer,
-//! the program counter and the processor's state, each in 8 bytes, the lowest first.  `mem` is the
-//! memory, by address: a read ends at the end of a segment at the latest.
+//! The rest is for debuggers.  `regs`, `fpregs` and `mem` can be read while the process is
+//! still, as [`inspect`](crate::proc::read_memory) says, and written while it is stopped.  `regs` is
+//! x0 to x30, the stack pointer, the program counter and the processor's state, each in 8 bytes, the
+//! lowest first.  `fpregs` is the 32 vector registers of 16 bytes, and then the status and the control
+//! register in 8 bytes each.  A write to either is of the whole, and of the processor's state it
+//! changes only the flags N, Z, C and V.  `mem` is the
+//! memory, by address: a read or a write ends at the end of a segment at the latest.  A write to the
+//! text is seen by that process alone, and not by a child that it forks.  So a breakpoint is a `brk`
+//! that is written there: the process stops at it when somebody waits for a stop, and else it is a
+//! fault.  The files below only read.
 //! `segment` has a line for each segment: its type, `R` when it is only read, where it starts and
 //! ends, in hex, and how many hold its memory.  `fd` has the name of the current
 //! directory, and then a line for each descriptor: its number, `r`, `w` or `rw`, the letter of the
@@ -74,7 +80,7 @@
 use alloc::sync::Arc;
 use core::fmt::Write as _;
 
-use crate::arch::UserRegisters;
+use crate::arch::{FpState, UserRegisters};
 use crate::chan::{Chan, Node, Place, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Lines, Name, Text};
 use crate::proc::crash;
@@ -100,6 +106,9 @@ const CTL_MAX: usize = 20 + " note ".len() + proc::NOTE_LEN + 1;
 
 /// The bytes of `regs`.
 const REGISTERS_LEN: usize = size_of::<UserRegisters>();
+
+/// The bytes of `fpregs`.
+const FP_REGISTERS_LEN: usize = size_of::<FpState>();
 
 /// The most bytes of a line of `segment`, with a count of twenty digits.
 const SEGMENT_MAX: usize = 6 + 1 + 1 + 2 * 17 + 21 + 1;
@@ -131,6 +140,7 @@ enum File {
     Text = 11,
     Crash = 12,
     Broken = 13,
+    FpRegisters = 14,
 }
 
 impl File {
@@ -138,6 +148,7 @@ impl File {
     fn ways(self) -> (bool, bool) {
         match self {
             File::Ctl | File::Crash | File::Broken => (true, true),
+            File::Registers | File::FpRegisters | File::Memory => (true, true),
             File::Note | File::NoteGroup => (false, true),
             _ => (true, false),
         }
@@ -150,7 +161,7 @@ impl File {
 }
 
 /// The files of a process's directory and their names.
-const FILES: [(File, &str); 11] = [
+const FILES: [(File, &str); 12] = [
     (File::Status, "status"),
     (File::Ctl, "ctl"),
     (File::Args, "args"),
@@ -158,6 +169,7 @@ const FILES: [(File, &str); 11] = [
     (File::NoteGroup, "notepg"),
     (File::NoteId, "noteid"),
     (File::Registers, "regs"),
+    (File::FpRegisters, "fpregs"),
     (File::Memory, "mem"),
     (File::Segments, "segment"),
     (File::Descriptors, "fd"),
@@ -264,6 +276,7 @@ fn ctl_line(pid: Pid) -> crate::Result<Text<CTL_MAX>> {
     Ok(match proc::stop_reason(pid)? {
         None => Text::format(format_args!("{pid}\n")),
         Some(Reason::Pending) => Text::format(format_args!("{pid} pending\n")),
+        Some(Reason::Breakpoint) => Text::format(format_args!("{pid} breakpoint\n")),
         Some(Reason::Asked) => Text::format(format_args!("{pid} stop\n")),
         Some(Reason::Exec) => Text::format(format_args!("{pid} hang\n")),
         Some(Reason::Note(note)) => {
@@ -281,6 +294,43 @@ fn read_registers(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize>
         *slot = register.to_le_bytes();
     }
     Ok(dev::read_at(&bytes, offset, buf))
+}
+
+/// Read the `fpregs` of the process `pid` at `offset` into `buf`.
+#[inline(never)]
+fn read_fp_registers(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    let state = proc::fp_registers(pid)?;
+    let mut bytes = [0; FP_REGISTERS_LEN];
+    for (i, slot) in bytes.as_chunks_mut().0.iter_mut().enumerate() {
+        *slot = state.word(i).to_le_bytes();
+    }
+    Ok(dev::read_at(&bytes, offset, buf))
+}
+
+/// The `N` words that a write of `buf` at `offset` has, which must be all of a file.
+fn whole<const N: usize>(offset: u64, buf: &[u8]) -> crate::Result<[u64; N]> {
+    let (words, rest) = buf.as_chunks();
+    if offset != 0 || words.len() != N || !rest.is_empty() {
+        return Err(ERR_BADARG);
+    }
+    Ok(core::array::from_fn(|i| u64::from_le_bytes(words[i])))
+}
+
+/// Write `buf`, at `offset`, to the `regs` of the process `pid`.
+#[inline(never)]
+fn write_registers(pid: Pid, offset: u64, buf: &[u8]) -> crate::Result<()> {
+    proc::set_registers(pid, &whole(offset, buf)?)
+}
+
+/// Write `buf`, at `offset`, to the `fpregs` of the process `pid`.
+#[inline(never)]
+fn write_fp_registers(pid: Pid, offset: u64, buf: &[u8]) -> crate::Result<()> {
+    proc::set_fp_registers(pid, &FpState::from_words(&whole(offset, buf)?))
+}
+
+/// The address that `offset` in `mem` is.
+fn address(offset: u64) -> crate::Result<usize> {
+    usize::try_from(offset).map_err(|_| dev::ERR_BADADDR)
 }
 
 /// The line for `segment`, whose memory has `holders`.
@@ -382,7 +432,7 @@ impl Dev for Processes {
         dev::record_of(dev::PROC, chan.qid(), name).encode(buf)
     }
 
-    /// Each file goes one way, but `ctl` and those of the root.
+    /// Each file goes the ways that it opens.
     fn perm(&self, qid: Qid) -> u32 {
         match file_at(qid).1 {
             File::Dir => 0o555,
@@ -446,10 +496,8 @@ impl Dev for Processes {
                 Ok(dev::read_at(group.as_bytes(), offset, buf))
             }
             File::Registers => read_registers(pid, offset, buf),
-            File::Memory => {
-                let addr = usize::try_from(offset).map_err(|_| dev::ERR_BADADDR)?;
-                proc::read_memory(pid, addr, buf)
-            }
+            File::FpRegisters => read_fp_registers(pid, offset, buf),
+            File::Memory => proc::read_memory(pid, address(offset)?, buf),
             File::Segments => read_segments(pid, offset, buf),
             File::Descriptors => read_files(pid, offset, buf),
             File::Text => dev::read(&*proc::text_file(pid)?, offset, buf),
@@ -458,10 +506,10 @@ impl Dev for Processes {
         }
     }
 
-    /// Send the note in `buf`, or do what the message in it says to the process, which
-    /// is looked up again in the hold that does it.  A message that waits for a stop returns
+    /// Send the note in `buf`, change the registers or the memory to it, or do what the message in
+    /// it says to the process, which is looked up again in the hold that does it.  A message that waits for a stop returns
     /// after it.
-    fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
+    fn write(&self, chan: &Chan, offset: u64, buf: &[u8]) -> crate::Result<usize> {
         let (pid, file) = file_of(chan);
         if file == File::Crash {
             if buf.trim_ascii() != b"clear" {
@@ -479,6 +527,9 @@ impl Dev for Processes {
         match file {
             File::Note => note::post(pid, &Note::new(buf)?)?,
             File::NoteGroup => note::post_group(pid, &Note::new(buf)?)?,
+            File::Registers => write_registers(pid, offset, buf)?,
+            File::FpRegisters => write_fp_registers(pid, offset, buf)?,
+            File::Memory => return proc::write_memory(pid, address(offset)?, buf),
             _ => match buf.trim_ascii() {
                 b"kill" => proc::kill(pid)?,
                 b"stop" => proc::stop(pid)?,
@@ -815,6 +866,34 @@ mod tests {
         assert_eq!(dev::read(&regs, 272, &mut part), Ok(0));
     }
 
+    /// The registers are written whole or not at all, and read back as they were written: the
+    /// status register comes before the control register.  `mem` is written by address.
+    #[test]
+    fn a_stopped_process_is_written() {
+        let (_guard, _maker) = setup();
+        let pid = sleeper();
+        set_state(pid, State::Stopped);
+        for (name, len) in [("regs", 272), ("fpregs", 528)] {
+            let file = open(&format!("{pid}/{name}"), ORDWR).expect("it opens");
+            let new = pattern(3, len);
+            for (offset, bytes) in [(8, &new[..]), (0, &new[..len - 8]), (0, &pattern(0, len + 8))]
+            {
+                assert_eq!(dev::write(&file, offset, bytes), Err(ERR_BADARG));
+            }
+            assert_eq!(dev::write(&file, 0, &new), Ok(len));
+            let mut buf = [0; 600];
+            assert_eq!(dev::read(&file, 0, &mut buf), Ok(len));
+            assert_eq!(buf[..len], new);
+        }
+        let mem = open(&format!("{pid}/mem"), ORDWR).expect("it opens");
+        assert_eq!(dev::write(&mem, DATA as u64 + 8190, b"abc"), Ok(2));
+        let mut buf = [0; 4];
+        assert_eq!(dev::read(&mem, DATA as u64 + 8188, &mut buf), Ok(4));
+        assert_eq!(buf[..], [&pattern(8188, 2)[..], b"ab"].concat());
+        set_state(pid, State::Sleeping);
+        assert_eq!(dev::write(&mem, DATA as u64, b"abc"), Err(ERR_NOT_STOPPED));
+    }
+
     /// `mem` is read by address, over the end of a page, up to the end of a segment, and
     /// nowhere else.  A page that isn't mapped fails.
     #[test]
@@ -1097,8 +1176,8 @@ mod tests {
         assert_eq!(reads(), format!("{pid} note {}\n", "n".repeat(proc::NOTE_LEN)));
     }
 
-    /// The files of notes open to write, as a create of one does too, `ctl` both ways, and the
-    /// rest to read.
+    /// The files of notes open to write, as a create of one does too, `ctl`, the registers and the
+    /// memory both ways, and the rest to read.
     #[test]
     fn each_file_opens_as_it_is_used() {
         let (_guard, _maker) = setup();
@@ -1106,7 +1185,9 @@ mod tests {
         for path in ["", "1"].into_iter().chain(files.iter().map(String::as_str)) {
             for mode in [OREAD, OWRITE, OWRITE | OTRUNC, ORDWR, OEXEC, OREAD | OTRUNC, ORCLOSE] {
                 let is_right = match path {
-                    "1/ctl" => mode == OREAD || [OWRITE, ORDWR].contains(&(mode & !OTRUNC)),
+                    "1/ctl" | "1/regs" | "1/fpregs" | "1/mem" => {
+                        mode == OREAD || [OWRITE, ORDWR].contains(&(mode & !OTRUNC))
+                    }
                     "1/note" | "1/notepg" => mode & !OTRUNC == OWRITE,
                     _ => mode == OREAD,
                 };

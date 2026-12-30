@@ -40,12 +40,12 @@ fn send(pid: u64, message: &str) -> Result<(), String> {
     written.unwrap_or_else(|| Err(last_error()))
 }
 
-fn last_error() -> String {
+pub(super) fn last_error() -> String {
     libr9::errstr(&mut [0; ERR_BUF_LEN]).unwrap_or("").into()
 }
 
 #[track_caller]
-fn expect_sent(pid: u64, message: &str) {
+pub(super) fn expect_sent(pid: u64, message: &str) {
     if let Err(err) = send(pid, message) {
         libr9::eprintln!("selftest: stops: {message}: {err}");
         expect(false, "a message was refused");
@@ -53,13 +53,13 @@ fn expect_sent(pid: u64, message: &str) {
 }
 
 #[track_caller]
-fn expect_refused(pid: u64, message: &str, err: &str) {
+pub(super) fn expect_refused(pid: u64, message: &str, err: &str) {
     expect(send(pid, message).is_err_and(|found| found == err), "a message was not refused");
 }
 
 /// Expect the `ctl` of the process `pid` to give its number and `reason`.
 #[track_caller]
-fn expect_reason(pid: u64, reason: &str) {
+pub(super) fn expect_reason(pid: u64, reason: &str) {
     let mut buf = [0; 200];
     let len = libr9::pread(open(pid, "ctl").fd(), &mut buf, 0).unwrap_or(0);
     let is_right = buf[..len] == *alloc::format!("{pid}{reason}\n").as_bytes();
@@ -241,7 +241,7 @@ fn live(own: u64) {
 }
 
 /// Call `f` with each child of `parents` and a number that grows, until `parents` have ended.
-fn until_gone(parents: &[u64], mut f: impl FnMut(u64, usize)) {
+pub(super) fn until_gone(parents: &[u64], mut f: impl FnMut(u64, usize)) {
     let mut turn = 0;
     loop {
         let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
@@ -281,7 +281,7 @@ fn bother(pid: u64, turn: usize) {
 
 /// Send `message` to the process `pid`, which may be refused, and return whether it was not.
 #[track_caller]
-fn may_send(pid: u64, message: &str) -> bool {
+pub(super) fn may_send(pid: u64, message: &str) -> bool {
     match send(pid, message) {
         Ok(()) => true,
         Err(err) if REFUSED.contains(&err.as_str()) => false,
