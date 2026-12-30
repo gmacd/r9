@@ -5,7 +5,8 @@
 //!
 //! [`format`](format()) makes an empty file system, [`Fs`] uses one, and [`check`] and
 //! [`repair`] look one over that was not left in order.  An [`Fs`] is a
-//! [`Tree`](fileserver::Tree), which the `fileserver` crate serves.
+//! [`Tree`](fileserver::Tree), which the `fileserver` crate serves.  It reads the same few blocks
+//! for each request, so a slow device is put into a [`Cache`].
 //!
 //! # The disk
 //!
@@ -105,6 +106,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod cache;
 mod check;
 mod file;
 mod fs;
@@ -114,6 +116,7 @@ mod tree;
 #[cfg(test)]
 mod tests;
 
+pub use cache::{CACHE_MAX, Cache};
 pub use check::{Aside, Finding, Summary, check, repair, scratch_len};
 pub use fileserver::{By, ERR_GONE, Id};
 pub use fs::{Fs, NOPEN, ROOT, format};

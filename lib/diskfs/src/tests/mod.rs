@@ -2,6 +2,7 @@
 
 extern crate std;
 
+mod cache;
 mod crash;
 mod cuts;
 mod disk;
