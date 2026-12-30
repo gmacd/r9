@@ -101,6 +101,7 @@ mod exec;
 mod exit;
 mod fork;
 mod info;
+mod inspect;
 pub mod note;
 mod sched;
 pub mod text;
@@ -114,6 +115,10 @@ pub use exit::{Ended, check_interrupted, kill, user_died, wait, wait_ended};
 pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
+pub use inspect::{
+    ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_RUNNING, Files, files, read_memory, registers, segments,
+    text_file,
+};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};
@@ -337,6 +342,9 @@ pub(crate) struct Proc {
     /// The floating-point and vector registers of a user process while another runs.
     fp: FpState,
     stack: Option<KStackHandle>,
+    /// Whether the registers of the program are at the top of `stack` while the process sleeps:
+    /// it has been in the program it runs now.
+    has_registers: bool,
     /// The process's own user segments: the view of its user memory without what it
     /// has attached.
     /// A kernel process holds none.
@@ -347,6 +355,9 @@ pub(crate) struct Proc {
     aspace: Option<AddrSpace>,
     /// The hold on the text the process maps, for one that runs a program that was loaded.
     text: Option<text::Hold>,
+    /// The file that program was loaded from, open since the exec, or `None` for a program that
+    /// was loaded from memory.  It goes as `cwd` does.
+    file: Option<Arc<Chan>>,
     /// The shared memory the process maps.
     attached: Vec<attach::Attached>,
     /// The group of open files the process's descriptors name, shared by
@@ -408,9 +419,11 @@ impl Proc {
             qnext: 0,
             fp: FpState::new(),
             stack: None,
+            has_registers: false,
             segments: Segments::new(),
             aspace: None,
             text: None,
+            file: None,
             attached: Vec::new(),
             fdg: None,
             cwd: None,
@@ -438,11 +451,18 @@ impl Proc {
         !matches!(self.state, State::Free | State::Dead | State::Zombie)
     }
 
+    /// Be asleep after having been in the program, with no CPU.
+    #[cfg(test)]
+    pub(crate) fn be_still_for_test(&mut self) {
+        (self.state, self.cpu, self.has_registers) = (State::Sleeping, None, true);
+    }
+
     /// Make the slot of a process that has ended, and given back what it had, free.
     fn vacate(&mut self) {
         self.pid = 0;
         self.parent = 0;
         self.reason = DeathReason::new();
+        self.has_registers = false;
         self.state = State::Free;
     }
 }
@@ -741,6 +761,25 @@ pub(crate) fn set_segments_for_test(segments: Segments) {
     });
 }
 
+/// Have the CPU `cpu`, or none, have the process `pid`.
+#[cfg(test)]
+pub(crate) fn set_cpu_for_test(pid: Pid, cpu: Option<usize>) {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("it has a slot");
+        table.procs[idx].cpu = cpu;
+    });
+}
+
+/// Have the process `pid` run the program in `file`.
+#[cfg(test)]
+pub(crate) fn set_file_for_test(pid: Pid, file: Arc<Chan>) {
+    let before = with_table(|table| {
+        let idx = table.slot_of(pid).expect("it has a slot");
+        table.procs[idx].file.replace(file)
+    });
+    drop(before);
+}
+
 /// Make a user process that enters at `entry` with the stack pointer `sp`, without text or
 /// arguments, as [`uproc_loaded`] does.
 #[cfg(test)]
@@ -753,7 +792,8 @@ pub(crate) fn uproc(
     fdg: Option<Arc<FdGroup>>,
 ) -> Pid {
     let args = Args::new();
-    let loaded = Loaded { aspace, text: None, segments, entry, sp, argc: 0, argv: 0, args };
+    let loaded =
+        Loaded { aspace, text: None, file: None, segments, entry, sp, argc: 0, argv: 0, args };
     uproc_loaded(name, loaded, fdg)
 }
 
@@ -771,13 +811,14 @@ pub(crate) fn set_text_for_test(text: text::Hold) {
     drop(old);
 }
 
-/// Unmap the text of the running process and let go of it.
+/// Unmap the text of the running process, and let go of it and of its file.
 #[cfg(test)]
-pub(crate) fn end_text_for_test() {
+pub(crate) fn end_program_for_test() {
     let me = up().expect("a process");
-    let text = info::with_live(me, |proc| Ok(proc.text.take())).expect("it lives");
-    let text = text.expect("it has a text");
-    text.unmap(current_aspace().expect("a space"));
+    let program = info::with_live(me, |proc| Ok((proc.text.take(), proc.file.take())));
+    let (text, file) = program.expect("it lives");
+    text.expect("it has a text").unmap(current_aspace().expect("a space"));
+    drop(file);
 }
 
 /// End the process `pid`, which need not run, and do what the scheduler does then: a

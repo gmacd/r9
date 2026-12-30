@@ -1,5 +1,5 @@
 //! The device of processes `#p`: Plan 9's `proc(3)`, a directory for each
-//! process, named by its pid in decimal, with six files.
+//! process, named by its pid in decimal, with the files below.
 //!
 //! `status` reads as one line of fixed-width fields with a space between: the
 //! name, 27 bytes, and the state, 11, both filled up with spaces, and then, 11
@@ -29,11 +29,22 @@
 //! after it.  Of Plan 9's files, the read of `note` and the write of `noteid` are left
 //! out.
 //!
+//! The rest is for debuggers, and only to read.  `regs` and `mem` can be read while the process is
+//! still, as [`inspect`](crate::proc::read_memory) says.  `regs` is x0 to x30, the stack pointer,
+//! the program counter and the processor's state, each in 8 bytes, the lowest first.  `mem` is the
+//! memory, by address: a read ends at the end of a segment at the latest.
+//! `segment` has a line for each segment: its type, `R` when it is only read, where it starts and
+//! ends, in hex, and how many hold its memory.  `fd` has the name of the current
+//! directory, and then a line for each descriptor: its number, `r`, `w` or `rw`, the letter of the
+//! device, which of its trees the file is in, the file's qid, the most that one call moves, the
+//! offset, and the name.  `text` is the file that the process runs, which its last exec opened;
+//! it reads whatever became of the name since.
+//!
 //! The device keeps no state.  A qid holds the pid, and every call looks the
 //! process up again, so a file outlives its process but then only fails.  A
 //! process that has ended is not there, collected or not.  Pids count up in 64
 //! bits and are never reused; if they came to wrap, a file left open would
-//! show the later process with its pid, and a qid has room for 61 bits of it.
+//! show the later process with its pid, and a qid has room for 59 bits of it.
 //!
 //! What a read needs is copied out of the process table, and formatted after
 //! its lock is released.  Each read is of one moment.  One read of 4 KiB of the
@@ -42,15 +53,15 @@
 //! reads an entry may be missed or given twice, and a status read in pieces can
 //! mix two moments.
 
-use core::fmt::Write;
-
 use alloc::sync::Arc;
 
-use crate::chan::{Chan, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Name};
+use crate::arch::UserRegisters;
+use crate::chan::{Chan, Node, Place, QTDIR, Qid};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Lines, Name, Text};
 use crate::proc::note::{self, Note};
 use crate::proc::{self, Pid, State};
-use crate::syscall::{OREAD, OTRUNC, OWRITE};
+use crate::segment::{Kind, Segment};
+use crate::syscall::{IOUNIT, OREAD, OTRUNC, OWRITE};
 
 /// The device of processes.
 pub struct Processes;
@@ -64,8 +75,17 @@ const NAME_WIDTH: usize = 27;
 /// The most bytes a status line holds, with both pids of twenty digits and times of up to three years.
 const LINE_MAX: usize = NAME_WIDTH + 1 + 12 + 2 * 21 + 6 * 12;
 
+/// The bytes of `regs`.
+const REGISTERS_LEN: usize = size_of::<UserRegisters>();
+
+/// The most bytes of a line of `segment`, with a count of twenty digits.
+const SEGMENT_MAX: usize = 6 + 1 + 1 + 2 * 17 + 21 + 1;
+
+/// The most bytes of a line of `fd` before the name, with a tree and an offset of twenty digits.
+const DESCRIPTOR_MAX: usize = 3 + 3 + 2 + 21 + " ( )".len() + 16 + 11 + 3 + 6 + 21 + 1;
+
 /// The bits of a qid path below the pid, which hold the [`File`].
-const FILE_BITS: u32 = 3;
+const FILE_BITS: u32 = 5;
 
 /// What there is for each process, by the low bits of its qid path.
 #[derive(Clone, Copy, PartialEq)]
@@ -77,6 +97,11 @@ enum File {
     Note = 4,
     NoteGroup = 5,
     NoteId = 6,
+    Registers = 7,
+    Memory = 8,
+    Segments = 9,
+    Descriptors = 10,
+    Text = 11,
 }
 
 impl File {
@@ -87,13 +112,18 @@ impl File {
 }
 
 /// The files of a process's directory and their names.
-const FILES: [(File, &str); 6] = [
+const FILES: [(File, &str); 11] = [
     (File::Status, "status"),
     (File::Ctl, "ctl"),
     (File::Args, "args"),
     (File::Note, "note"),
     (File::NoteGroup, "notepg"),
     (File::NoteId, "noteid"),
+    (File::Registers, "regs"),
+    (File::Memory, "mem"),
+    (File::Segments, "segment"),
+    (File::Descriptors, "fd"),
+    (File::Text, "text"),
 ];
 
 const _: () = assert!(FILES.len() < 1 << FILE_BITS, "a qid path has no room for another file");
@@ -134,39 +164,9 @@ fn is_root(chan: &Chan) -> bool {
     chan.qid() == root_qid()
 }
 
-/// Text in a fixed buffer, cut where that ends.
-struct Text<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> Text<N> {
-    /// The text `args` formats as.
-    fn new(args: core::fmt::Arguments) -> Text<N> {
-        let mut text = Text { bytes: [0; N], len: 0 };
-        let _ = text.write_fmt(args);
-        text
-    }
-
-    /// The text's bytes.
-    fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-
-impl<const N: usize> Write for Text<N> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let room = &mut self.bytes[self.len..];
-        let len = s.len().min(room.len());
-        room[..len].copy_from_slice(&s.as_bytes()[..len]);
-        self.len += len;
-        Ok(())
-    }
-}
-
 /// The name of the directory of the process `pid`.
 fn dir_name(pid: Pid) -> crate::Result<Name> {
-    Name::new(Text::<{ dev::NAME_MAX }>::new(format_args!("{pid}")).as_bytes())
+    Name::new(Text::<{ dev::NAME_MAX }>::format(format_args!("{pid}")).as_bytes())
 }
 
 /// The pid of the directory `name` names: the decimal number and no other way
@@ -199,7 +199,7 @@ fn status_line(info: &proc::Info) -> Text<LINE_MAX> {
     let (pid, parent) = (info.pid, info.parent);
     let [user, system, real] = info.times.own.in_ms();
     let [their_user, their_system, their_real] = info.times.children.in_ms();
-    Text::new(format_args!(
+    Text::format(format_args!(
         "{name}{:fill$} {state:<11} {pid:>11} {parent:>11} \
          {user:>11} {system:>11} {real:>11} \
          {their_user:>11} {their_system:>11} {their_real:>11}\n",
@@ -207,12 +207,76 @@ fn status_line(info: &proc::Info) -> Text<LINE_MAX> {
     ))
 }
 
-/// Copy what `text` holds from `offset` on into `buf`, and return how much.
-fn read_at(text: &[u8], offset: u64, buf: &mut [u8]) -> usize {
-    let start = usize::try_from(offset).unwrap_or(text.len()).min(text.len());
-    let n = buf.len().min(text.len() - start);
-    buf[..n].copy_from_slice(&text[start..start + n]);
-    n
+/// Read the `regs` of the process `pid` at `offset` into `buf`.
+#[inline(never)]
+fn read_registers(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    let mut bytes = [0; REGISTERS_LEN];
+    for (slot, register) in bytes.as_chunks_mut().0.iter_mut().zip(proc::registers(pid)?) {
+        *slot = register.to_le_bytes();
+    }
+    Ok(dev::read_at(&bytes, offset, buf))
+}
+
+/// The line for `segment`, whose memory has `holders`.
+fn segment_line(segment: &Segment, holders: usize) -> Text<SEGMENT_MAX> {
+    let kind = match segment.kind {
+        Kind::Text => "Text",
+        Kind::Data => "Data",
+        Kind::Bss => "Bss",
+        Kind::Stack => "Stack",
+        Kind::Shared => "Shared",
+    };
+    let mark = if segment.perms.write { ' ' } else { 'R' };
+    let (base, top) = (segment.base, segment.top);
+    Text::format(format_args!("{kind:<6} {mark} {base:016x} {top:016x} {holders:>4}\n"))
+}
+
+/// Read the `segment` of the process `pid` at `offset` into `buf`.
+#[inline(never)]
+fn read_segments(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    let mut lines = Lines::new(offset, buf);
+    for (segment, holders) in proc::segments(pid)? {
+        lines.add(segment_line(&segment, holders));
+    }
+    Ok(lines.len())
+}
+
+/// What a line of `fd` has for the descriptor `fd`, which names `chan`, before the name.
+fn descriptor_text(fd: usize, chan: &Chan) -> Text<DESCRIPTOR_MAX> {
+    let access = match (chan.check_readable(), chan.check_writable()) {
+        (Ok(()), Ok(())) => "rw",
+        (Ok(()), _) => "r",
+        _ => "w",
+    };
+    let Place { dev, instance, qid } = chan.place();
+    let letter = dev::DEVICES[dev].letter as char;
+    let (path, version, ty, offset) = (qid.path, qid.version, qid.ty, chan.offset());
+    Text::format(format_args!(
+        "{fd:>3} {access:<2} {letter} {instance:>4} ({path:016x} {version} {ty:02x}) \
+         {IOUNIT:>5} {offset:>8} "
+    ))
+}
+
+/// Read the `fd` of the process `pid` at `offset` into `buf`.  The Chans that it is made from
+/// drop here, with no lock held.
+#[inline(never)]
+fn read_files(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    let proc::Files { dir, descriptors } = proc::files(pid)?;
+    let mut lines = Lines::new(offset, buf);
+    if let Some(dir) = dir {
+        lines.add_bytes(dir.name());
+        lines.add_bytes(b"\n");
+    }
+    if let Some(descriptors) = descriptors {
+        for (fd, chan) in descriptors.chans().iter().enumerate() {
+            if let Some(chan) = chan {
+                lines.add_bytes(descriptor_text(fd, chan).as_bytes());
+                lines.add_bytes(chan.name());
+                lines.add_bytes(b"\n");
+            }
+        }
+    }
+    Ok(lines.len())
 }
 
 impl Dev for Processes {
@@ -281,12 +345,22 @@ impl Dev for Processes {
                 let files = FILES.map(|(file, name)| (qid_of(pid, file), name));
                 dev::read_records(dev::PROC, offset, buf, &files)
             }
-            File::Status => Ok(read_at(status_line(&proc::info(pid)?).as_bytes(), offset, buf)),
-            File::Args => Ok(read_at(proc::args(pid)?.as_bytes(), offset, buf)),
-            File::NoteId => {
-                let group = Text::<20>::new(format_args!("{}", note::group(pid)?));
-                Ok(read_at(group.as_bytes(), offset, buf))
+            File::Status => {
+                Ok(dev::read_at(status_line(&proc::info(pid)?).as_bytes(), offset, buf))
             }
+            File::Args => Ok(dev::read_at(proc::args(pid)?.as_bytes(), offset, buf)),
+            File::NoteId => {
+                let group = Text::<20>::format(format_args!("{}", note::group(pid)?));
+                Ok(dev::read_at(group.as_bytes(), offset, buf))
+            }
+            File::Registers => read_registers(pid, offset, buf),
+            File::Memory => {
+                let addr = usize::try_from(offset).map_err(|_| dev::ERR_BADADDR)?;
+                proc::read_memory(pid, addr, buf)
+            }
+            File::Segments => read_segments(pid, offset, buf),
+            File::Descriptors => read_files(pid, offset, buf),
+            File::Text => dev::read(&*proc::text_file(pid)?, offset, buf),
             File::Ctl | File::Note | File::NoteGroup => Err(ERR_UNSUPPORTED),
         }
     }
@@ -319,9 +393,10 @@ mod tests {
     use crate::arch::preempt_after;
     use crate::dev::ERR_PERM;
     use crate::proc::{
-        ERR_GONE, NPROC, end_for_test, is_killed_for_test, kproc, lock_for_test, reset_for_test,
-        run_for_test, up, with_table,
+        ERR_GONE, ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_RUNNING, NPROC, end_for_test,
+        is_killed_for_test, kproc, lock_for_test, reset_for_test, run_for_test, up, with_table,
     };
+    use crate::segment::{Perms, USTACK_SIZE, USTKTOP};
     use crate::syscall::{OEXEC, ORCLOSE, ORDWR};
 
     /// A user process, running, that every process made after it is a child
@@ -542,6 +617,309 @@ mod tests {
         }
     }
 
+    /// The address of the data of [`sleeper`], two pages, and of its text, one.
+    const DATA: usize = 0x2_0000;
+    const TEXT: usize = 0x1_0000;
+
+    /// Have the process `pid` be asleep, in its program before, and no CPU have it.
+    fn make_still(pid: Pid) {
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("it has a slot");
+            table.procs[idx].be_still_for_test();
+        });
+    }
+
+    /// A process that is still, whose data is the bytes 0 to 250 over and over and whose text is
+    /// not mapped.
+    fn sleeper() -> Pid {
+        let aspace = crate::arch::aspace_make().expect("a space");
+        let mut segments = crate::segment::Segments::new();
+        for (kind, base, len) in [(Kind::Text, TEXT, 4096), (Kind::Data, DATA, 8192)] {
+            let perms = Perms::of(kind);
+            segments.push(Segment::new(kind, base, base + len, perms)).expect("there is room");
+        }
+        segments.push(Segment::new(Kind::Bss, 0x2_2000, 0x2_2000, Perms::of(Kind::Bss))).unwrap();
+        assert!(crate::arch::aspace_map(aspace, DATA, 8192, Perms::of(Kind::Data)));
+        assert!(crate::arch::aspace_copy_in(aspace, DATA, &pattern(0, 8192)));
+        let pid = crate::proc::uproc("sleeper", aspace, segments, 0, 0, None);
+        make_still(pid);
+        pid
+    }
+
+    /// `len` bytes of the data of [`sleeper`] from `start` on.
+    fn pattern(start: usize, len: usize) -> Vec<u8> {
+        (start..start + len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// Registers and memory are read only while the process is asleep and no CPU has it, and the
+    /// registers only when it has been in its program.
+    #[test]
+    fn only_a_process_that_is_still_is_read() {
+        let (_guard, maker) = setup();
+        let pid = sleeper();
+        let read = |pid, file, offset| {
+            let file = open(&format!("{pid}/{file}"), OREAD).expect("it opens");
+            dev::read(&file, offset, &mut [0; 8])
+        };
+        let both = |pid| [read(pid, "regs", 0), read(pid, "mem", DATA as u64)];
+        assert_eq!(both(pid), [Ok(8); 2]);
+        for state in [State::Ready, State::Running] {
+            set_state(pid, state);
+            assert_eq!(both(pid), [Err(ERR_RUNNING); 2]);
+        }
+        set_state(pid, State::Sleeping);
+        crate::proc::set_cpu_for_test(pid, Some(1));
+        assert_eq!(both(pid), [Err(ERR_RUNNING); 2]);
+        crate::proc::set_cpu_for_test(pid, None);
+        assert_eq!(both(pid), [Ok(8); 2]);
+        assert_eq!(both(maker), [Err(ERR_RUNNING); 2]);
+
+        let fresh = child("fresh");
+        set_state(fresh, State::Sleeping);
+        assert_eq!(both(fresh), [Err(ERR_NO_REGISTERS), Err(dev::ERR_BADADDR)]);
+        let kernel = kproc("kernel", |_| {}, 0);
+        set_state(kernel, State::Sleeping);
+        assert_eq!(both(kernel), [Err(ERR_NO_REGISTERS), Err(dev::ERR_BADADDR)]);
+        end_for_test(pid);
+        assert_eq!(walk(&format!("{pid}/mem")).err(), Some(ERR_GONE));
+    }
+
+    /// `regs` is 34 words, and a part of it can be read.
+    #[test]
+    fn the_registers_are_words() {
+        let (_guard, _maker) = setup();
+        let regs = open(&format!("{}/regs", sleeper()), OREAD).expect("it opens");
+        let mut buf = [0; 300];
+        assert_eq!(dev::read(&regs, 0, &mut buf), Ok(272));
+        let word = |i: usize| u64::from_le_bytes(buf[i * 8..][..8].try_into().unwrap());
+        assert!((0..34).all(|i| word(i) == word(0) + i as u64));
+        let mut part = [0; 16];
+        assert_eq!((dev::read(&regs, 260, &mut part), &part[..12]), (Ok(12), &buf[260..272]));
+        assert_eq!(dev::read(&regs, 272, &mut part), Ok(0));
+    }
+
+    /// `mem` is read by address, over the end of a page, up to the end of a segment, and
+    /// nowhere else.  A page that isn't mapped fails.
+    #[test]
+    fn memory_is_read_by_address() {
+        let (_guard, _maker) = setup();
+        let mem = open(&format!("{}/mem", sleeper()), OREAD).expect("it opens");
+        let read = |at: usize, len| {
+            let mut buf = std::vec![0; len];
+            dev::read(&mem, at as u64, &mut buf).map(|n| buf[..n].to_vec())
+        };
+        assert_eq!(read(DATA, 8192), Ok(pattern(0, 8192)));
+        assert_eq!(read(DATA + 4090, 20), Ok(pattern(4090, 20)));
+        assert_eq!(read(DATA + 5000, 8192), Ok(pattern(5000, 3192)));
+        assert_eq!(read(DATA + 8191, 9), Ok(pattern(8191, 1)));
+        assert_eq!(read(DATA, 0), Ok(Vec::new()));
+        for at in [0, DATA - 1, DATA + 8192, TEXT, usize::MAX, usize::MAX - 4] {
+            assert_eq!(read(at, 9), Err(dev::ERR_BADADDR), "{at:#x}");
+        }
+    }
+
+    /// A read stops at the end of a segment that ends within a page, and at the start of the next
+    /// one, and does not touch the memory of a device.
+    #[test]
+    fn a_read_keeps_to_one_segment() {
+        let (_guard, maker) = setup();
+        let aspace = crate::proc::current_aspace().expect("a space");
+        let mut segments = crate::segment::Segments::new();
+        for (kind, base, top) in [
+            (Kind::Data, DATA, DATA + 4096),
+            (Kind::Bss, 0x2_1000, 0x2_1100),
+            (Kind::Stack, USTKTOP - USTACK_SIZE, USTKTOP),
+        ] {
+            segments.push(Segment::new(kind, base, top, Perms::of(kind))).expect("there is room");
+        }
+        assert!(crate::arch::aspace_map(aspace, DATA, 8192, Perms::of(Kind::Data)));
+        crate::proc::set_segments_for_test(segments);
+        let file = Chan::new(dev::FB, Qid { path: 1, version: 0, ty: 0 }, b"/dev/fb");
+        let range = crate::mem::PhysRange::with_len(0x100_0000, 4096);
+        let memory = crate::shared::Shared::device([Some(range), None], file.expect("a Chan"));
+        let device = crate::proc::attach(memory.expect("there is memory"), false).expect("room");
+        make_still(maker);
+        let mem = open(&format!("{maker}/mem"), OREAD).expect("it opens");
+        let read = |at: usize| dev::read(&mem, at as u64, &mut [0; 8192]);
+        assert_eq!([DATA, DATA + 4000, 0x2_1000, 0x2_10ff].map(read), [4096, 96, 256, 1].map(Ok));
+        assert_eq!([0x2_1100, device].map(read), [Err(dev::ERR_BADADDR); 2]);
+    }
+
+    /// After an exec there are no registers until the new program has run, and none are left for
+    /// the next process in the slot.
+    #[test]
+    fn a_new_program_has_no_registers() {
+        let (_guard, maker) = setup();
+        let regs = |pid| {
+            let regs = open(&format!("{pid}/regs"), OREAD).expect("it opens");
+            dev::read(&regs, 0, &mut [0; 8])
+        };
+        make_still(maker);
+        assert_eq!(regs(maker), Ok(8));
+        crate::proc::free_replaced(crate::proc::replace_image(
+            crate::proc::Loaded {
+                aspace: crate::arch::aspace_make().expect("a space"),
+                text: None,
+                file: None,
+                segments: crate::segment::Segments::new(),
+                entry: 0,
+                sp: 0,
+                argc: 0,
+                argv: 0,
+                args: proc::Args::join(&[]),
+            },
+            b"new",
+        ));
+        assert_eq!(regs(maker), Err(ERR_NO_REGISTERS));
+
+        let slot = |pid| with_table(|table| table.slot_of(pid));
+        let first = sleeper();
+        let old = slot(first);
+        end_for_test(first);
+        set_state(maker, State::Running);
+        crate::proc::wait(first).expect("it ended");
+        let next = child("next");
+        assert_eq!(slot(next), old);
+        set_state(next, State::Sleeping);
+        assert_eq!(regs(next), Err(ERR_NO_REGISTERS));
+    }
+
+    /// A process that goes on or ends wherever a read of its memory can be cut into leaves the
+    /// read with whole pages, or an error when it has none.
+    #[test]
+    fn a_read_ends_where_the_process_goes_on() {
+        let (_guard, _maker) = setup();
+        for ends in [false, true] {
+            let mut lens = Vec::new();
+            for after in 0.. {
+                let pid = sleeper();
+                let mem = open(&format!("{pid}/mem"), OREAD).expect("it opens");
+                let other = move || {
+                    if ends { end_for_test(pid) } else { set_state(pid, State::Ready) }
+                };
+                let mut buf = std::vec![0; 8192];
+                let (read, cut) =
+                    preempt_after(after, other, || dev::read(&mem, DATA as u64, &mut buf));
+                match read {
+                    Ok(n) => assert_eq!(buf[..n], pattern(0, n)),
+                    Err(err) => assert_eq!(err, if ends { ERR_GONE } else { ERR_RUNNING }),
+                }
+                lens.push(read.unwrap_or(0));
+                if !cut {
+                    break;
+                }
+                if ends {
+                    crate::proc::wait(pid).expect("it ended");
+                } else {
+                    end_for_test(pid);
+                    crate::proc::wait(pid).expect("it ended");
+                }
+            }
+            for len in [0, 4096, 8192] {
+                assert!(lens.contains(&len), "{lens:?}");
+            }
+        }
+    }
+
+    /// A line for each segment, an empty one too, and what is attached last.  A segment is
+    /// counted by its holders.
+    #[test]
+    fn segments_are_lines() {
+        let (_guard, maker) = setup();
+        let pid = sleeper();
+        let own = "Text   R 0000000000010000 0000000000011000    1\n\
+                   Data     0000000000020000 0000000000022000    1\n\
+                   Bss      0000000000022000 0000000000022000    1\n";
+        assert_eq!(contents(&format!("{pid}/segment")).as_deref(), Ok(own));
+
+        let mut segments = crate::segment::Segments::new();
+        let perms = Perms::of(Kind::Stack);
+        let (base, top) = (USTKTOP - USTACK_SIZE, USTKTOP);
+        segments.push(Segment::new(Kind::Stack, base, top, perms)).expect("there is room");
+        crate::proc::set_segments_for_test(segments);
+        let memory = crate::shared::Shared::new(4096).expect("there is memory");
+        let at = crate::proc::attach(Arc::clone(&memory), false).expect("it is attached");
+        let want = format!(
+            "Stack    {base:016x} {top:016x}    1\nShared R {at:016x} {:016x}    2\n",
+            at + 4096
+        );
+        assert_eq!(contents(&format!("{maker}/segment")).as_ref(), Ok(&want));
+        let file = open(&format!("{maker}/segment"), OREAD).expect("it opens");
+        let mut part = [0; 10];
+        assert_eq!(dev::read(&file, 45, &mut part), Ok(10));
+        assert_eq!(part[..], want.as_bytes()[45..55]);
+        let kernel = kproc("kernel", |_| {}, 0);
+        assert_eq!(contents(&format!("{kernel}/segment")).as_deref(), Ok(""));
+
+        let widest = Segment::new(Kind::Shared, usize::MAX, usize::MAX, perms);
+        assert_eq!(segment_line(&widest, usize::MAX).as_bytes().len(), SEGMENT_MAX);
+    }
+
+    /// `fd` has the current directory and each descriptor, how it is open and where it is, and
+    /// reads in pieces.  Nothing is left of the references the read took.
+    #[test]
+    fn descriptors_are_lines() {
+        let (_guard, maker) = setup();
+        let group = crate::proc::current_fds().expect("a group");
+        let ns = crate::proc::current_ns();
+        let file = crate::namespace::create(&ns, b"/env/v", ORDWR, 0).expect("it is made");
+        file.write_next(b"abc").expect("it writes");
+        let null = crate::namespace::lookup(&ns, b"/dev/null", true).expect("it is there");
+        let null = dev::open(null, OWRITE).expect("it opens");
+        group.alloc(&null, false).expect("a free slot");
+        group.dup(0, 12).expect("a free slot");
+        group.alloc(&file, true).expect("a free slot");
+        group.close(0).expect("it is open");
+        let line = |fd, access, letter, chan: &Chan, offset| {
+            let qid = chan.qid();
+            format!(
+                "{fd:>3} {access:<2} {letter}    0 ({:016x} {} {:02x})  8192 {offset:>8} {}\n",
+                qid.path,
+                qid.version,
+                qid.ty,
+                String::from_utf8_lossy(chan.name())
+            )
+        };
+        let want = [line(1, "rw", 'e', &file, 3), line(12, "w", 'c', &null, 0)].concat();
+        let want = format!("/\n{want}");
+        let held = [&file, &null].map(Arc::strong_count);
+        assert_eq!(contents(&format!("{maker}/fd")).as_ref(), Ok(&want));
+        let chan = open(&format!("{maker}/fd"), OREAD).expect("it opens");
+        let mut got = Vec::new();
+        let mut buf = [0; 7];
+        while let n @ 1.. = chan.read_next(&mut buf).expect("it reads") {
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, want.as_bytes());
+        assert_eq!([&file, &null].map(Arc::strong_count), held);
+        let kernel = kproc("kernel", |_| {}, 0);
+        assert_eq!(contents(&format!("{kernel}/fd")).as_deref(), Ok(""));
+
+        let qid = Qid { path: u64::MAX, version: u32::MAX, ty: u8::MAX };
+        let wide = Chan::new(dev::DEVICES.len() - 1, qid, b"x").expect("there is memory");
+        assert!(descriptor_text(63, &wide).as_bytes().ends_with(b" 8192        0 "));
+    }
+
+    /// `text` reads the file that was executed, each open of it from the start, and it is closed when the last process that runs it has ended.
+    #[test]
+    fn the_text_is_the_file_that_runs() {
+        let (_guard, maker) = setup();
+        let ns = crate::proc::current_ns();
+        assert_eq!(contents("1/text").err(), Some(ERR_NO_TEXT));
+        let file = crate::namespace::create(&ns, b"/env/prog", ORDWR, 0).expect("it is made");
+        file.write_next(b"program").expect("it writes");
+        crate::proc::set_file_for_test(maker, Arc::clone(&file));
+        let held = Arc::strong_count(&file);
+        let forked = crate::proc::rfork(crate::syscall::RFPROC, 1).expect("a child");
+        assert_eq!(Arc::strong_count(&file), held + 1);
+        for pid in [maker, forked, forked] {
+            assert_eq!(contents(&format!("{pid}/text")).as_deref(), Ok("program"));
+        }
+        assert_eq!(file.offset(), 7);
+        end_for_test(forked);
+        assert_eq!(Arc::strong_count(&file), held);
+    }
+
     /// `ctl` marks a user process for `kill`, with the newline `echo` ends its
     /// line with or without, and does nothing for any other message, nor to a
     /// kernel process.
@@ -571,7 +949,8 @@ mod tests {
     #[test]
     fn each_file_opens_one_way() {
         let (_guard, _maker) = setup();
-        for path in ["", "1", "1/status", "1/args", "1/noteid", "1/ctl", "1/note", "1/notepg"] {
+        let files = FILES.map(|(_, name)| format!("1/{name}"));
+        for path in ["", "1"].into_iter().chain(files.iter().map(String::as_str)) {
             for mode in [OREAD, OWRITE, OWRITE | OTRUNC, ORDWR, OEXEC, OREAD | OTRUNC, ORCLOSE] {
                 let is_written = ["1/ctl", "1/note", "1/notepg"].contains(&path);
                 let is_right = if is_written { mode & !OTRUNC == OWRITE } else { mode == OREAD };

@@ -109,6 +109,7 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         proc.segments = loaded.segments;
         proc.aspace = Some(loaded.aspace);
         proc.text = loaded.text;
+        proc.file = loaded.file;
         proc.fdg = fdg;
         proc.cwd = Some(cwd);
         proc.ns = Some(ns);
@@ -224,8 +225,8 @@ fn fork_aspace(from: AddrSpace, text: Option<&Hold>) -> Option<AddrSpace> {
 /// that makes the child, and dropped after it when there is no child to take
 /// them, since a drop may close Chans.  The child shares the caller's current
 /// directory, like Plan 9's dot: a `chdir` in either process changes only its
-/// own.  It shares the text the caller runs and the memory it has attached, at the same
-/// addresses.
+/// own.  It shares the text the caller runs, with the file that came from, and the memory it
+/// has attached, at the same addresses.
 /// It has the caller's name and arguments until it execs.  It has the
 /// caller's note handler, and is in its note group unless [`RFNOTEG`] starts a new one.
 /// A caller that was killed or got a note meanwhile fails with
@@ -236,9 +237,10 @@ fn fork_aspace(from: AddrSpace, text: Option<&Hold>) -> Option<AddrSpace> {
 /// returned.  Panics when called with no process running.
 pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
-    let (parent_aspace, parent_segments, mut child_text, mut child_cwd) = with_table(|table| {
+    let (parent_aspace, parent_segments, mut child_text, mut child_files) = with_table(|table| {
         let proc = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
-        (proc.aspace, proc.segments, proc.text.clone(), proc.cwd.clone())
+        let files = (proc.file.clone(), proc.cwd.clone());
+        (proc.aspace, proc.segments, proc.text.clone(), files)
     });
     let Some(parent_aspace) = parent_aspace else {
         return Err("rfork: the caller has no address space");
@@ -301,7 +303,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.aspace = Some(child_aspace);
         proc.text = child_text.take();
         proc.attached = core::mem::take(&mut child_attached);
-        proc.cwd = child_cwd.take();
+        (proc.file, proc.cwd) = core::mem::take(&mut child_files);
         groups.swap(proc);
         proc.errstr = ErrStr::new();
         start_context(idx, stack);
@@ -312,7 +314,7 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     match child {
         Ok(pid) => Ok(pid),
         Err(err) => {
-            drop((groups, child_cwd, child_notes));
+            drop((groups, child_files, child_notes));
             fork_state_free(child_state);
             attach::discard_child(child_attached, child_aspace);
             drop(child_text);

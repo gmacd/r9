@@ -28,6 +28,13 @@ pub(super) struct Attached {
     memory: Arc<Shared>,
 }
 
+impl Attached {
+    /// Where it is mapped, and how many hold the memory.
+    pub(super) fn with_holders(&self) -> (Segment, usize) {
+        (self.segment, Arc::strong_count(&self.memory))
+    }
+}
+
 /// All that is in the user memory of a process: its own segments and what it has
 /// attached.
 pub struct Layout<'a> {
@@ -47,6 +54,13 @@ impl<'a> Layout<'a> {
     /// The segment that holds `addr`, or `None` when none does.
     pub fn find(&self, addr: usize) -> Option<&'a Segment> {
         self.iter().find(|seg| seg.contains(addr))
+    }
+
+    /// The segment that holds `addr`, or `None` when none does or it is the memory of a device.
+    pub(super) fn readable(&self, addr: usize) -> Option<&'a Segment> {
+        let holds = |held: &&Attached| held.segment.contains(addr) && !held.memory.is_device();
+        let attached = || self.attached.iter().find(holds).map(|held| &held.segment);
+        self.own.find(addr).or_else(attached)
     }
 
     /// The [`segment::brk_move`] of the process, which is refused too when it would map
@@ -154,20 +168,26 @@ pub struct Replaced {
     aspace: AddrSpace,
     attached: Vec<Attached>,
     text: Option<Hold>,
+    file: Option<Arc<Chan>>,
 }
 
 impl Replaced {
-    pub(super) fn new(aspace: AddrSpace, attached: Vec<Attached>, text: Option<Hold>) -> Replaced {
-        Replaced { aspace, attached, text }
+    pub(super) fn new(
+        aspace: AddrSpace,
+        attached: Vec<Attached>,
+        text: Option<Hold>,
+        file: Option<Arc<Chan>>,
+    ) -> Replaced {
+        Replaced { aspace, attached, text, file }
     }
 }
 
 /// Free the address space `old`, once what was attached there is unmapped, and then let go of
-/// its text.
+/// its text and close its file, which may sleep.
 pub fn free_replaced(old: Replaced) {
     unmap_all(old.attached, old.aspace);
     aspace_free(old.aspace);
-    drop(old.text);
+    drop((old.text, old.file));
 }
 
 /// Free `child`, the space of a fork that has failed, where [`share`] mapped `attached`.  The

@@ -523,6 +523,21 @@ But a program that sleeps and wakes with the ticks would show no time, or far to
   A buffer that is too small for the message is still an error, where Plan 9 cuts the text.
 - `ps` shows the user and the system time after the pid, as minutes and seconds, and with `-r` the real time before them. Our `ps` has the pid first, as before.
 
+
+## 73. A process keeps the file of its program open, and `text` reads through that
+
+`/proc/<pid>/text` must read as the program that runs. Three ways were weighed:
+
+- **The name.** Costs nothing until it is read, but after a rebuild it is another file, and its names would be wrong without a sign.
+- **A second Chan that isn't open.** Costs a message or two at each exec from a file server, and a removed file can't be opened through it any more.
+- **The Chan that the exec opened.** Costs nothing at the exec, and a removed file can be read for as long as it runs. It holds one open file at its server for each program that runs, and a removed program's blocks
+  are free only when it ends. A child of a fork shares the Chan.
+
+The third. A read goes through the kernel at the reader's own offset, so readers don't disturb each other. For a script it is the interpreter, whose memory it is. The programs of the kernel's own boot have
+no file, as they are loaded from the archive in memory; a read says `process has no text`.
+
+`mem` loads the other space for each copy, rather than map its page by its address: a walk by hand needs a temporary mapping, with its own invalidation, for each of four tables and the page.
+
 ## 80. `kill` prints each command in a subshell
 
 2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),

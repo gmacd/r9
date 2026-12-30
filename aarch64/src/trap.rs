@@ -782,6 +782,11 @@ pub unsafe extern "Rust" fn arch_enter_user_state(handle: usize) {
 /// call — an EL0 mode with interrupts unmasked, since user mode cannot
 /// mask them — so user mode starts with them enabled.
 ///
+/// The kernel stack is reset to the top of its slot, as [`arch_enter_user_args`] resets it, so that
+/// the frame of the program's next entry is at the top, where [`arch_user_registers`] reads it.
+/// The frame that is loaded here is below that by then, and nothing writes the stack before the
+/// `eret`.
+///
 /// # Safety
 /// `frame` must name a readable trap frame for the length of the call.
 #[cfg(not(test))]
@@ -789,6 +794,10 @@ pub unsafe extern "Rust" fn arch_enter_user_state(handle: usize) {
 unsafe extern "C" fn enter_user_frame(_frame: *const TrapFrame) {
     core::arch::naked_asm!(
         "msr DAIFSet, #2",
+        "mov x1, sp",
+        "orr x1, x1, #{in_slot}",
+        "add x1, x1, #1",
+        "mov sp, x1",
         "ldr x1, [x0, #{o_sp_el0}]",
         "msr sp_el0, x1",
         "ldr x1, [x0, #{o_tpidr}]",
@@ -814,6 +823,7 @@ unsafe extern "C" fn enter_user_frame(_frame: *const TrapFrame) {
         "ldr x30, [x0, #{o_x30}]",
         "ldp x0, x1, [x0]",
         "eret",
+        in_slot = const crate::kstack::SLOT_SIZE - 1,
         o_sp_el0 = const core::mem::offset_of!(TrapFrame, sp_el0),
         o_tpidr = const core::mem::offset_of!(TrapFrame, tpidr_el0),
         o_elr = const core::mem::offset_of!(TrapFrame, elr_el1),
@@ -848,6 +858,33 @@ const _: () = assert!(align_of::<TrapFrame>() <= align_of::<port::arch::UserCont
 pub unsafe extern "Rust" fn arch_user_sp(frame: usize) -> usize {
     // SAFETY: as the function's safety comment says.
     unsafe { (*(frame as *const TrapFrame)).sp_el0 as usize }
+}
+
+/// The registers that a debugger sees of `frame`.
+fn registers_of(frame: &TrapFrame) -> port::arch::UserRegisters {
+    let general = frame as *const TrapFrame as *const [u64; 31];
+    let mut registers = [0; 34];
+    // SAFETY: x0 to x30 are the first 31 words of a frame.
+    registers[..31].copy_from_slice(unsafe { &*general });
+    registers[31..].copy_from_slice(&[frame.sp_el0, frame.elr_el1, frame.spsr_el1]);
+    registers
+}
+
+/// Write the user registers in the trap frame at the top of the kernel stack `stack` to
+/// `registers`.
+///
+/// # Safety
+/// The process with the stack has entered the kernel from user mode, and does not run during the
+/// call.  `registers` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_registers(
+    stack: usize,
+    registers: *mut port::arch::UserRegisters,
+) {
+    let frame = crate::kstack::slot_top(stack) - size_of::<TrapFrame>();
+    // SAFETY: as the function's safety comment says: every way to user mode leaves the stack
+    // pointer at the top of the stack, so the frame of the next entry is right below it.
+    unsafe { registers.write(registers_of(&*(frame as *const TrapFrame))) };
 }
 
 /// Copy `frame` whole to `kept`, and change it so that the exception return enters
@@ -990,6 +1027,18 @@ mod tests {
         assert_eq!(end(Owned::NotWritable).as_deref(), Some(refused));
         let no_memory = "fault: out of memory for a write at 0x5000 pc 0x1000";
         assert_eq!(end(Owned::NoMemory).as_deref(), Some(no_memory));
+    }
+
+    /// A debugger sees x0 to x30, then the stack pointer of the program and not the kernel's, and
+    /// where and in what state it was.
+    #[test]
+    fn the_registers_of_a_frame_are_in_order() {
+        let words = numbered();
+        // SAFETY: a frame is words, and any value is one of them.
+        let frame: TrapFrame = unsafe { core::mem::transmute(words) };
+        let registers = registers_of(&frame);
+        assert_eq!(registers[..31], words[..31]);
+        assert_eq!(registers[31..], [frame.sp_el0, frame.elr_el1, frame.spsr_el1]);
     }
 
     /// A frame with a different value in each word.

@@ -773,6 +773,7 @@ fn user_selftest_proc(
     let loaded = port::proc::Loaded {
         aspace,
         text: Some(hold),
+        file: None,
         segments,
         entry: text.base,
         sp: stack.top,
@@ -1057,7 +1058,8 @@ const CROWD_TRIES: usize = 5;
 
 /// The crowd self-test: a program has more processes than there are CPUs compute, sleep, fork,
 /// exec, write memory they share and end, all at once.  Then they use one descriptor group, one
-/// name space, a mounted server and a pipe together.  It ends well only if each did it right.
+/// name space, a mounted server and a pipe together, and last some read all that `/proc` has of
+/// others that fork, exec and end.  It ends well only if each did it right.
 /// Every CPU must have run some of them, and all memory be given back.  Then it prints how many
 /// CPUs did.
 fn crowd_selftest() {

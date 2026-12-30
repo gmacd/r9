@@ -19,17 +19,17 @@ pub fn user_died(reason: DeathReason) -> ! {
     unreachable!("user_died: a dead process was scheduled again");
 }
 
-/// Take the notes, the file-descriptor group, the current directory, the
-/// name-space group and the environment group out of the running process `pid`, in
-/// one hold of the table lock, and drop them after releasing it.  A group's drop
+/// Take the notes, the file-descriptor group, the file of the program, the current
+/// directory, the name-space group and the environment group out of the running process
+/// `pid`, in one hold of the table lock, and drop them after releasing it.  A group's drop
 /// closes its files, a Chan's drop closes its device, and a name-space group's drop
 /// closes the Chans its mounts hold, and any of them may sleep, so the process does
 /// this while it is still running, with interrupts enabled, before [`die`] marks it.
 ///
 /// They drop in that order, the descriptors first.  A process that serves files
 /// holds its end of the connection as a descriptor: once that has closed, a
-/// release of its current directory or of a mount in the tree it serves finds
-/// the connection gone, where it would otherwise wait for an answer from the
+/// release of its program's file, of its current directory or of a mount in the tree it
+/// serves finds the connection gone, where it would otherwise wait for an answer from the
 /// process that is making it.
 ///
 /// What shared memory it has and its text go before all that, since a close may wait.
@@ -38,7 +38,8 @@ pub(super) fn close_files(pid: Pid) {
     let (notes, files) = with_table(|table| {
         let idx = table.slot_of(pid).expect("close_files: process has no slot");
         let proc = &mut table.procs[idx];
-        let files = (proc.fdg.take(), proc.cwd.take(), proc.ns.take(), proc.env.take());
+        let files =
+            (proc.fdg.take(), proc.file.take(), proc.cwd.take(), proc.ns.take(), proc.env.take());
         (proc.notes.take(), files)
     });
     drop(notes);
@@ -55,6 +56,7 @@ pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
     let idx = table.slot_of(pid).expect("die: process has no slot");
     debug_assert!(
         table.procs[idx].fdg.is_none()
+            && table.procs[idx].file.is_none()
             && table.procs[idx].cwd.is_none()
             && table.procs[idx].ns.is_none()
             && table.procs[idx].env.is_none()

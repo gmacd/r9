@@ -170,6 +170,7 @@ unsafe extern "Rust" {
         is_uncached: bool,
     ) -> bool;
     fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: usize) -> bool;
+    fn arch_aspace_copy_out(aspace: usize, addr: usize, dst: *mut u8, len: usize) -> bool;
     fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked;
     fn arch_own_page(addr: usize) -> Owned;
     fn arch_aspace_free(aspace: usize);
@@ -180,6 +181,7 @@ unsafe extern "Rust" {
     fn arch_fork_state_free(handle: usize);
     fn arch_enter_user_state(handle: usize);
     fn arch_user_sp(frame: usize) -> usize;
+    fn arch_user_registers(stack: usize, registers: *mut UserRegisters);
     fn arch_note_enter(frame: usize, kept: *mut UserContext, handler: usize, sp: usize, len: usize);
     fn arch_note_leave(frame: usize, kept: *const UserContext) -> u64;
     fn arch_fp_save(state: *mut FpState);
@@ -487,6 +489,12 @@ unsafe fn arch_aspace_copy_in(aspace: usize, addr: usize, src: *const u8, len: u
 }
 
 #[cfg(test)]
+unsafe fn arch_aspace_copy_out(aspace: usize, addr: usize, dst: *mut u8, len: usize) -> bool {
+    // SAFETY: the caller's slice names these bytes for the length of the call.
+    crate::testspace::read(aspace, addr, unsafe { core::slice::from_raw_parts_mut(dst, len) })
+}
+
+#[cfg(test)]
 unsafe fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked {
     let status = splhi();
     let forked = crate::testspace::fork_pages(from, to, at);
@@ -575,6 +583,13 @@ const TEST_WORDS: usize = 35;
 unsafe fn arch_user_sp(frame: usize) -> usize {
     // SAFETY: the test gave a frame that lives and that nothing else uses.
     unsafe { (*(frame as *const TestFrame)).sp as usize }
+}
+
+/// Registers that tell the stack and their place, by which a test knows them.
+#[cfg(test)]
+unsafe fn arch_user_registers(stack: usize, registers: *mut UserRegisters) {
+    // SAFETY: the caller's array is writable.
+    unsafe { registers.write(core::array::from_fn(|i| (stack << 8 | i) as u64)) };
 }
 
 #[cfg(test)]
@@ -842,6 +857,15 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
     unsafe { arch_aspace_copy_in(aspace.0, addr, src.as_ptr(), src.len()) }
 }
 
+/// Copy what `aspace` has at the user address `addr` into `dst`, or give `false` when the range is
+/// not mapped there.  The space is one that no process runs in meanwhile, on any CPU, and this
+/// leaves loaded what was.  Interrupts are masked for as long as it takes.
+pub fn aspace_copy_out(aspace: AddrSpace, addr: usize, dst: &mut [u8]) -> bool {
+    // SAFETY: the handle came from aspace_make and has not been freed, and the slice names the
+    // bytes this may write for the length of the call.
+    unsafe { arch_aspace_copy_out(aspace.0, addr, dst.as_mut_ptr(), dst.len()) }
+}
+
 /// Map the next pages of `from`, from the address `at` up, in `to` too, which has none
 /// there, but for those of [`aspace_share`].  Those that `from` may write are copied when
 /// either space first writes them, as [`own_page`] says, so each space sees only what it
@@ -963,6 +987,21 @@ pub fn user_sp(frame: usize) -> usize {
     // SAFETY: the machine's trap path gave the handle, whose frame it keeps until it
     // returns to user mode.
     unsafe { arch_user_sp(frame) }
+}
+
+/// The registers a debugger sees of a program: x0 to x30, the stack pointer, the program counter
+/// and the processor's state.
+pub type UserRegisters = [u64; 34];
+
+/// The registers that the program of the process with the kernel stack `stack` had when it last
+/// entered the kernel.  The process has been in user mode since its stack was given or its program
+/// loaded, no CPU has it, and none may run it during the call.
+pub fn user_registers(stack: KStackHandle) -> UserRegisters {
+    let mut registers = [0; _];
+    // SAFETY: the slot came from kstack_alloc and has not been released, the caller says that a
+    // trap frame is at its top, and the array is this function's own.
+    unsafe { arch_user_registers(stack.0, &mut registers) };
+    registers
 }
 
 /// Keep the user context `frame` holds in `kept`, and change it so that the return to

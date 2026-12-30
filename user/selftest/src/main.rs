@@ -42,6 +42,7 @@ mod diskfs;
 mod forks;
 mod harness;
 mod input;
+mod inspect;
 mod interrupt;
 mod menus;
 mod notes;
@@ -262,6 +263,7 @@ extern "C" fn main() {
             ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
             crowd::check();
             shares::check();
+            inspect::stress();
             return;
         }
         _ => {}
@@ -360,6 +362,7 @@ fn check_all() {
     segments::check();
     forks::check();
     texts::check();
+    inspect::check();
     vectors::check();
     check_namespace();
     check_watchdog();

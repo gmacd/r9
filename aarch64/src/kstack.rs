@@ -14,7 +14,7 @@ use port::{
 };
 
 /// A slot is 32 KiB: the 16 KiB guard below, then the 16 KiB stack.
-const SLOT_SIZE: usize = 32 * 1024;
+pub const SLOT_SIZE: usize = 32 * 1024;
 
 /// The stack half of a slot, and so the size of a stack.
 const STACK_SIZE: usize = 16 * 1024;

@@ -33,6 +33,7 @@ The rules:
 | `session` | `fid` |
 | `srv` | `chan` |
 | `fd`, `ns` | the same lock of a new copy, which nobody else has yet |
+| `procs` | in the read of another process's memory: `as_roots` |
 | `as_roots` | `page_alloc` |
 | `kernel_pagetable` | `page_alloc` |
 | `rp1` | `gic`; `cons`, when it prints |
@@ -58,7 +59,7 @@ Sleeping locks inside each other:
 
 | Lock | Guards | IRQ | Longest hold |
 |---|---|---|---|
-| `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack |
+| `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack; a copy of 4 KiB out of another space, with two changes of the root table |
 | `texts` | the table of shared texts | no | a walk; leaf |
 | `input` | the console's line and its echo | yes | one byte or character; leaf |
 | `cons` | the UART's output | yes | one print, at the speed of the line |
@@ -66,7 +67,7 @@ Sleeping locks inside each other:
 | `srv`, `segments`, `mnt` | tables of names | no | a walk |
 | `session`, `fid` | tags and clunks of a 9P session | no | a walk of the tags |
 | `pipe` | one pipe's state and rings | no | a copy of 8 KiB or less; leaf |
-| `fd`, `ns` | a descriptor group, a mount table | no | a copy of the table |
+| `fd`, `ns` | a descriptor group, a mount table | no | a copy of the table, or a reference to each Chan in it |
 | `chan` | a Chan's state | no | a few fields; leaf |
 | `watchdog` | the countdown and its registers | no | a few registers |
 | `virtio-blk`, `sd events` | what a disk has said | yes | a walk of the slots; leaves |
@@ -158,6 +159,18 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 Two CPUs that write to one device: a lock, or the switch of a process, is enough to have the writes arrive in
 order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that takes `write32_and_wait`.
 
+## Reads of another process
+
+`regs` and `mem` of `/proc` read a process that may have run on any CPU a moment before (`proc/inspect.rs`).
+
+- **Still** means asleep, and `cpu` is `None`. Both are read in the hold in which the copy is made. A CPU clears `cpu` in `leave`, after it has
+  switched away and unloaded the space, so then the registers are in memory and no CPU can walk the space. It takes the same lock to be woken, picked, or ended.
+- The frame of the last entry from user mode is at the top of the kernel stack, since every way to user mode leaves the stack pointer there: the trap's return, an exec, and the child of a fork, which left it deeper
+  before. `has_registers` says that there is one. It is set in the hold of `before_user`, after which the process can't sleep before it was in user mode, and cleared in the hold of an exec that changes the program.
+- The space: only its own process changes the entries, and that sleeps outside of any change. So nobody else writes the tables or frees a page of it during the copy.
+  An `attach` lists the segment before it maps it, and one that ends unmaps what is still listed, so an address in a segment may have no page. The walk finds that out, and the read fails.
+- The reader's own space is loaded again before interrupts come on, so the scheduler finds loaded what it left. Each of the two changes flushes this CPU's TLB, as at a switch.
+
 ## Two holds, where the second acts on what the first saw
 
 | Where | Why it is right |
@@ -167,6 +180,9 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 | `create`: a file is looked for and then made | when another made it since, that one is opened |
 | `remove` with a mount on the file | a bind that comes in between is not held off. It says so, as in Plan 9 |
 | `/proc`: a pid is looked up at each read and write | pids are not used again, so it is that process or none |
+| `mem` of `/proc`: each page is a hold of its own | each looks again whether the process is still, and where its segments are. What was read before is given |
+| `segment` of `/proc`: the segments, then the holders of the text | the first hold gives a hold on the text. The number is of a moment later |
+| `text` of `/proc`: a reference to the file, then the read | the reference keeps it open. If the process ends meanwhile, the reader closes it, with no lock held |
 | `#s`, `#g`: made in one hold, filled in the next | the number is not used again, and the second looks for it |
 | segments of a process | only the process itself changes them |
 | a write at the Chan's own offset: the range is taken, then given back if the write is short | **wrong**, and older than M8: another may have written the next range, and the write after that goes over it. S-24 |

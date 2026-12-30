@@ -806,6 +806,7 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
         let loaded = Loaded {
             aspace: aspace(),
             text: None,
+            file: None,
             segments,
             entry: 0,
             sp: 0,
@@ -850,6 +851,7 @@ fn an_exec_lets_go_of_shared_memory() {
     let loaded = Loaded {
         aspace,
         text: None,
+        file: None,
         segments,
         entry: 0,
         sp: 0,

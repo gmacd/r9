@@ -45,14 +45,15 @@ const ALLOWED: [Allowance; 3] = [
 /// The hand-written functions that set the stack pointer in ways of their own,
 /// of which only the constants are counted: the vector table, which looks for an
 /// overflow with arithmetic on the stack pointer, the two stages of the boot, the
-/// entry to the first kernel stack, the context switch, and the entry to user mode.
-const HAND_WRITTEN: [&str; 6] = [
+/// entry to the first kernel stack, the context switch, and the two entries to user mode.
+const HAND_WRITTEN: [&str; 7] = [
     "first_core",
     "higher_half",
     "aarch64::trap::entry::exception_vectors",
     "aarch64::kstack::enter",
     "aarch64::swtch::swtch",
     "arch_enter_user_args",
+    "aarch64::trap::enter_user_frame",
 ];
 
 /// Fail, naming each function and its frame, when a function of the aarch64

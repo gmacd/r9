@@ -115,6 +115,7 @@ scripts: shrunk fork ok
 scripts: stat ok
 scripts: seek ok
 segments: ok
+inspect: ok
 vectors: ok
 hello from bind
 unmount:  /bin: bad path

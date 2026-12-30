@@ -374,7 +374,8 @@ enum Next {
 /// handle to what the return to user mode restores.  Every way to user mode calls this
 /// with interrupts masked, and keeps them masked until user mode is entered.  One that
 /// restores no frame gives `None`, and the handler is called at the next that does.
-/// From here on, time is the program's.
+/// From here on, time is the program's, and what is at the top of the kernel stack when the
+/// process next sleeps is its registers.
 /// The caller holds no lock, and nothing on its stack that must be released, as
 /// [`user_died`] says.
 pub fn before_user(frame: Option<usize>) {
@@ -388,11 +389,13 @@ pub fn before_user(frame: Option<usize>) {
         if let Some(note) = proc.notes.as_mut().and_then(|notes| notes.fatal.take()) {
             return Next::End(note.reason());
         }
-        match proc.notes.as_mut().filter(|notes| notes.is_due()) {
-            Some(notes) if notes.handler == 0 => Next::End(notes.take().reason()),
+        let next = match proc.notes.as_mut().filter(|notes| notes.is_due()) {
+            Some(notes) if notes.handler == 0 => return Next::End(notes.take().reason()),
             Some(notes) if frame.is_some() => Next::Handle(notes.handler, notes.take()),
             _ => Next::Go,
-        }
+        };
+        proc.has_registers = true;
+        next
     });
     match (next, frame) {
         (Next::End(reason), _) => user_died(reason),

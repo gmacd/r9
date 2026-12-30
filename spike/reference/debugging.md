@@ -294,6 +294,21 @@ of the context that the note interrupted, which the kernel keeps. Both chains to
 | `/proc/crash` (in the root) | the last 8 crashes | `clear` |
 | `/proc/broken` (in the root) | how many Broken processes are kept at most | a number, 0 to 8 |
 
+What the table leaves open, settled for T5 (proc(3) and dup(3) in the manuals, and our own code):
+
+- **Offsets.** `mem` takes the offset as the address. A read ends early at the end of the segment, and at a page that can't be read any more because the process went on; when that is so at
+  the first byte it fails. An address in no segment gives `bad address`, and so does the memory of a device, whose reads may change it and are slow. The other files are made
+  anew at each read, and give what is at the offset. So a line may be cut in two when the process changes between two reads; one read with room for all has one state, but for `mem`.
+- **`segment`.** The type (`Text`, `Data`, `Bss`, `Stack`, `Shared`), 6 wide; `R` or a blank; start and end, 16 hex digits each; the count, 4 wide; a space between
+  each and the next. The program's own come first and then the attached. Text and shared memory have a count of the holders: for text the processes that run it and loads
+  under way, for shared memory the processes and the open files that keep it. All else is the process's own and has 1, also when pages are still to be copied after a fork. An empty `Bss` is listed.
+- **`fd`.** The name of the current directory; then for each descriptor its number, `r`, `w` or `rw`, the letter of the device, the number of the tree in it, the qid as `(path version type)` with path and type in hex, the
+  I/O unit, the offset and the name. The I/O unit is 8192 for all, as no call of ours moves more. A process that is ending, or one of the kernel, has an empty file.
+- **`text`.** The file that the last exec opened, kept open for as long as a process runs it. For a script that is the interpreter, whose names go with the memory. A file that was
+  removed or replaced meanwhile is still the one that runs; one that was written in place shows the new bytes. It costs no message at an exec, but one descriptor of its server for each program that runs. It is closed
+  where the current directory is, after the descriptors. The programs that the kernel starts at boot come from its archive and have none: `process has no text`.
+- **`regs`.** pstate is SPSR_EL1 of the frame, sp is SP_EL0. The registers are as at the entry to the kernel: in a call x0 to x5 and x8 are its arguments and number.
+
 The read of `ctl` is ours. 9front gives the pid there, so ours begins with it, and a program that wants the number still finds it. Plan 9's debugger learns the
 reason from `note` instead, and must take the note away; with ours a breakpoint is no note, and nothing need be taken. A record of `/proc/crash`, with a blank line after each:
 
@@ -344,7 +359,8 @@ Stopped, and a `start` from the shell frees it.
 
 1. **Registers and memory are read only from a process that is Stopped, Broken or Sleeping, and that no CPU has** (`cpu` is `None`). Else
    the read fails with `process is running`. Its frame is then at the top of its kernel stack, and no CPU has its space loaded.
-   A process that has never been in user mode has no frame, and fails too.
+   A process that has never been in user mode has no frame, and fails too, with `process has no registers`. **Corrected** (T5): for the child
+   of a fork the frame was not at the top, since its way to user mode left the kernel stack as deep as it was. It now starts at the top, as after an exec.
 2. **Each page is copied in one hold of `procs`**, into or from a buffer of the kernel, at most 4 KiB. The copy to the caller comes after the
    hold. So the process can neither run, nor end and lose its pages, during a copy. There is no count to give back, and no pin. The
    order `procs`, `as_roots`, `page_alloc` goes from left to right, but `as_roots` inside `procs` is new, and belongs in the audit.

@@ -19,8 +19,10 @@
 //! [`arch_aspace_share`] map it.
 //!
 //! Only the process whose space it is changes the entries, or the scheduler once that has
-//! ended, with interrupts masked.  Only a space that has a page can add another to its count,
-//! so a page that no other has stays so until its own process forks.
+//! ended, with interrupts masked.  Others read a space through [`arch_aspace_copy_out`], with the
+//! process table locked and its process asleep, so that it does not change meanwhile.  Only a
+//! space that has a page can add another to its count, so a page that no other has stays so
+//! until its own process forks.
 //!
 //! A user root table is reachable only while it is loaded into TTBR0: the
 //! tables below it are walked recursively through its own recursive entry,
@@ -538,6 +540,43 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
     copied
 }
 
+/// Copy `len` bytes at the user address `addr` of the space to `dst`, or give `false` when the
+/// range is not mapped there.  They are read through the user mapping, so the space is loaded for
+/// that, and then what was loaded before is again.  Interrupts are masked for as long as it takes,
+/// and the caller sees to it that nobody changes the space meanwhile.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_copy_out(
+    aspace: usize,
+    addr: usize,
+    dst: *mut u8,
+    len: usize,
+) -> bool {
+    let Some(root_pa) = slot_of(aspace).and_then(|idx| AS_ROOTS.with(|roots| roots[idx])) else {
+        return false;
+    };
+    let end = addr.checked_add(len);
+    if addr < port::segment::UZERO || end.is_none_or(|end| end > port::segment::USTKTOP) {
+        return false;
+    }
+
+    let status = port::arch::splhi();
+    let before = LOADED_USER_ROOTS[cpu_id()].load(Ordering::Relaxed);
+    load_root(root_pa);
+    let mut offset = 0;
+    while offset < len && user_leaf_entry(addr + offset).is_some() {
+        let from = addr + offset;
+        let chunk = (PAGE_SIZE_4K - from % PAGE_SIZE_4K).min(len - offset);
+        // SAFETY: the leaf found above maps the page of `from` in the loaded space, and every
+        // user page is readable.  Interrupts are masked and nobody changes the space, so it stays
+        // mapped, and the caller's `dst` has room for `len` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(from as *const u8, dst.add(offset), chunk) };
+        offset += chunk;
+    }
+    change_root(&Ttbr0, &LOADED_USER_ROOTS, before);
+    port::arch::splx(status);
+    offset >= len
+}
+
 /// The most pages one call of [`arch_aspace_fork_pages`] shares.  With [`FORK_ENTRIES`] it
 /// bounds the call's time with interrupts masked: for each page a count, two entries and a TLB
 /// invalidation, and at most the tables above it to make, the entries looked at, and
@@ -687,12 +726,37 @@ fn selftest_unmap(space: AddrSpace, va: usize) {
     assert!(old != 0 && new == 0, "fork: self-test failed: {new} in a new page, {old} in the old");
 }
 
+/// Check that the first page of `space`, at `va`, and the start of the next can be read while no
+/// space is loaded and while another is, which has nothing there and is loaded still after that,
+/// and that a range that isn't all mapped can't.
+fn selftest_copy_out(space: AddrSpace, va: usize) {
+    let other = aspace_make().expect("fork: self-test failed: no address space");
+    let mut bytes = [0; 16];
+    let status = port::arch::splhi();
+    let is_loaded = |root| LOADED_USER_ROOTS[cpu_id()].load(Ordering::Relaxed) == root;
+    port::arch::aspace_kernel();
+    let at = va + PAGE_SIZE_4K - bytes.len() + 1;
+    let is_read = port::arch::aspace_copy_out(space, at, &mut bytes);
+    assert!(is_read && bytes[15] == 1, "fork: self-test failed: {bytes:?} read");
+    assert!(is_loaded(NO_USER_ROOT), "fork: self-test failed: a read left a space loaded");
+
+    port::arch::aspace_switch(other);
+    let root = LOADED_USER_ROOTS[cpu_id()].load(Ordering::Relaxed);
+    let is_read = port::arch::aspace_copy_out(space, va, &mut bytes);
+    assert!(is_read && bytes[0] == 1, "fork: self-test failed: {bytes:?} read");
+    assert!(is_loaded(root), "fork: self-test failed: a read left another space loaded");
+    let is_read = port::arch::aspace_copy_out(other, va, &mut bytes);
+    assert!(!is_read, "fork: self-test failed: a page was read that is not there");
+    port::arch::splx(status);
+    aspace_free(other);
+}
+
 /// The self-test of the pages that forks leave in several spaces.  Two forks fail part way:
 /// one at a page that is in as many spaces as can be counted, and one at a page that the
 /// child has mapped already.  Each time the parent then takes every page over, which it can
 /// only when the fork gave back all it counted.  After a fork that does not fail, the first
 /// to write a page gets a copy and the last takes the page over.  Then a page is
-/// [replaced](selftest_unmap).  At the end all memory is back.  Then it prints
+/// [read](selftest_copy_out) from outside, and [replaced](selftest_unmap).  At the end all memory is back.  Then it prints
 /// `fork: self-test ok`.
 ///
 /// A handful of pages is all it needs, whatever memory the machine has.
@@ -751,6 +815,7 @@ pub fn selftest() {
     aspace_free(child);
     selftest_write(parent, 0, 1);
     taken_over("a child ended");
+    selftest_copy_out(parent, BASE);
     selftest_unmap(parent, BASE);
     aspace_free(parent);
 

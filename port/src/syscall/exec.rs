@@ -240,7 +240,8 @@ fn load_exec<'a>(
         args.push(arg);
         rest = after;
     }
-    crate::proc::load_image(file, file.edition.filter(|_| shares), &args)
+    let loaded = crate::proc::load_image(file, file.edition.filter(|_| shares), &args)?;
+    Ok(crate::proc::Loaded { file: Some(Arc::clone(&file.chan)), ..loaded })
 }
 
 /// The length of argument `i` in the copied pair bytes: the second u64 of
