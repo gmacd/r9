@@ -104,6 +104,11 @@ uniq: ok
 basename: ok
 pwd: ok
 lc: ok
+tail and tr: ok
+du: ok
+xd, strings and sum: ok
+dd: ok
+comm, join and split: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok

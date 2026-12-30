@@ -1,9 +1,10 @@
 # Everyday tools: what the manual pages say
 
 For M19. From section 1 of the Plan 9 4th edition manual, fetched from `9p.io/magic/man2html/1/<name>` on 2026-12-30, and from the same
-pages of 9front, `sys/man/1/<name>` in the clone that PROCESS.md names, all paraphrased. Where they differ it is said. Where both are silent, the ruling
+pages of 9front, `sys/man/1/<name>` in the clone that PROCESS.md names, all paraphrased. Where they differ Plan 9's page counts, and it is said. Where both are silent, the ruling
 is r9's and is marked **r9**. For a few facts that no page gives, such as a column's width, 9front's `tail.c`, `tr.c`, `du.c`, `xd.c`, `strings.c`, `sum.c`,
 `dd.c`, `comm.c`, `join.c` and `split.c` in `sys/src/cmd` were read on the same day, before anything was written. They are marked **9f**. No code is taken from them.
+Plan 9's own files of these names were compared with them afterwards.
 
 An error is printed and is the exit status as for r9's other commands.
 
@@ -54,12 +55,12 @@ have padded with blanks and not zeros. A format is a size, `1 b`, `2 w`, `4 l` o
 
 - `-c` as `1x`, with ASCII characters and C's escapes where possible. `-R` the same with runes. `-a` and a style: that of the addresses.
 - `-u` writes after each group. `-r` prints a run of equal groups as the first and a line `*`.
-- `-s`: 9front has little-endian units. Plan 9 reverses the bytes in each group of 4. **r9** as 9front: for `4` they are the same.
+- `-s` reverses the bytes in each group of 4 before anything is printed. In 9front it has little-endian units instead, which is the same for `4`, and better for `2` and `8`.
 - **9f** The address has 7 places, and a space after it. A unit has a space before it and zeros up to the width of its largest value; a character has 3
   places. The escapes are `\t \r \n \b`. A last group that is short is filled with zeros to a whole unit. At the end is a line with the length. With several files
   each has its name before it.
-- **r9** `-R` has the rune in the place of its first byte and blanks in the others. A rune that two groups share is shown as bytes. There is no
-  space after the last address. Size or style may be missing, and is 4 or `x`.
+- **r9** `-R` has the rune in the place of its first byte and blanks in the others, also where these are in the next group. With `-s` a last group of 4 that is short is
+  filled with zeros first, and all of it is printed. There is no space after the last address. Size or style may be missing, and is 4 or `x`.
 
 ## strings
 
@@ -90,7 +91,7 @@ U+FFFF in Plan 9's page, all in 9front's). Prints the offset in decimal and the 
   with blanks; `unblock` takes the blanks off again and adds a newline; without `cbs` they do nothing. `sync` fills each input block. `noerror` goes on after an error.
 - A number may end with `k`, `b` (512) or, in 9front, `m`, and `x` multiplies.
 - **9f** The summary is `2+1 records in`, `records out`, and `truncated records` if `block` cut any, on descriptor 2.
-- **r9** `ascii`, `ebcdic` and `ibm` are refused (decision 81). `-count 0` copies nothing. A read that failed with `noerror` is an empty block, or one of zeros with
+- **r9** A block of a file is read whole, by as many reads as it takes; a pipe or the console gives what one read has. `ascii`, `ebcdic` and `ibm` are refused (decision 81). `-count 0` copies nothing. A read that failed with `noerror` is an empty block, or one of zeros with
   `sync`, and the input goes on behind it. A last line or block that is short is finished as the others.
 
 ## comm

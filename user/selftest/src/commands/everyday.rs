@@ -1,0 +1,192 @@
+//! The checks of the commands of the `tools` crate, which is tested on the host: what they do with
+//! files, descriptors and errors.
+
+use super::tools::{ends_with, pipe, start};
+use super::*;
+
+/// Run every check.
+pub fn check() {
+    check_tail();
+    check_du();
+    check_dumps();
+    check_dd();
+    check_pairs();
+}
+
+/// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
+#[track_caller]
+fn makes(name: &str, args: &[&str], input: &[u8], output: &str) {
+    capture(&format!("/boot/bin/{name}"), args, input).expect_ok(output);
+}
+
+/// `tail` of short and long files, of a pipe and of the rest of a file, and with `-f`; and `tr`.
+fn check_tail() {
+    enter("/tmp/tail");
+    let line = |n: usize| format!("{n:07}\n");
+    let many: String = (0..30_000).map(line).collect();
+    make_file("many", many.as_bytes(), 0o644);
+    make_file("few", b"a\nb\nc", 0o644);
+    prints("tail", &["many"], &many[many.len() - 80..]);
+    prints("tail", &["-9000", "many"], &many[many.len() - 72_000..]);
+    prints("tail", &["-c", "5", "many"], "9999\n");
+    prints("tail", &["+29999", "many"], &many[many.len() - 16..]);
+    prints("tail", &["-2r", "many"], &(line(29_999) + &line(29_998)));
+    prints("tail", &["-r", "few"], "c\nb\na\n");
+    makes("tail", &["-1"], b"x\ny\n", "y\n");
+    fails("tail", &["none"], &[("none", NOT_FOUND)]);
+    misused("tail", "[+-number[lbc][rf]] [-fr] [-n lines] [-c bytes] [file]", &[&["-x"]]);
+
+    let few = File::open("few", libr9::OREAD).unwrap_or_else(|err| libr9::fail("few", err));
+    expect(few.seek(2, libr9::SEEK_SET) == Ok(2), "a seek failed");
+    let (out, theirs) = pipe();
+    let rest = start("tail", &["-9"], [Some(&few), Some(&theirs)], &[&out]);
+    drop(theirs);
+    ends_with(rest, "");
+    expect(takes(&out, b"b\nc"), "tail did not start where its input was");
+
+    let (out, theirs) = pipe();
+    let follower = start("tail", &["-1f", "few"], [None, Some(&theirs)], &[&out]);
+    drop(theirs);
+    expect(takes(&out, b"c"), "tail -f did not print the end");
+    let more = File::append("few", 0o644).and_then(|file| file.write(b"d\n"));
+    more.unwrap_or_else(|err| libr9::fail("few", err));
+    expect(takes(&out, b"d\n"), "tail -f did not print what was added");
+    make_file("few", b"e", 0o644);
+    expect(takes(&out, b"e"), "tail -f did not start again");
+    let killed = File::open(&format!("/proc/{follower}/ctl"), libr9::OWRITE);
+    let killed = killed.and_then(|file| file.write(b"kill"));
+    killed.unwrap_or_else(|err| libr9::fail("kill", err));
+    ends_with(follower, "killed");
+
+    makes("tr", &["a-c", "A-C"], "abcdé\u{ff}".as_bytes(), "ABCdé\u{ff}");
+    makes("tr", &["-cs", "a-z", "\n"], b"two, words", "two\nwords");
+    misused("tr", "[-cds] [string1 [string2]]", &[&[], &["a"]]);
+    leave("/tmp/tail");
+    libr9::println!("tail and tr: ok");
+}
+
+/// Whether the next that `file` gives is `text`.
+fn takes(file: &File, text: &[u8]) -> bool {
+    let mut got = [0; 16];
+    let mut len = 0;
+    while len < text.len() {
+        match file.read(&mut got[len..text.len()]) {
+            Ok(0) | Err(_) => return false,
+            Ok(more) => len += more,
+        }
+    }
+    got[..len] == *text
+}
+
+/// `du` of files, of directories, of one that is bound into itself, and of none.
+fn check_du() {
+    enter("/tmp/du");
+    make_dir("d");
+    make_dir("d/e");
+    make_file("d/a", &[0; 1025], 0o644);
+    make_file("d/e/b", b"b", 0o644);
+    set_time("d/a", 77);
+    prints("du", &[], "1\t./d/e\n3\t./d\n3\t.\n");
+    prints("du", &["d", "d/a"], "1\td/e\n3\td\n2\td/a\n");
+    prints("du", &["-s", "d/"], "3\td/\n");
+    prints("du", &["-n", "d/e"], "1\td/e/b\n1\td/e\n");
+    prints("du", &["-t", "d/a"], "77\td/a\n");
+    let all = capture("/boot/bin/du", &["-a", "d"], b"").output;
+    let has = |line| all.lines().any(|other| other == line);
+    expect(has("2\td/a") && has("1\td/e/b") && all.lines().count() == 4, "du -a left a file out");
+    let bound = libr9::path_bind("/tmp/du", "/tmp/du/d/e", libr9::MAFTER);
+    bound.unwrap_or_else(|err| libr9::fail("bind", err));
+    let looped = capture("/boot/bin/du", &["-s", "/tmp/du"], b"");
+    expect(looped.status.is_empty() && looped.errors.is_empty(), "du did not end in a loop");
+    unbind("/tmp/du/d/e");
+    fails("du", &["none"], &[("none", NOT_FOUND)]);
+    capture("/boot/bin/du", &["-f", "none", "d/e/b"], b"").expect_error(
+        "1\td/e/b\n",
+        "",
+        NOT_FOUND,
+    );
+    misused("du", "[-aefhnqstu] [-b size] [-p prefix] [file ...]", &[&["-z"], &["-b", "x"]]);
+    leave("/tmp/du");
+    libr9::println!("du: ok");
+}
+
+/// `xd`, `strings` and `sum` of one file and of several.
+fn check_dumps() {
+    enter("/tmp/xd");
+    make_file("a", b"one two three\n\0\0\0", 0o644);
+    make_file("b", b"", 0o644);
+    let a = "0000000  6f6e6520 74776f20 74687265 650a0000\n0000010  00000000\n0000011\n";
+    prints("xd", &["a"], a);
+    prints("xd", &["b", "a"], &format!("b\n0000000\na\n{a}"));
+    makes("xd", &["-u", "-c"], b"\n", "0000000  \\n\n0000001\n");
+    prints("strings", &["a"], "       0: one two three\n");
+    prints("strings", &["-m", "14", "a", "b"], "a:\nb:\n");
+    makes("strings", &["-m1"], b"\0x", "       1: x\n");
+    prints("sum", &["-r", "a", "b"], "02509     1 a\n00000     0 b\n");
+    makes("sum", &["-5"], b"abc", "00294     1\n");
+    let missing = [("none", NOT_FOUND)];
+    for name in ["xd", "strings", "sum"] {
+        fails(name, &["none"], &missing);
+    }
+    misused("strings", "[-m min] [file ...]", &[&["-m", "0"], &["-x"]]);
+    misused("sum", "[-5r] [file ...]", &[&["-x"]]);
+    leave("/tmp/xd");
+    libr9::println!("xd, strings and sum: ok");
+}
+
+/// `dd` with a block that takes several reads, into the middle of a file, and with its counts.
+fn check_dd() {
+    enter("/tmp/dd");
+    let data: Vec<u8> = (0..50_000u32).map(|n| (n % 251) as u8).collect();
+    make_file("a", &data, 0o644);
+    let dd = |line: &str, input: &[u8]| {
+        let args: Vec<&str> = line.split_ascii_whitespace().collect();
+        capture("/boot/bin/dd", &args, input)
+    };
+    dd("-if a -of b -bs 20k", b"").expect_error("", "2+1 records in\n2+1 records out\n", "");
+    expect(read_file("b") == data, "dd changed the data");
+    dd("-if a -of b -bs 10 -iseek 5 -skip 1 -oseek 2 -count 3 -trunc 0 -quiet 1", b"")
+        .expect_ok("");
+    let mut changed = data.clone();
+    changed[20..50].copy_from_slice(&data[60..90]);
+    expect(read_file("b") == changed, "dd copied to or from the wrong place");
+    dd("-if a -of b -bs 1k -count 1 -quiet 1", b"").expect_ok("");
+    expect(read_file("b") == data[..1024], "dd did not empty the file");
+    dd("-conv ucase", b"abc").expect_error("ABC", "0+1 records in\n0+1 records out\n", "");
+    let cut = "0+1 records in\n1+0 records out\n1 truncated records\n";
+    dd("-obs 4 -cbs 4 -conv block", b"abcde\n").expect_error("abcd", cut, "");
+    dd("-if none", b"").expect_error("", "dd: none: file does not exist\n", NOT_FOUND);
+    dd("-conv ibm", b"").expect_error("", "dd: ibm: no EBCDIC here\n", "no EBCDIC here");
+    leave("/tmp/dd");
+    libr9::println!("dd: ok");
+}
+
+/// `comm` and `join` of a file and standard input, and the files that `split` makes.
+fn check_pairs() {
+    enter("/tmp/pairs");
+    make_file("a", b"a 1\nb 2\nd 3\n", 0o644);
+    makes("comm", &["a", "-"], b"a 1\nc 2\n", "\t\ta 1\nb 2\n\tc 2\nd 3\n");
+    makes("comm", &["-3", "-", "a"], b"a 1\nb 2\n", "\td 3\n");
+    makes("join", &["-a", "1", "a", "-"], b"b x\nc y\nd z\n", "a 1\nb 2 x\nd 3 z\n");
+    for name in ["comm", "join"] {
+        fails(name, &["a", "none"], &[("none", NOT_FOUND)]);
+    }
+    misused("comm", "[-123] file1 file2", &[&["a"], &["-4", "a", "a"], &["a", "a", "a"]]);
+
+    works("split", &["-n", "2", "a"]);
+    expect_file("xaa", b"a 1\nb 2\n", 0o666);
+    expect_file("xab", b"d 3\n", 0o666);
+    expect(is_gone("xac"), "split made a file too many");
+    makes("split", &["-n1", "-f", "y"], b"1\n2", "");
+    expect(read_file("yaa") == b"1\n" && read_file("yab") == b"2", "split changed the end");
+    let parts = b"top\n#one 1\nx\n#two 2\ny";
+    makes("split", &["-e", "^#([a-z]*)", "-s", ".c", "-x", "-f", "z"], parts, "");
+    expect(read_file("zaa") == b"top\n", "split lost what is before the first match");
+    expect(read_file("one.c") == b"x\n" && read_file("two.c") == b"y\n", "split by a match");
+    let rest = capture("/boot/bin/split", &["-n1", "-f", "w"], &b"\n".repeat(678));
+    rest.expect_error("", "split: the last piece: has all the rest\n", "has all the rest");
+    expect(read_file("wzz") == b"\n\n\n", "split lost the rest");
+    fails("split", &["-e", "("], &[("(", "unmatched (")]);
+    leave("/tmp/pairs");
+    libr9::println!("comm, join and split: ok");
+}

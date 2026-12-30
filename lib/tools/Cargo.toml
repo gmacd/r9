@@ -1,0 +1,12 @@
+[package]
+name = "tools"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cformat = { path = "../cformat" }
+command = { path = "../command" }
+regexp = { path = "../regexp" }
+
+[dev-dependencies]
+ninep = { path = "../ninep" }

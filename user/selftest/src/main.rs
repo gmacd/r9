@@ -172,22 +172,26 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 44] = [
+const BOOT_PROGRAMS: [&str; 54] = [
     "acme",
     "basename",
     "bind",
     "cat",
     "chello",
     "cmp",
+    "comm",
     "cp",
     "date",
+    "dd",
     "diskfs",
+    "du",
     "echo",
     "ed",
     "fbflip",
     "fbtext",
     "grep",
     "init",
+    "join",
     "kill",
     "ls",
     "mc",
@@ -207,16 +211,22 @@ const BOOT_PROGRAMS: [&str; 44] = [
     "selftest",
     "sleep",
     "sort",
+    "split",
+    "strings",
+    "sum",
+    "tail",
     "tee",
     "test",
     "tone",
     "touch",
+    "tr",
     "uniq",
     "unmount",
     "usbd",
     "wc",
     "window",
     "wsys",
+    "xd",
 ];
 
 /// The most records of the union of `/boot/bin` and `/dev`.

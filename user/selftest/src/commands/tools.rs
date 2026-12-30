@@ -20,7 +20,12 @@ pub fn check() {
 /// Start the program `name` on `args`, with `input` and `output` as its descriptors 0 and 1
 /// where there is one, and without the descriptors `ours`.
 #[track_caller]
-fn start(name: &str, args: &[&str], [input, output]: [Option<&File>; 2], ours: &[&File]) -> u64 {
+pub(super) fn start(
+    name: &str,
+    args: &[&str],
+    [input, output]: [Option<&File>; 2],
+    ours: &[&File],
+) -> u64 {
     let forked = libr9::fork(libr9::RFPROC | libr9::RFFDG);
     if let Ok(Forked::Child) = forked {
         for (fd, file) in (0..).zip([input, output]) {
@@ -40,7 +45,7 @@ fn start(name: &str, args: &[&str], [input, output]: [Option<&File>; 2], ours: &
 
 /// Expect the child `pid` to end with `status`.
 #[track_caller]
-fn ends_with(pid: u64, status: &str) {
+pub(super) fn ends_with(pid: u64, status: &str) {
     let ended = libr9::wait().unwrap_or_else(|err| libr9::fail("wait", err));
     if ended.status != status {
         libr9::eprintln!("status {:?}", ended.status);
@@ -64,7 +69,7 @@ fn interrupt_asleep(pid: u64, name: &str) {
     sent.unwrap_or_else(|err| libr9::fail(&path, err));
 }
 
-fn pipe() -> (File, File) {
+pub(super) fn pipe() -> (File, File) {
     File::pipe().unwrap_or_else(|err| libr9::fail("pipe", err))
 }
 

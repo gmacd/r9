@@ -2,6 +2,7 @@
 //! leaves nothing there, and prints a line when its command is well.  [`check_in`] has them
 //! work in another directory.
 
+mod everyday;
 mod tools;
 
 use alloc::{format, string::String, vec::Vec};
@@ -51,6 +52,7 @@ pub fn check() {
     check_sed();
     check_ed();
     tools::check();
+    everyday::check();
 }
 
 /// The counts and their columns, the total, and the errors that `wc` carries on

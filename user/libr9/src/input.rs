@@ -1,8 +1,10 @@
 //! Buffered input.
 
+use alloc::vec::Vec;
+
 use command::InputBuffer;
 
-use crate::{Error, File, OREAD, report};
+use crate::{ERR_NOMEM, Error, File, OREAD, report};
 
 /// A file read by lines or by blocks.
 ///
@@ -30,12 +32,27 @@ impl Input {
         Input::new(File::stdin())
     }
 
+    /// The input the file at `path` gives, or descriptor 0 when that is `-`.
+    pub fn open_or_stdin(path: &str) -> Result<Input, Error> {
+        if path == "-" { Ok(Input::stdin()) } else { Input::open(path) }
+    }
+
     /// The next line without its newline, or `None` at the end.  A line may have
     /// any length.  A last line that has no newline is returned like any other, so
     /// lines do not say how many bytes the file has: counting and exact copying use
     /// [`block`](Input::block).
     pub fn line(&mut self) -> Result<Option<&[u8]>, Error> {
         self.buffer.line(|buf| self.file.read(buf))
+    }
+
+    /// Read the next [`line`](Input::line) into `line`, which keeps it while the next one is read,
+    /// and say whether there was one.
+    pub fn line_into(&mut self, line: &mut Vec<u8>) -> Result<bool, Error> {
+        line.clear();
+        let Some(next) = self.line()? else { return Ok(false) };
+        line.try_reserve(next.len()).map_err(|_| ERR_NOMEM)?;
+        line.extend_from_slice(next);
+        Ok(true)
     }
 
     /// The next bytes, as many as there are at once, or `None` at the end.  Every
