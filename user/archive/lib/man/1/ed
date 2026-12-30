@@ -1,0 +1,121 @@
+.TH ED 1
+.SH NAME
+ed \- edit a file by lines
+.SH SYNOPSIS
+.B ed
+[
+.B -
+] [
+.B -o
+] [
+.I file
+]
+.SH DESCRIPTION
+.I Ed
+changes a copy of the file with commands from its standard input, and writes it back when told to.
+With
+.B -
+it prints no counts of bytes, and with
+.B -o
+all that it prints is on descriptor 2.
+.PP
+A command is a letter, with the lines before it that it is for, and an argument after it.
+Most take one line or two with a comma, and without any it is the current line, called dot.
+.TF ".,.+1 j"
+.TP
+.L "a  i  c"
+Add lines after dot, before it, or in place of the lines, until a line with only
+.LR . .
+.TP
+.B d
+Delete lines.
+.TP
+.BI s/ re / text /
+Replace what matches first in each line.
+A number after the
+.B s
+is for a later match, and
+.B g
+at the end for all.
+.TP
+.BI g/ re / commands
+Do the commands on each line that matches, or with
+.B v
+on each that doesn't.
+.TP
+.BI m " line"
+Move lines after that line, or copy them with
+.BR t .
+.TP
+.B j
+Join lines, dot and the next if none are given.
+.TP
+.BI k x
+Mark a line as
+.BI ' x\fR.
+.TP
+.L "p  l  n"
+Print lines, so that all characters can be seen, or with their numbers.
+.TP
+.B b
+Print a page.
+.TP
+.B u
+Undo the last
+.BR s .
+.TP
+.BI e " file"
+Edit another file;
+.B E
+does so also if changes are lost.
+.TP
+.BI r " file"
+Read a file in after the last line, or the line given.
+.TP
+.BI w " file"
+Write all lines, or those given;
+.B W
+adds them to the file.
+.TP
+.B f
+Print or set the name of the file.
+.TP
+.B =
+Print the number of the last line, or the line given.
+.TP
+.BI ! command
+Run a command of the shell.
+.TP
+.B q
+End;
+.B Q
+also if changes are lost.
+.PD
+.PP
+A line is its number,
+.L .
+for dot,
+.L $
+for the last,
+.L 'x
+for one that is marked,
+.L /re/
+for the next that matches or
+.L ?re?
+for the one before.
+.L +
+and
+.L -
+with a number count on or back from there.
+A comma alone is for all lines, and an empty command prints the next one.
+.SH SEE ALSO
+.IR sed (1),
+.IR acme (1),
+.IR regexp (6)
+.SH DIAGNOSTICS
+.L ?
+is for all that is wrong, and
+.L ?name
+for a file that can't be used.
+If the input ends before changes are written, the status is
+.LR "buffer not written" .

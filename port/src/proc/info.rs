@@ -42,7 +42,7 @@ impl Args {
 
     /// Add as much of `more` as fits, in whole characters when that is not
     /// all, and return whether it is all.
-    fn push(&mut self, more: &[u8]) -> bool {
+    pub(super) fn push(&mut self, more: &[u8]) -> bool {
         let room = &mut self.bytes[self.len..];
         let fits = more.len() <= room.len();
         let more = cut(more, room.len());

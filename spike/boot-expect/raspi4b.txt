@@ -109,6 +109,9 @@ comm, join and split: ok
 chmod, time and cal: ok
 diff: ok
 awk: ok
+many arguments: ok
+man: ok
+history: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok

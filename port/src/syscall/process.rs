@@ -140,7 +140,7 @@ pub(super) fn brk(new_top: u64) -> u64 {
             };
             if crate::proc::with_room(map).is_err() {
                 crate::arch::aspace_unmap(aspace, base, va - base);
-                return failed("bad brk");
+                return failed(crate::dev::ERR_NOMEM);
             }
             va += crate::mem::PAGE_SIZE_4K;
         }

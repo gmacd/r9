@@ -1,0 +1,31 @@
+.TH COMM 1
+.SH NAME
+comm \- lines that two files have in common
+.SH SYNOPSIS
+.B comm
+[
+.B -123
+]
+.I file1 file2
+.SH DESCRIPTION
+.I Comm
+reads two files whose lines are in the order of
+.IR sort (1),
+and prints three columns: lines that are only in the first, only in the second, and in both.
+The flags
+.BR 1 ,
+.B 2
+and
+.B 3
+leave out that column.
+.L -
+is the standard input.
+.SH EXAMPLES
+.TP
+.L "comm -12 a b"
+The lines in both.
+.SH SEE ALSO
+.IR sort (1),
+.IR cmp (1),
+.IR diff (1),
+.IR uniq (1)

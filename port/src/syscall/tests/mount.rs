@@ -24,8 +24,13 @@ const PAIR: usize = 1536;
 /// Run `f` in a process that has a connection to a new server as descriptor 0,
 /// end the process, and check that nothing is left of any mount.
 pub(super) fn in_a_process(f: impl FnOnce(&mut UserPage, &Arc<Chan>)) {
+    in_a_process_of(2048, f);
+}
+
+/// Do as [`in_a_process`] does with `len` bytes of user memory.
+pub(super) fn in_a_process_of(len: usize, f: impl FnOnce(&mut UserPage, &Arc<Chan>)) {
     let _lock = crate::proc::lock_for_test();
-    let mut page = UserPage::new(2048);
+    let mut page = UserPage::new(len);
     let fds = current_process_with(0, &mut page);
     let conn = connection();
     assert_eq!(fds.alloc(&conn, false), Ok(0));

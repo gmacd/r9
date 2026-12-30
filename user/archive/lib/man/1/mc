@@ -1,0 +1,15 @@
+.TH MC 1
+.SH NAME
+mc \- print lines in columns
+.SH SYNOPSIS
+.B mc
+[
+.I file ...
+]
+.SH DESCRIPTION
+.I Mc
+prints the lines of the files, or of its standard input, in as many columns as fit on a screen of
+80 characters.
+They go down, and then to the next column.
+.SH SEE ALSO
+.IR ls (1)

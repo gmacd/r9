@@ -1,0 +1,81 @@
+.TH BIND 1
+.SH NAME
+bind, mount, unmount \- change the name space
+.SH SYNOPSIS
+.B bind
+[
+.B -abc
+]
+.I new old
+.PP
+.B mount
+[
+.B -abc
+]
+.I servefile old
+[
+.I spec
+]
+.PP
+.B unmount
+[
+.I new
+]
+.I old
+.SH DESCRIPTION
+Each process has a name space, which says what file a path is.
+It shares it with the process that started it, unless one of them has called for one of its own, as
+.L "rfork n"
+does in
+.IR rc (1).
+These commands change it for all that share it.
+.PP
+.I Bind
+has the path
+.I old
+stand for the file or directory
+.I new
+too.
+.I Mount
+does this with the files that the server at the other end of
+.I servefile
+has, which is most often in
+.BR /srv .
+The
+.I spec
+is the name of a tree, for servers that have several.
+.PP
+Without a flag the new file takes the place of the old one.
+Two directories can also be one, a union, in which a name is looked for in one after the other.
+.TP
+.B -b
+Put the new directory before what is there.
+.TP
+.B -a
+Put it after that.
+.TP
+.B -c
+Files can be created in it.
+In a union they are created in the first directory that has this flag.
+.PP
+.I Unmount
+takes
+.I new
+away from
+.IR old ,
+or all that is there if no
+.I new
+is given.
+.SH EXAMPLES
+.TP
+.L "bind -b $home/bin/rc /bin"
+Have one's own scripts found before the commands of the system.
+.TP
+.L "mount -c /srv/sd0fs /n/disk"
+.SH SEE ALSO
+.IR rc (1),
+.IR ramfs (4),
+.IR diskfs (4)
+.SH BUGS
+A directory that was bound twice needs two
+.IR unmount s.

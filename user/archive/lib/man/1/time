@@ -1,0 +1,25 @@
+.TH TIME 1
+.SH NAME
+time \- say how long a command takes
+.SH SYNOPSIS
+.B time
+.I command
+[
+.I arg ...
+]
+.SH DESCRIPTION
+.I Time
+runs the command, and then prints on descriptor 2 how many seconds it took, as in
+.LR 1.50r ,
+the start of the command line, and its status if that isn't empty.
+It ends with the same status.
+.SH EXAMPLES
+.TP
+.L "time rc -c 'ls | wc'"
+.SH SEE ALSO
+.IR date (1),
+.IR ps (1)
+.SH BUGS
+The time that the processor worked isn't printed.
+.PP
+It can't run what is built into the shell.

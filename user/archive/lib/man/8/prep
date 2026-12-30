@@ -1,0 +1,56 @@
+.TH PREP 8
+.SH NAME
+prep \- divide a disk
+.SH SYNOPSIS
+.B prep -p
+.I file
+.PP
+.B prep -w
+|
+.B -W
+.I file name size
+[
+.I name size
+] ...
+.SH DESCRIPTION
+.I Prep
+reads or writes the table of the partitions on a disk, such as
+.BR /dev/sd0/data .
+.TP
+.B -p
+Print the table as messages for the disk's
+.BR ctl ,
+each of which has the kernel make a partition.
+.TP
+.B -w
+Write a table with these partitions, one after another.
+A size is in bytes, with
+.BR K ,
+.B M
+or
+.B G
+in larger units, or
+.L -
+for all that is left.
+The kernel isn't told.
+A disk that is all one file system is refused.
+.TP
+.B -W
+Write it also then.
+.PP
+What was in the partitions stays on the disk where it was.
+.SH EXAMPLES
+.EX
+prep -w /dev/sd1/data fs -
+prep -p /dev/sd1/data >/dev/sd1/ctl
+diskfs -f /dev/sd1/fs
+.EE
+.SH FILES
+.B /dev/sd?/data
+.br
+.B /dev/sd?/ctl
+.SH SEE ALSO
+.IR diskfs (4)
+.SH BUGS
+A partition whose place has changed has to be deleted first, with
+.LR "echo delpart name >ctl" .

@@ -1,0 +1,25 @@
+.TH ECHO 1
+.SH NAME
+echo \- print arguments
+.SH SYNOPSIS
+.B echo
+[
+.B -n
+] [
+.I arg ...
+]
+.SH DESCRIPTION
+.I Echo
+prints its arguments with blanks between them, and a newline, which
+.B -n
+leaves out.
+It does so in one write, as files that take commands need it.
+.SH EXAMPLES
+.TP
+.L "echo kill >/proc/12/ctl"
+.TP
+.L "echo *.c"
+Print the names that a pattern matches.
+.SH SEE ALSO
+.IR rc (1),
+.IR cat (1)

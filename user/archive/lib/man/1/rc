@@ -1,0 +1,276 @@
+.TH RC 1
+.SH NAME
+rc, builtin, cd, eval, exec, exit, flag, rfork, shift, wait, whatis, ., ~ \- the shell
+.SH SYNOPSIS
+.B rc
+[
+.B -srdiIlxepvV
+] [
+.B -c
+.I command
+] [
+.B -m
+.I initial
+] [
+.I file
+[
+.I arg ...
+] ]
+.SH DESCRIPTION
+.I Rc
+runs commands: the
+.IR command ,
+those in the
+.IR file ,
+or those that are typed.
+A command is a line, or ends with
+.L ;
+or with
+.LR & ,
+which has the shell go on without waiting for it.
+.SS Words
+Words have blanks between them.
+Quotes, as in
+.BR 'a\ b' ,
+keep every character as it is, and two quotes in them are one.
+In a word without quotes
+.L *
+stands for any characters of names in a directory,
+.L ?
+for one and
+.L [a-z]
+for one of these.
+A
+.L =
+in an argument needs quotes, and a
+.L #
+starts a comment.
+.SS Variables
+A variable is a list of words.
+.TF $"name
+.TP
+.L name=(a b c)
+set it;
+.L name=()
+makes it empty
+.TP
+.L $name
+all its words
+.TP
+.L $name(2)
+the second word;
+.L $name(2-)
+has all from there
+.TP
+.L $#name
+how many there are
+.TP
+.L $"name
+one word, with blanks between them
+.TP
+.L `{command}
+what a command prints, as words
+.TP
+.L a^b
+two words put together, and each of a list with the other
+.PD
+.PP
+The shell sets
+.L $*
+to its arguments, with
+.L $1
+the first,
+.L $status
+to the status of the last command,
+.L $pid
+to its number and
+.L $apid
+to that of the last command with
+.LR & .
+It uses
+.LR $home ,
+.LR $path ,
+.LR $cdpath ,
+.L $prompt
+and
+.LR $ifs .
+Programs have the variables as files in
+.BR /env .
+.SS Redirection
+.TF "a |[2] b"
+.TP
+.L >file
+write to a file;
+.L >>file
+adds to it
+.TP
+.L <file
+read from a file
+.TP
+.L <<END
+read the lines up to one that is
+.L END
+.TP
+.L >[2]file
+for descriptor 2;
+.L >[2=1]
+has it go where 1 goes, and
+.L >[2=]
+closes it
+.TP
+.L "a | b"
+the output of
+.B a
+is the input of
+.B b
+.TP
+.L "a |[2] b"
+the same for descriptor 2
+.TP
+.L <{command}
+the name of a file with what the command prints
+.PD
+.SS Commands
+.EX
+if(list) command
+if not command
+for(name in list) command
+while(list) command
+switch(word){ case pattern ...; commands }
+fn name { commands }
+{ commands }
+@ command
+! command
+a && b
+a || b
+~ word pattern ...
+.EE
+.PP
+A condition is true if its status is empty.
+.L @
+runs a command in a process of its own, and
+.L ~
+is true if a pattern matches the word.
+.L "if not"
+follows an
+.B if
+on the next line.
+.SS Built-in commands
+.TF "whatis name"
+.TP
+.BI cd " dir"
+go to the directory, or home
+.TP
+.BI . " file"
+run the commands of the file here
+.TP
+.BI eval " text"
+run the text as a command
+.TP
+.BI exec " command"
+become that program
+.TP
+.BI exit " status"
+end the shell
+.TP
+.BI flag " x +"
+set a flag, or clear it with
+.L -
+.TP
+.BI rfork " letters"
+have something of its own:
+.B n
+for the name space,
+.B e
+the environment,
+.B s
+the note group,
+.B f
+the files that are open;
+.B N
+and
+.B E
+start with empty ones
+.TP
+.BI shift " n"
+drop the first
+.I n
+arguments
+.TP
+.BI wait " pid"
+wait for a command with
+.L &
+.TP
+.BI whatis " name"
+print what a name is
+.TP
+.BI builtin " command"
+run it though a function has its name
+.PD
+.SS Functions for notes
+A function called
+.BR sigint ,
+.BR sighup ,
+.B sigalrm
+or
+.B sigfpe
+runs when the shell gets that note, and
+.B sigexit
+when it ends.
+.SH OPTIONS
+.TP
+.BI -c " command"
+Run this.
+.TP
+.B -e
+End at the first command that fails.
+.TP
+.B -i
+Prompt, and go on after errors, as is done when commands are typed.
+.B -I
+doesn't.
+.TP
+.B -l
+Run
+.B $home/lib/profile
+first, or
+.B /rc/lib/profile
+if that isn't there.
+.TP
+.B -s
+Print each status that isn't empty.
+.TP
+.B -v
+Print each line as it is read.
+.TP
+.B -x
+Print each command as it is run.
+.PP
+The other flags do nothing.
+.SH EXAMPLES
+.EX
+for(i in *.c) echo $i `{wc -l <$i}
+if(test -f notes) cat notes
+if not echo there are none
+fn ll { ls -l $* }
+.EE
+.SH FILES
+.TP
+.B $home/lib/profile
+.TP
+.B /rc/lib/profile
+What a login shell runs first.
+.TP
+.B /rc/bin/*
+Scripts for all.
+.TP
+.B $home/bin/rc/*
+One's own, which come first.
+.SH SEE ALSO
+.IR test (1),
+.IR history (1),
+.IR echo (1),
+.IR bind (1),
+.IR init (8)
+.SH BUGS
+The arguments of a program can take 512 KiB together, each with 16 bytes more than it has.

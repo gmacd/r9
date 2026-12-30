@@ -305,6 +305,10 @@ impl Directories for Fake {
 }
 
 impl Machine for Fake {
+    fn open_private(&mut self, path: &[u8]) -> Result<u32, Error> {
+        self.open(path, Mode::Append)
+    }
+
     fn open(&mut self, path: &[u8], mode: Mode) -> Result<u32, Error> {
         let path = self.path(path)?;
         self.interrupt_window(&path)?;
@@ -1686,4 +1690,99 @@ fn a_here_document_in_a_function_is_exported() {
     let function = Command::Function { names: vec![b"f".to_vec()], body: Rc::new(body) };
     let list = List { items: vec![crate::Item { command: function, is_background: false }] };
     assert_eq!(*entry, print(&list));
+}
+
+/// A shell with `$history`, that reads `input`.
+fn with_history(input: &[&str], path: &str) -> Fake {
+    let mut fake = Fake::new(input);
+    fake.process.environment.insert(b"history".to_vec(), path.into());
+    fake
+}
+
+#[test]
+fn an_interactive_shell_keeps_what_it_reads() {
+    let kept = |fake: &Fake| fake.files.get("/tmp/h").map(|file| file.0.clone());
+    let input = [
+        "echo a;  echo b # c\n",
+        "\n# nothing\n",
+        "if(true){\n",
+        "\techo 'x\ny'\n}\n",
+        "cat <<E\nz\nE\n",
+        "echo )\n",
+        "exit e\n",
+    ];
+    let mut fake = with_history(&input, "/tmp/h");
+    fake.files.insert("/tmp/h".to_string(), (b"old\n".to_vec(), false));
+    let (output, _, status) = outcome(&mut fake, &["-i"]);
+    assert_eq!((&*output, &*status), ("a\nb\nx\ny\nz\n", "e"));
+    let expected = "old\necho a;  echo b # c\nif(true){\x01\techo 'x\x01y'\x01}\n\
+                    cat <<E\x01z\x01E\nexit e\n";
+    assert_eq!(String::from_utf8(kept(&fake).unwrap()).unwrap(), expected);
+    assert!(!fake.process.descriptors.keys().any(|open| OWN.contains(open)));
+
+    for arguments in [&["-I"][..], &["-ic", "true"], &["-i", "script"]] {
+        let mut fake = with_history(&["true\n"], "/tmp/h");
+        fake.files.insert("script".to_string(), (b"true\n".to_vec(), false));
+        outcome(&mut fake, arguments);
+        assert_eq!(kept(&fake), None, "{arguments:?}");
+    }
+}
+
+/// The history changes no status, and one that can't be written is told of once.
+#[test]
+fn a_history_that_fails_is_given_up() {
+    let input = ["false\n", "echo $status $#history\n", "echo $status $#history\n"];
+    let mut fake = with_history(&input, "/tmp/h");
+    let (output, errors, _) = outcome(&mut fake, &["-i"]);
+    assert_eq!((&*output, &*errors), ("false 1\n 1\n", "% % % % "));
+    let mut fake = with_history(&input, "/none/h");
+    let (output, errors, _) = outcome(&mut fake, &["-i"]);
+    let expected = "% rc: /none/h: file does not exist\n% % % ";
+    assert_eq!((&*output, &*errors), ("false 0\n 0\n", expected));
+}
+
+/// A command is kept before it runs, each by itself, and by a shell that has any status.  An
+/// interrupt keeps the history, and an error of a write gives it up as one of an open does.
+#[test]
+fn a_history_is_kept_command_by_command() {
+    let seen = ["cat /tmp/h\ncat /tmp/h\n", "exit 'a b'\n"];
+    let (output, _, status) = outcome(&mut with_history(&seen, "/tmp/h"), &["-i"]);
+    assert_eq!(&*output, "cat /tmp/h\ncat /tmp/h\ncat /tmp/h\n");
+    assert_eq!(&*status, "a b");
+    let mut fake = with_history(&["echo a \r\n", " \t echo b \t\n"], "/tmp/h");
+    outcome(&mut fake, &["-i"]);
+    assert_eq!(fake.files["/tmp/h"].0, b"echo a \r\necho b\n");
+
+    let too_long = format!("echo $status $#history #{}\n", "x".repeat(64));
+    let mut fake = with_history(&["false\n", &too_long, &too_long], WINDOW);
+    let (output, errors, _) = outcome(&mut fake, &["-i"]);
+    assert_eq!((&*output, errors.matches("bad argument").count()), ("false 0\n 0\n", 1));
+
+    let mut fake = with_history(&["echo $#history\n", "echo $#history\n"], WINDOW);
+    fake.window_interrupts = 1;
+    let descriptors = fake.process.descriptors.len();
+    assert_eq!(outcome(&mut fake, &["-i"]).0, "1\n", "the second, as the first is given up");
+    assert_eq!((fake.window_interrupts, fake.process.descriptors.len()), (0, descriptors));
+}
+
+/// `""` of the profile prints the command that `"` gives it, and runs it in the shell.
+#[test]
+fn a_command_is_done_again_in_the_shell() {
+    let again = |found: &str, then: &str| {
+        let mut fake = Fake::new(&[]);
+        fake.files.insert("/tmp/found".to_string(), (found.into(), false));
+        let text = [
+            "fn '\"' {args $* >/tmp/asked; cat /tmp/found}\n",
+            startup::PROFILE.split_once("if(~ $#home 1){").expect("the functions").0,
+            then,
+        ];
+        let done = outcome(&mut fake, &["-c", &text.concat()]);
+        (done, String::from_utf8_lossy(&fake.files["/tmp/asked"].0).into_owned())
+    };
+    let (done, asked) = again("x=(1 2)\necho 'a  b'\n", "\"\" ec ho; echo $#x $#ifs");
+    assert_eq!(done, ("a  b\n2 1\n".into(), "-n x=(1 2)\necho 'a  b'\n\n".into(), "".into()));
+    assert_eq!(asked, "<-1><ec><ho>\n");
+    let (done, asked) = again("", "\"\"");
+    assert_eq!(done, ("".into(), "".into(), "no such command".into()));
+    assert_eq!(asked, "<-1>\n");
 }

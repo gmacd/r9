@@ -1,0 +1,13 @@
+[package]
+name = "man-cmd"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[dependencies]
+libr9 = { path = "../libr9" }
+man = { path = "../../lib/man" }
+
+[[bin]]
+name = "man"
+path = "src/main.rs"

@@ -1,0 +1,24 @@
+.TH CAT 1
+.SH NAME
+cat \- copy files to the output
+.SH SYNOPSIS
+.B cat
+[
+.I file ...
+]
+.SH DESCRIPTION
+.I Cat
+writes each file, or its standard input if none is named, to the standard output, one after another.
+It ends at the first that can't be read, with the error as its status.
+.SH EXAMPLES
+.TP
+.L "cat a b >c"
+Put two files together in a third.
+.SH SEE ALSO
+.IR cp (1),
+.IR tail (1)
+.SH BUGS
+.L "cat a b >a"
+empties
+.B a
+before it is read.

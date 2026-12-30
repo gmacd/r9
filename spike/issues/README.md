@@ -80,8 +80,9 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-69 | RP1's Ethernet may still receive into memory after a network boot | done but for the board |
 | S-73 | A program that runs keeps its disk in use, and its file after a removal | open |
 | S-80 | `kill name \| rc` stops at the first process that has already ended | done |
+| S-81 | A program with many small allocations gets slow with their square | done |
 | S-90 | What a cut replacement of a file leaves beside it | open |
 | S-91 | Saving over a file takes three times as long as a new one | open, after the board's figures |
 | S-92 | While a file is replaced, there is a moment without it | open |
 | S-100 | A panic inside a note handler can hang, or end without a record | done |
-| S-101 | A command can have only 64 arguments | open |
+| S-101 | A command can have only 64 arguments | done |

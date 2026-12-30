@@ -84,7 +84,16 @@ pub fn check_writable(user_addr: usize, len: usize) -> crate::Result<()> {
 
 /// [`check_range`] with the segments of the calling process.
 fn check_current(addr: usize, len: usize, write: bool) -> crate::Result<()> {
+    #[cfg(test)]
+    assert_own_space();
     proc::with_layout(|layout| check_range(|at| layout.find(at), addr, len, write))
+}
+
+/// Check that no other process's space, or one that is being built, is loaded for a copy.
+#[cfg(test)]
+fn assert_own_space() {
+    let loaded = crate::arch::test_loaded_aspace();
+    assert!(loaded.is_none() || loaded == proc::current_aspace(), "a copy in another's space");
 }
 
 /// Whether `[addr, addr + len)` passes the check: the range does not wrap or
