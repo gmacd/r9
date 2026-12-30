@@ -4,7 +4,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use fileserver::{
-    By, ERR_GONE, ERR_ISDIR, ERR_NOMEM, FID_COST, Id, Table, reserve_one, shrink, trim,
+    Access, By, ERR_GONE, ERR_ISDIR, ERR_NOMEM, FID_COST, Id, Name, Table, reserve_one, shrink,
+    trim,
 };
 use ninep::{DMDIR, Qid, Stat};
 
@@ -159,7 +160,7 @@ impl Tree {
     }
 
     /// The directory that holds `id`, or an error when it has been removed.
-    fn parent(&self, id: Id) -> Result<Id, &'static str> {
+    fn above(&self, id: Id) -> Result<Id, &'static str> {
         self.node(id)?.parent.ok_or(ERR_GONE)
     }
 
@@ -188,7 +189,7 @@ impl Tree {
     /// The file `name` leads to from the directory `dir`, where `..` is the
     /// directory above, and the root's is itself.
     fn find(&self, dir: Id, name: &str) -> Result<Id, &'static str> {
-        let above = self.parent(dir)?;
+        let above = self.above(dir)?;
         let files = self.node(dir)?.files()?;
         if name == ".." {
             return Ok(above);
@@ -271,16 +272,17 @@ impl fileserver::Tree for Tree {
         ROOT
     }
 
-    fn check_there(&mut self, id: Id) -> Result<(), &'static str> {
-        self.parent(id).map(drop)
+    fn parent(&mut self, id: Id) -> Result<Id, &'static str> {
+        self.above(id)
     }
 
     fn qid(&mut self, id: Id) -> Result<Qid, &'static str> {
         self.qid_of(id)
     }
 
-    fn mode(&mut self, id: Id) -> Result<u32, &'static str> {
-        Ok(self.node(id)?.mode)
+    fn access(&mut self, id: Id) -> Result<Access, &'static str> {
+        let owner = Name::new(OWNER)?;
+        Ok(Access { uid: owner, gid: owner, mode: self.node(id)?.mode })
     }
 
     fn walk(&mut self, dir: Id, name: &str) -> Result<Id, &'static str> {
@@ -304,7 +306,7 @@ impl fileserver::Tree for Tree {
 
     /// Take the file `id` out of its directory, and free it unless it is open.
     fn remove(&mut self, id: Id, by: By<'_>) -> Result<(), &'static str> {
-        let dir = self.parent(id)?;
+        let dir = self.above(id)?;
         if id == ROOT {
             return Err(ERR_ROOT);
         }
@@ -323,7 +325,7 @@ impl fileserver::Tree for Tree {
 
     /// Note that one more fid has the file `id` open.
     fn open(&mut self, id: Id) -> Result<(), &'static str> {
-        self.parent(id)?;
+        self.above(id)?;
         self.node_mut(id)?.opens += 1;
         Ok(())
     }
@@ -418,7 +420,7 @@ impl fileserver::Tree for Tree {
         } else if id == ROOT {
             return Err(ERR_ROOT);
         } else {
-            self.check_new_name(self.parent(id)?, wanted.name)?;
+            self.check_new_name(self.above(id)?, wanted.name)?;
             Some(new_name(wanted.name)?)
         };
         let taken = name.as_ref().map_or(0, String::len);
@@ -427,7 +429,7 @@ impl fileserver::Tree for Tree {
             self.set_len(id, wanted.length, by.time).inspect_err(|_| self.budget.give(taken))?;
         }
         if let Some(name) = name {
-            let dir = self.parent(id)?;
+            let dir = self.above(id)?;
             self.node_mut(dir)?.touch(by.time);
             self.node_mut(id)?.name = name;
             self.budget.give(had);

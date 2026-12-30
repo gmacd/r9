@@ -45,11 +45,12 @@ impl<F: Tree> Client<F> {
         client
     }
 
-    /// A client that has sent nothing.
+    /// A client that has sent nothing, of a server that asks for no permission.
     pub fn not_started(tree: F) -> Client<F> {
         let time = Rc::new(Cell::new(0));
         let clock = time.clone();
-        let server = Server::new(tree, Box::new(move || clock.get()) as Clock);
+        let mut server = Server::new(tree, Box::new(move || clock.get()) as Clock);
+        server.set_checks(false);
         Client { server, time, around: Box::new(|f| f()) }
     }
 

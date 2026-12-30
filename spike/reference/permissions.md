@@ -3,6 +3,8 @@
 Written on 2026-12-30 for the checks in `lib/fileserver`, before any code. From the manual of Plan 9: `sys/man/5` 0intro, open, remove, stat and walk, and `sys/man/6/users`. The design is in `users.md`, section 7.
 The tests of T6 are made from this sheet, and the code after them. Where the manual leaves something open the line says what r9 does. Reviewed on 2026-12-30, `reviews/M20-T6.md`, and corrected after that.
 
+The code is in `lib/fileserver`, the tests in `lib/fileserver/tests/access.rs` (T6). "Today" is what was before that, and is still so for programs that have the checks off.
+
 Where permission is missing the answer is `permission denied`, before any other reason that would tell what is there.
 
 "Today" is r9 at 947f7a0, by reading `lib/fileserver`, `lib/diskfs` and `lib/memfs`. **No server checks a permission today**: whatever must be refused below for want of one is allowed. The column names only what differs besides that.
@@ -35,7 +37,7 @@ eve:eve:eve:
 | U1 | `ann` and `bob` attach on one connection, `bob` last | each fid, and each walked from it, keeps its own user |
 | U2 | attach as `zed`, who isn't in `/adm/users` | allowed, with others' bits only |
 | U3 | attach with an empty name, or one over 27 bytes | refused |
-| U4 | more different users in a session than the server has room for, 8 today | the next is refused, until a new version. Before T9 the room is made enough for the 64 processes |
+| U4 | more different users in a session than the server has room for, 64 | the next is refused, until a new version |
 | U5 | `/adm/users` is read again, and `bob` is no longer in `dev` | the next request on a fid that isn't open goes by the new list. Open fids go on (A1) |
 | U6 | attach as `dev` | in the group `dev`, and not its leader |
 

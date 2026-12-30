@@ -1,6 +1,6 @@
 //! The file system as the tree of a file server.
 
-use fileserver::{By, Id, Tree, USER_MAX};
+use fileserver::{Access, By, Id, Tree, USER_MAX};
 use ninep::{Qid, Stat};
 
 use crate::{Device, Fs, OWNER_MAX, ROOT};
@@ -12,16 +12,16 @@ impl<D: Device> Tree for Fs<D> {
         ROOT
     }
 
-    fn check_there(&mut self, id: Id) -> Result<(), &'static str> {
-        self.parent(id).map(drop)
+    fn parent(&mut self, id: Id) -> Result<Id, &'static str> {
+        Fs::parent(self, id)
     }
 
     fn qid(&mut self, id: Id) -> Result<Qid, &'static str> {
         Fs::qid(self, id)
     }
 
-    fn mode(&mut self, id: Id) -> Result<u32, &'static str> {
-        Fs::mode(self, id)
+    fn access(&mut self, id: Id) -> Result<Access, &'static str> {
+        Fs::access(self, id)
     }
 
     fn walk(&mut self, dir: Id, name: &str) -> Result<Id, &'static str> {

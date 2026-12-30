@@ -1,6 +1,6 @@
 //! The files and directories, each known by the path number of its qid.
 
-use fileserver::{By, Id};
+use fileserver::{Access, By, Id, Name};
 use ninep::{DMAPPEND, DMDIR, Qid, Stat};
 
 use crate::file::Bitmap;
@@ -275,6 +275,13 @@ impl<D: Device> Fs<D> {
     /// The mode, as in a stat record.
     pub fn mode(&mut self, id: Id) -> Result<u32, &'static str> {
         Ok(self.inode(id)?.1.mode)
+    }
+
+    /// The owner, the group and the mode.
+    pub fn access(&mut self, id: Id) -> Result<Access, &'static str> {
+        let (_, inode) = self.inode(id)?;
+        let (uid, gid) = (Name::new(inode.uid.as_str())?, Name::new(inode.gid.as_str())?);
+        Ok(Access { uid, gid, mode: inode.mode })
     }
 
     /// The qid, whose version is 0 once all changes have ended.  Contents may have changed
@@ -634,7 +641,9 @@ impl<D: Device> Fs<D> {
         if wanted.mtime != KEEP.mtime {
             inode.mtime = wanted.mtime;
         }
-        inode.muid = user;
+        if (wanted.length, wanted.mtime) != (KEEP.length, KEEP.mtime) {
+            inode.muid = user;
+        }
         for (name, field) in [
             (wanted.uid, &mut inode.uid),
             (wanted.gid, &mut inode.gid),
