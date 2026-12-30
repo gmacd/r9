@@ -279,16 +279,15 @@ impl Files {
         })
     }
 
-    /// Do `f` with the memory, and once more with that of the program that the process runs by
-    /// now, when it is another.
-    fn with_memory<R>(&mut self, mut f: impl FnMut(&File) -> Result<R, Error>) -> Result<R, Error> {
-        match f(&self.memory) {
-            Err(err) if err == REPLACED => {
-                self.memory = open_memory(self.pid)?;
-                f(&self.memory)
-            }
-            done => done,
+    /// Read from the memory, or from that of the program that the process runs by now, when it is
+    /// another.  Writes go there too after that, and not before anybody has looked at it.
+    fn read_memory(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        let read = read_at(&self.memory, at, buf);
+        if read.as_ref().is_err_and(|err| *err == REPLACED) {
+            self.memory = open_memory(self.pid)?;
+            return read_at(&self.memory, at, buf);
         }
+        read
     }
 }
 
@@ -309,13 +308,12 @@ impl Process for Files {
     }
 
     fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        self.with_memory(|memory| read_at(memory, at, buf))
-            .or_else(|err| if err == NO_MEMORY { Ok(0) } else { Err(err) })
+        self.read_memory(at, buf).or_else(|err| if err == NO_MEMORY { Ok(0) } else { Err(err) })
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Error> {
         let at = i64::try_from(at).map_err(|_| Error::from("bad address"))?;
-        self.with_memory(|memory| memory.write_at(bytes, at))
+        self.memory.write_at(bytes, at)
     }
 
     /// This is one call, since another after an interrupt would ask for something else.

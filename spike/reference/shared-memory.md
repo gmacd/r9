@@ -269,6 +269,8 @@ matters since `procs` is a busy lock (S-37).
 - **Notes** go to one process. A note to a group goes to each member, threads too. A thread stays in the group, so
   that ^C also reaches the commands it starts.
 - Children belong to the process that forked them. When a thread ends, nobody can wait for its commands.
+- **Open for T5**, from the review of T2: what is attached to a Broken one. 7.3 keeps it, for a debugger; `proc/broken.rs` lets go of it, as the memory of a device may need a close, which may sleep, and freeing a Broken one must need nobody. With two members today neither is done: the faulting one is not alone, so
+  it leaves the attached memory, the other is not the last, and `release` finds it there and stops the test build. No program can bring that about before T4, which must not be merged without an answer.
 - `exec` closes the `OCEXEC` descriptors of a shared group for all (`syscall/exec.rs:159`), so whoever starts a command takes `RFFDG`.
 - The first stack stays until the space goes: `args` points there.
 
@@ -305,9 +307,9 @@ pub struct Space { number: SpaceId, aspace: AddrSpace, changing: QLock<()>, layo
 struct Contents { segments: Segments, attached: Vec<Attached>, text: Option<Hold> }
 
 Proc.space: Option<Arc<Space>>      in place of segments, aspace, text, attached; None for a kernel process
-Proc.has_left: bool                 set when it leaves the space, before it ends or execs
+Proc.has_left: bool                 set when it leaves the space as it ends; an exec changes the space in one hold instead
 Table::is_alone(idx) -> bool        whether no other process is a member of the space of that one
-proc::space_of(pid) -> Result<SpaceId>
+proc::space_of(pid) -> Result<Option<SpaceId>>      None for a kernel process
 proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
 ```
 
@@ -315,7 +317,7 @@ proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
   wrong. A join (`rfork` with `RFMEM`) puts the child into the table in one hold. So whoever asks `is_alone` and acts on it in the same hold can't have a join come between. M20 asks it like that for a change of user, and in the same
   hold whether the descriptor group is its own.
 - **Leaving** sets `has_left` in one hold, which also tells whether it was the last. The last one unmaps what is attached and the text, as a process. A process that is Broken stays a member until it is freed.
-- **Freeing.** Each member drops its reference in `give_back`, after its CPU has unloaded the root. Whoever drops the last one calls `aspace_free`, with no lock held and interrupts enabled. That is a function and not `Drop`, since a
+- **Freeing.** Each member gives back its reference by `space::release`, after its CPU has unloaded the root. Whoever drops the last one calls `aspace_free`, with no lock held and interrupts enabled. That is a function and not `Drop`, since a
   drop could come in any hold. A `Space` that is dropped without it is an error that the test build reports.
 - **Three locks and not two.** `changing` as above. `layout` is for the lists alone: it is held shortly, takes nothing inside and **may be taken inside `procs`**, as a debugger looks at the lists there. The lock for the **entries** comes with
   T3. It is held while a page is copied, and is never taken inside `procs`. Order: `changing`, `procs`, `layout`; and `changing`, entries, `page_alloc`.
@@ -408,7 +410,7 @@ Each is about a day of an agent's work or less. All architectures build without 
 | T2 | `Space` with `changing` and `layout`, still one member each; `/proc/<pid>/mem` is of the space of the open | No test changes its meaning; a target that ends during a read does no harm; the leak checks pass; the audit has the new locks |
 | T3 | The lock `space`, and faults that look again | Two kernel processes write and read the same copied pages on 2 CPUs with no fault and no lost page; without the lock it fails |
 | T4 | `RFMEM`: entry, stack, argument; `exits` of one; the last one frees | A self-test starts and ends 10 000 of them and all memory is back; a stack that overflows faults |
-| T5 | The end of all, `exitsall`, `exec` of one | Tests of each row of 7.3, each against a fork, a sleep and a run on another CPU; a fault of one of three leaves one Broken process and no leak after `broke` |
+| T5 | The end of all, `exitsall`, `exec` of one; what is attached to a Broken member | Tests of each row of 7.3, each against a fork, a sleep and a run on another CPU; a fault of one of three leaves one Broken process and no leak after `broke` |
 | T6 | `waitword`, `wakeword` | Host tests of 7.2, 1 to 4, also with a wake and the deadline in one tick; two programs meet in a `#g` segment; two processes pass a turn a million times |
 | T7 | `libr9`: the block, notes, output buffers | The self-tests pass; a note in one thread doesn't stop another's allocation |
 | T8 | `libr9`: heap, `sbrk`, reports, `fork`, `exits` | 4 processes allocate for a minute while one forks and execs |
@@ -417,7 +419,7 @@ Each is about a day of an agent's work or less. All architectures build without 
 | T11 | Channels and `select` | loom for 2 senders and a receiver, close and limit; a prime sieve on r9 |
 | T12 | Stress, the Pi, the audit, timings against pipes | 500 boots and an hour on the board; the table of timings is in this sheet |
 
-T1 to T3 change nothing that a program sees, and can be merged by themselves. T9 needs only the interface of T6 and can run beside T2 to T5.
+T1 to T3 change nothing that a program sees, but for an open `mem` after an exec, and can be merged by themselves. T9 needs only the interface of T6 and can run beside T2 to T5.
 
 ## 10. Decisions for the user
 

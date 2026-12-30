@@ -120,10 +120,13 @@ fn check_a_program() {
     expect(is_told, "db didn't show a crash");
 
     let args = ["/boot/bin/rc", "-c", "exec /boot/bin/chello abort"];
-    let ran = db(&args, "cont\nmem 200000 1\nstack\nkill\n");
-    let is_told = ran.output.contains("\nbroken ") && ran.output.contains("\n    ");
+    let ran = db(&args, "break main\ncont\ncont\nmem 10000 1\nstack\nkill\n");
+    let output = &ran.output;
+    let is_told = ["\nbreakpoint: main+0x0\n", "\nbroken ", "\n10000: ", "\n    "]
+        .iter()
+        .all(|line| output.contains(line));
     if !is_told {
-        libr9::eprintln!("{}{}", ran.output, ran.errors);
+        libr9::eprintln!("{output}{}", ran.errors);
     }
     expect(is_told, "db didn't follow a program into the next");
 }

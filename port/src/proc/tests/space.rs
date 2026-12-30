@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::MutexGuard;
 use std::vec::Vec;
 
-use super::super::space::{discard, load_own};
+use super::super::space::{discard, load_own, only_of};
 use super::load::{PARTS, program};
 use super::*;
 use crate::arch::{preempt_after, test_loaded_aspace};
@@ -98,6 +98,61 @@ fn a_member_leaves_before_it_lets_go() {
         end_for_test(pid);
     }
     assert_eq!(usage(), others);
+    reset_for_test();
+}
+
+/// Only one that is alone is given its space to unmap things after a fault.  A process in a slot
+/// that another has ended in is a member too.
+#[test]
+fn a_reused_slot_has_a_member() {
+    let (_guard, one, _) = setup();
+    let slot = |pid| with_table(|table| table.slot_of(pid));
+    let first = member();
+    let old = slot(first);
+    end_for_test(first);
+    wait(first).expect("it ended");
+    assert!(only_of(one).is_some());
+    let next = member();
+    assert_eq!(slot(next), old);
+    assert!(!is_alone(one) && !is_alone(next));
+    assert!(only_of(one).is_none() && only_of(next).is_none());
+    end_for_test(next);
+    end_for_test(one);
+    reset_for_test();
+}
+
+/// Two that move the end of the data at once do it one after the other: what the pages are and
+/// what the segment says agree, whoever comes first.
+#[test]
+fn two_ends_of_the_data_do_not_mix() {
+    let (_guard, ..) = setup();
+    let space = current_space().expect("a space");
+    let segment = Segment::new(Kind::Bss, BSS, BSS, Perms::of(Kind::Bss));
+    space.layout.with_leaf(|contents| contents.segments.push(segment)).expect("there is room");
+    let brk = |pages: usize| dispatch(BRK, [(BSS + pages * PAGE) as u64, 0, 0, 0, 0, 0], 0);
+    let mut came_first = 0;
+    for after in 0.. {
+        let (its, has_moved) = (Arc::clone(&space), Rc::new(Cell::new(false)));
+        let moved = Rc::clone(&has_moved);
+        let other = move || {
+            if its.changing.try_with(|()| ()).is_some() {
+                moved.set(brk(5) == 0);
+            }
+        };
+        let (result, cut) = preempt_after(after, other, || brk(3));
+        assert_eq!(result, 0);
+        came_first += usize::from(cut && has_moved.get());
+        let top = space.with_layout(|layout| layout.own().find_kind(Kind::Bss).map(|bss| bss.top));
+        let pages = crate::testspace::pages(crate::arch::test_aspace_number(space.aspace()));
+        assert_eq!(top, Some(BSS + pages.range(BSS..BSS + 9 * PAGE).count() * PAGE), "{after}");
+        assert_eq!(brk(0), 0);
+        if !cut {
+            break;
+        }
+    }
+    assert!(came_first > 0);
+    drop(space);
+    end_for_test(up().expect("a process"));
     reset_for_test();
 }
 
