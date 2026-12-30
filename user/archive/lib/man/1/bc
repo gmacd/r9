@@ -200,4 +200,4 @@ says, for
 about 44 for each 100 of
 .LR x ,
 and fails if that is more than 100000.
-Its last digit can be one too low, where a long row of nines ends the exact result.
+Its last digit can be one too high, where a long row of nines ends the exact result.
