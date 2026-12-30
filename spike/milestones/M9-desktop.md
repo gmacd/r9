@@ -1,6 +1,6 @@
 # M9, third part: the desktop
 
-Status: approved by Graham on 2026-12-29; T12 to T16 and T18 are done, but for the timing of a menu's click and resizing on the board. Follows `M9-windows.md`.
+Status: approved by Graham on 2026-12-29; T12 to T16, T18 and T19 are done, but for the board: the timing of a menu's click, resizing, and copying text. Follows `M9-windows.md`.
 
 Graham decided:
 
