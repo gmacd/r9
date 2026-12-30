@@ -428,6 +428,7 @@ Each is about a day of an agent's work or less. All architectures build without 
 | T3 | The lock `space`, and faults that look again | Two kernel processes write and read the same copied pages on 2 CPUs with no fault and no lost page; without the lock it fails |
 | T4 | `RFMEM`: entry, stack, argument; `exits` of one; the last one frees; the four points of 7.4 | A self-test starts and ends 10 000 of them and all memory is back; a stack that overflows faults |
 | T5 | The end of all, `exitsall`, `exec` of one; what is attached to a Broken member | Tests of each row of 7.3, each against a fork, a sleep and a run on another CPU; a fault of one of three leaves one Broken process and no leak after `broke` |
+| after T5 | `db` and threads: it stops all members and waits for all | A breakpoint in a program with two threads stops both, no thread passes it during a step over it, and the program ends as without `db` |
 | T6 | `waitword`, `wakeword` | Host tests of 7.2, 1 to 4, also with a wake and the deadline in one tick; two programs meet in a `#g` segment; two processes pass a turn a million times |
 | T7 | `libr9`: the block, notes, output buffers | The self-tests pass; a note in one thread doesn't stop another's allocation |
 | T8 | `libr9`: heap, `sbrk`, reports, `fork`, `exits` | 4 processes allocate for a minute while one forks and execs |

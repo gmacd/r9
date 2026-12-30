@@ -1,56 +1,83 @@
 //! The self-test of a space that two processes change at once.
 //!
 //! Two kernel processes have the same space loaded, on two CPUs when there are two.  In each round
-//! one of them forks the space twice, while the other writes in it what is there already.  So a page
-//! may be counted for the one and moved for the other at once.  After that both write the same pages,
-//! and a page that both copied would lose what one of them wrote, or be given up twice.  In each
-//! second round one reads each page until it sees what the other writes there.  So it reads while the
-//! page is moved, finds none for a moment, and must look again.  Once the other has written, it must
-//! see that, or it has a translation that should have gone.  The children have what was there before.
+//! the first forks the space twice, so that all pages are to be copied, and then both write them.
+//! The children must have what was there before, and the space what both wrote.  The rounds are of
+//! three [sorts](Sort), as a change that a CPU doesn't hear of shows only when nothing after it has
+//! the CPU forget the page.  No access may fault for ever, as one does whose CPU never hears.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use port::arch::{
     AddrSpace, Forked, Owned, aspace_copy_out, aspace_fork_pages, aspace_free, aspace_kernel,
-    aspace_make, aspace_map, aspace_switch, is_user_page, own_page, splhi, splx, user_copy_in,
-    user_copy_out,
+    aspace_make, aspace_map, aspace_switch, aspace_unmap, is_user_page, own_page, splhi, splx,
+    user_copy_in, user_copy_out,
 };
 use port::mcslock::IrqLock;
 use port::mem::PAGE_SIZE_4K;
 use port::proc::yield_now;
 use port::segment::{Kind, Perms, UZERO};
 
-const ROUNDS: usize = 200;
+const ROUNDS: usize = 240;
+
+/// What a round is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    /// The second writes what is there already all through the forks, so that a page may be counted
+    /// for the one and moved for the other at once.  Then it writes before the first does anything
+    /// more.  If it still had a page as one to write, a child would see that.
+    Fork,
+    /// Both write at once.  If both copied a page, what one of them wrote would be lost, or the old
+    /// page given up twice.
+    Race,
+    /// The second reads each page before the first writes it, and until it sees that.  Meanwhile
+    /// the page is moved, and there is none for a moment.  Once the first has written, the second
+    /// must see it, or it still reads the old page.
+    Chase,
+}
+
+impl Sort {
+    const fn of(round: usize) -> Sort {
+        match round % 3 {
+            0 => Sort::Fork,
+            1 => Sort::Race,
+            _ => Sort::Chase,
+        }
+    }
+}
 
 /// The pages of the space.
 const PAGES: usize = 16;
 
-/// How often each page is read before it is written, by one of the two.
-const READS: usize = 8;
-
-/// How long one waits at most for the other, which may have no CPU, with interrupts masked.
+/// How long one waits at most for the other, which may have no CPU, with interrupts masked.  In a
+/// round there may be one such wait for each page.
 const WAIT_NS: u64 = 100_000;
+
+/// How often an access may fault.  Each time but a few it is for a page that is there by then.
+const FAULTS: usize = 1000;
 
 static SPACE: IrqLock<Option<AddrSpace>> = IrqLock::new("neighbours", None);
 
 /// How far each of the two is.
 static STEPS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
-/// The last round in which the second is there, and in which the space is forked.
+/// The last round in which the second is there, in which the space is forked, and in which the second
+/// has written.
 static HERE: AtomicUsize = AtomicUsize::new(0);
 static FORKED: AtomicUsize = AtomicUsize::new(0);
+static DONE: AtomicUsize = AtomicUsize::new(0);
 
-/// The last page that the first has written, and that the second has begun to read until it sees
-/// that, counted over all rounds.
-static WRITTEN: AtomicUsize = AtomicUsize::new(0);
-static READING: AtomicUsize = AtomicUsize::new(0);
+/// For each page the last round in which the second has read it, and in which the first has moved it
+/// and written to it after that.
+static READING: [AtomicUsize; PAGES] = [const { AtomicUsize::new(0) }; PAGES];
+static MOVED: [AtomicUsize; PAGES] = [const { AtomicUsize::new(0) }; PAGES];
 
 /// How many pages were copied or taken over, and how many reads found none and looked again.
 static OWNED: AtomicUsize = AtomicUsize::new(0);
 static LOOKED_AGAIN: AtomicUsize = AtomicUsize::new(0);
 
-/// How many pages the second has seen right after the first wrote them.
-static SEEN: AtomicUsize = AtomicUsize::new(0);
+/// How many pages were moved after the second had read them, and were right when it read them again.
+static CHASED: AtomicUsize = AtomicUsize::new(0);
 
 /// Run the test and print `neighbours: self-test ok`.  At the end all memory is back.
 pub fn selftest() {
@@ -68,10 +95,10 @@ pub fn selftest() {
     aspace_free(space);
     let left = crate::pagealloc::usage_bytes().0;
     assert!(left == used, "neighbours: self-test failed: {left:#x} bytes used, not {used:#x}");
-    let counts = [&OWNED, &LOOKED_AGAIN, &SEEN].map(|count| count.load(Ordering::Relaxed));
-    let [owned, again, seen] = counts;
+    let counts = [&OWNED, &LOOKED_AGAIN, &CHASED].map(|count| count.load(Ordering::Relaxed));
+    let [owned, again, chased] = counts;
     port::println!(
-        "neighbours: self-test ok, {owned} pages owned, {again} reads looked again, {seen} pages seen"
+        "neighbours: self-test ok, {owned} pages owned, {again} reads looked again, {chased} pages moved under a reader"
     );
 }
 
@@ -112,30 +139,42 @@ fn neighbour(own: usize) {
 /// What the first of the two does in a round: fork `space` twice, and write its pages.
 fn fork_and_write(space: AddrSpace, round: usize) -> Option<[AddrSpace; 2]> {
     wait_until(|| HERE.load(Ordering::Acquire) >= round);
-    let children = [fork(space), fork(space)];
+    let children = [make_child(), make_child()];
+    children.iter().for_each(|&child| fork(space, child));
+    let sort = Sort::of(round);
     let status = splhi();
     aspace_switch(space);
     FORKED.store(round, Ordering::Release);
+    if sort == Sort::Fork {
+        wait_until(|| DONE.load(Ordering::Acquire) >= round);
+    }
     for page in 0..PAGES {
-        if round % 2 == 0 {
-            wait_until(|| READING.load(Ordering::Acquire) >= round * PAGES + page);
+        if sort == Sort::Chase {
+            wait_until(|| READING[page].load(Ordering::Acquire) >= round);
         }
-        set_word(page, 0, round);
-        WRITTEN.store(round * PAGES + page, Ordering::Release);
+        if set_word(page, 0, round) {
+            MOVED[page].store(round, Ordering::Release);
+        }
     }
     aspace_kernel();
     splx(status);
     Some(children)
 }
 
-/// What the second does: write what is there until `space` is forked, and then read and write the
-/// pages.
+/// What the second does: have all pages at hand while `space` is forked, and then write them.
 fn follow(space: AddrSpace, round: usize) -> Option<[AddrSpace; 2]> {
+    let sort = Sort::of(round);
     let status = splhi();
     aspace_switch(space);
     HERE.store(round, Ordering::Release);
     let is_forked = || {
-        (0..PAGES).for_each(|page| set_word(page, 1, round - 1));
+        for page in 0..PAGES {
+            if sort == Sort::Fork {
+                set_word(page, 1, round - 1);
+            } else {
+                word(page, 1);
+            }
+        }
         FORKED.load(Ordering::Acquire) >= round
     };
     while !wait_until(is_forked) {
@@ -145,27 +184,31 @@ fn follow(space: AddrSpace, round: usize) -> Option<[AddrSpace; 2]> {
         splhi();
         aspace_switch(space);
     }
+    if sort == Sort::Chase {
+        (0..PAGES).for_each(|page| chase(space, page, round));
+    }
     for page in 0..PAGES {
-        for _ in 0..READS {
-            let before = word(page, 1);
-            assert!(before == round - 1, "neighbours: self-test failed: {before} in {round}");
-        }
-        if round % 2 == 0 {
-            let is_aside = round % 4 == 0;
-            let read = || if is_aside { word_of(space, page, 0) } else { word(page, 0) };
-            READING.store(round * PAGES + page, Ordering::Release);
-            wait_until(|| read() == round);
-            if WRITTEN.load(Ordering::Acquire) >= round * PAGES + page {
-                let found = read();
-                assert!(found == round, "neighbours: self-test failed: {found} seen in {round}");
-                SEEN.fetch_add(1, Ordering::Relaxed);
-            }
-        }
         set_word(page, 1, round);
     }
+    DONE.store(round, Ordering::Release);
     aspace_kernel();
     splx(status);
     None
+}
+
+/// Read what the first writes in the page `page`, from before that until it is there, in each second
+/// such round as a debugger does.
+fn chase(space: AddrSpace, page: usize, round: usize) {
+    let is_aside = round % 2 == 0;
+    let read = || if is_aside { word_of(space, page, 0) } else { word(page, 0) };
+    let before = read();
+    READING[page].store(round, Ordering::Release);
+    wait_until(|| read() == round);
+    if MOVED[page].load(Ordering::Acquire) >= round {
+        let found = read();
+        assert!(found == round, "neighbours: self-test failed: {found} read in {round}");
+        CHASED.fetch_add(usize::from(before == round - 1), Ordering::Relaxed);
+    }
 }
 
 /// Wait until `is_done`, for [`WAIT_NS`] at most, and say whether it is.
@@ -180,9 +223,21 @@ fn wait_until(is_done: impl Fn() -> bool) -> bool {
     true
 }
 
-/// A copy of `space`, with which that shares each of its pages.
-fn fork(space: AddrSpace) -> AddrSpace {
+/// A new space with the tables for the pages, so that a fork to it makes none.  Else what that
+/// flushes on all CPUs may take the place of a flush that the fork has left out.
+fn make_child() -> AddrSpace {
     let child = aspace_make().expect("neighbours: self-test failed: no address space");
+    let status = splhi();
+    let has_tables = aspace_map(child, UZERO, PAGE_SIZE_4K, Perms::of(Kind::Data))
+        && aspace_unmap(child, UZERO, PAGE_SIZE_4K);
+    aspace_kernel();
+    splx(status);
+    assert!(has_tables, "neighbours: self-test failed: no page");
+    child
+}
+
+/// Have `child` share each page of `space`.
+fn fork(space: AddrSpace, child: AddrSpace) {
     let status = splhi();
     let mut forked = Forked::To(0);
     while let Forked::To(at) = forked {
@@ -191,7 +246,6 @@ fn fork(space: AddrSpace) -> AddrSpace {
     aspace_kernel();
     splx(status);
     assert!(forked == Forked::All, "neighbours: self-test failed: {forked:?}");
-    child
 }
 
 fn address(page: usize, of: usize) -> usize {
@@ -214,7 +268,7 @@ fn word_of(space: AddrSpace, page: usize, of: usize) -> usize {
 /// The word of the process `of` in the page `page` of the loaded space.
 fn word(page: usize, of: usize) -> usize {
     let mut bytes = [0; size_of::<usize>()];
-    loop {
+    for _ in 0..FAULTS {
         let copied = user_copy_in(address(page, of), &mut bytes);
         if copied.done == bytes.len() {
             return usize::from_le_bytes(bytes);
@@ -222,17 +276,20 @@ fn word(page: usize, of: usize) -> usize {
         assert!(is_user_page(copied.fault), "neighbours: self-test failed: a page is gone");
         LOOKED_AGAIN.fetch_add(1, Ordering::Relaxed);
     }
+    panic!("neighbours: self-test failed: a read of page {page} faults for ever");
 }
 
-fn set_word(page: usize, of: usize, value: usize) {
+/// Write that word, and say whether the page had to be the space's own first.
+fn set_word(page: usize, of: usize, value: usize) -> bool {
     let bytes = value.to_le_bytes();
-    loop {
+    for faults in 0..FAULTS {
         let copied = user_copy_out(address(page, of), &bytes);
         if copied.done == bytes.len() {
-            return;
+            return faults > 0;
         }
         let owned = own_page(copied.fault);
         assert!(matches!(owned, Owned::Yes), "neighbours: self-test failed: a page is not owned");
         OWNED.fetch_add(1, Ordering::Relaxed);
     }
+    panic!("neighbours: self-test failed: a write of page {page} faults for ever");
 }

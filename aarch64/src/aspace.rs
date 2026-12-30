@@ -35,8 +35,8 @@
 //! re-enables the TTBR0 walks; after freeing, the walks are disabled again
 //! so no freed table stays loaded.  They all mask interrupts themselves
 //! for as long as they hold a user root loaded for walking, and restore the
-//! state they found, a bounded number of pages at a time in the free and in
-//! [`arch_aspace_fork_pages`], so no caller is preempted partway through and resumed
+//! state they found, a bounded number of pages at a time where they map, unmap, fork or
+//! free, so no caller is preempted partway through and resumed
 //! under another space's table.  [`arch_aspace_switch`] masks them too, so
 //! the table loaded and the record of it change together.
 //!
@@ -265,7 +265,8 @@ fn user_entry(perms: port::segment::Perms) -> vm::Entry {
 /// [`port::segment::UZERO`] up to [`port::segment::USTKTOP`], above which the
 /// top root table index owns the addresses.  Returns
 /// whether every page was mapped; a page already mapped makes the call fail,
-/// leaving the pages mapped before it in place.
+/// leaving the pages mapped before it in place.  Interrupts are masked for [`STRETCH_PAGES`] pages
+/// at a time.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_map(
     aspace: usize,
