@@ -162,7 +162,7 @@ fn mirror(is_bad: bool) {
                     let name = if step == 5 { "Undo" } else { "Redo" };
                     let command = Piece { bytes: name.into(), text: TextId::Body(id), range: 0..0 };
                     let session = &mut client.user.session;
-                    let task = session.editor.run(command, None);
+                    let task = session.editor.run(command, None, &mut || None);
                     session.heed(task);
                     let _ = session.editor.settle();
                     session.tell_changes(crate::events::Origin::Mouse);
@@ -588,4 +588,19 @@ fn the_word_of_lost_events_is_an_event() {
         client.echo(&"x".repeat(200), &format!("{}/body", id.0)).unwrap();
     }
     assert!(client.read(event).unwrap().contains("doesn't read them"));
+}
+
+/// What a program cuts and pastes by events goes from and to all other programs.
+#[test]
+fn events_cut_and_paste_for_all_programs() {
+    let (mut client, id) = Client::with_file("Cut Paste\nword\n");
+    client.user.disk.snarf = Some(vec![]);
+    client.user.disk.snarf_max = 100;
+    let event = client.open(&format!("{}/event", id.0), OWRITE).unwrap();
+    client.user.session.editor.select(TextId::Body(id), 10..14).unwrap();
+    client.write(event, "MX0 3").unwrap();
+    assert_eq!(client.user.disk.snarf.as_deref(), Some(&b"word"[..]));
+    client.user.disk.snarf = Some(b"other".to_vec());
+    client.write(event, "MX4 9").unwrap();
+    assert_eq!(client.user.body(id), "Cut Paste\nother\n");
 }

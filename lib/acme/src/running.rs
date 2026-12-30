@@ -25,6 +25,12 @@ const NONE: &str = "file does not exist";
 impl Files for NoFiles {
     fn show(&mut self, _: &mut Editor) {}
     fn point(&mut self, _: i32, _: i32) {}
+    fn snarf(&mut self) -> Result<Option<Vec<u8>>, Reason> {
+        Ok(None)
+    }
+    fn set_snarf(&mut self, _: &[u8]) -> Result<(), Reason> {
+        Err(NONE.into())
+    }
     fn now(&mut self) -> u64 {
         0
     }

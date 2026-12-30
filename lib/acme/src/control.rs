@@ -349,11 +349,15 @@ impl Control {
             None
         } else {
             let argument = editor.take_argument(text, &given);
-            let run = editor.run(wanted, argument);
-            let run = run.and_then(|task| editor.settle().map(|()| task));
+            let run = session.with_snarf(files, |editor, shared| {
+                let run = editor.run(wanted, argument, shared);
+                run.and_then(|task| editor.settle().map(|()| task))
+            });
             session.heed(run).flatten()
         };
-        Ok(task.is_some_and(|task| session.perform(task, files)))
+        let is_end = task.is_some_and(|task| session.perform(task, files));
+        session.share_snarf(files);
+        Ok(is_end)
     }
 }
 

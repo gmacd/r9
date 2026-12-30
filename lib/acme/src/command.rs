@@ -19,7 +19,7 @@
 
 use alloc::vec::Vec;
 
-use crate::editor::{Editor, Error, Piece, Side, Task, TextId};
+use crate::editor::{Editor, Error, Piece, Shared, Side, Task, TextId};
 use crate::pane::Run;
 
 /// The names of the commands that are done here.
@@ -29,11 +29,12 @@ pub(crate) const OWN: [&[u8]; 11] = [
 ];
 
 impl Editor {
-    /// Run `command`, or have the program do so.
+    /// Run `command`, or have the program do so.  `Paste` takes what `shared` gives.
     pub(crate) fn run(
         &mut self,
         command: Piece,
         argument: Option<Piece>,
+        shared: Shared,
     ) -> Result<Option<Task>, Error> {
         let mut words = command.bytes.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
         let Some(name) = words.next() else { return Ok(None) };
@@ -44,7 +45,7 @@ impl Editor {
                 let Some(last) = self.last else { return Ok(None) };
                 match name {
                     b"Cut" => drop(self.cut(last, Run::Single)?),
-                    b"Paste" => drop(self.paste(last, Run::Single)?),
+                    b"Paste" => drop(self.paste(last, Run::Single, shared)?),
                     _ => {
                         if let Some(bytes) = self.selected(last)? {
                             self.set_snarf(bytes);

@@ -577,6 +577,12 @@ impl Files for Racing<'_> {
     fn pid(&mut self) -> u64 {
         self.pid
     }
+    fn snarf(&mut self) -> Result<Option<Vec<u8>>, Reason> {
+        self.disk.snarf()
+    }
+    fn set_snarf(&mut self, bytes: &[u8]) -> Result<(), Reason> {
+        self.disk.set_snarf(bytes)
+    }
     fn now(&mut self) -> u64 {
         0
     }

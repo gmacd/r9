@@ -5,6 +5,7 @@ mod edited;
 mod looked;
 mod served;
 mod shared;
+mod snarfed;
 
 extern crate std;
 
@@ -72,6 +73,11 @@ struct Disk {
     pace: u64,
     /// Where the mouse was moved to last.
     pointed: Option<(i32, i32)>,
+    /// What was cut last in any program, if there is a place for it, and the most it takes.
+    snarf: Option<Vec<u8>>,
+    snarf_max: usize,
+    /// Why the place for it can't be opened.
+    snarf_fault: Option<&'static str>,
 }
 
 fn split(path: &str) -> (&str, &str) {
@@ -201,6 +207,20 @@ impl Files for Disk {
 
     fn point(&mut self, x: i32, y: i32) {
         self.pointed = Some((x, y));
+    }
+
+    fn snarf(&mut self) -> Result<Option<Vec<u8>>, Reason> {
+        self.snarf_fault.map_or(Ok(self.snarf.clone()), |why| Err(why.into()))
+    }
+
+    /// What there is room for stays, as in the window system.
+    fn set_snarf(&mut self, bytes: &[u8]) -> Result<(), Reason> {
+        if let Some(why) = self.snarf_fault {
+            return Err(why.into());
+        }
+        let snarf = self.snarf.as_mut().ok_or("file does not exist")?;
+        *snarf = bytes[..bytes.len().min(self.snarf_max)].to_vec();
+        if bytes.len() > self.snarf_max { Err("too much text for snarf".into()) } else { Ok(()) }
     }
 
     fn now(&mut self) -> u64 {

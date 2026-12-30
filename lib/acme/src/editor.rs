@@ -166,6 +166,9 @@ pub enum Side {
     Right,
 }
 
+/// Gives what was cut or copied last in any program, or `None` when that is not known.
+pub type Shared<'a> = &'a mut dyn FnMut() -> Option<Vec<u8>>;
+
 pub struct Editor {
     pub(crate) desk: Desk,
     last_id: u64,
@@ -177,6 +180,8 @@ pub struct Editor {
     pub(crate) watches: Vec<Watch>,
     /// What was cut or copied last.
     snarf: Vec<u8>,
+    /// Whether that was here, and other programs can't have it yet.
+    is_snarf_new: bool,
     /// The text in which something was selected or typed last, if it is still there.
     pub(crate) last: Option<TextId>,
     /// The column where the user did that last, which may be gone.
@@ -205,6 +210,7 @@ impl Editor {
             uses: 0,
             watches: Vec::new(),
             snarf: Vec::new(),
+            is_snarf_new: false,
             last: None,
             active: None,
             era: 0,
@@ -726,6 +732,17 @@ impl Editor {
 
     pub fn set_snarf(&mut self, bytes: Vec<u8>) {
         self.snarf = bytes;
+        self.is_snarf_new = true;
+    }
+
+    /// What was cut or copied here, until [`share_snarf`](Editor::share_snarf) is called after that.
+    pub fn new_snarf(&self) -> Option<&[u8]> {
+        self.is_snarf_new.then_some(&self.snarf)
+    }
+
+    /// Take it that other programs have what was cut or copied here.
+    pub fn share_snarf(&mut self) {
+        self.is_snarf_new = false;
     }
 
     /// A copy of what is selected in `id`, if anything is.
@@ -743,14 +760,20 @@ impl Editor {
         pane.begin(run);
         pane.edit(range.clone(), b"")?;
         pane.move_to(range.start);
-        self.snarf = bytes;
+        self.set_snarf(bytes);
         Ok(true)
     }
 
     /// Put what was cut or copied last in place of the selection, and select it.  Return
-    /// false when there is nothing.
-    pub(crate) fn paste(&mut self, id: TextId, run: Run) -> Result<bool, Error> {
+    /// false when there is nothing.  That is what `shared` gives, unless that is nothing or
+    /// something was cut here that others can't have yet.
+    pub(crate) fn paste(&mut self, id: TextId, run: Run, shared: Shared) -> Result<bool, Error> {
         let mut pane = self.desk.pane_mut(id)?;
+        if !self.is_snarf_new
+            && let Some(bytes) = shared().filter(|bytes| !bytes.is_empty())
+        {
+            self.snarf = bytes;
+        }
         if self.snarf.is_empty() {
             return Ok(false);
         }

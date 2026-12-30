@@ -129,6 +129,14 @@
 //! What can be undone, the marks of `Edit`, what was cut last and where something was selected last
 //! are not in a dump.  Windows get new numbers.
 //!
+//! # What was cut
+//!
+//! `Cut`, `Snarf` and the like write what was cut to `/dev/snarf`, by [`Session::share_snarf`], and
+//! `Paste` takes what is there, so that it goes from any window to any other.  The editor has its
+//! own copy, which is pasted when there is no such file, when it is empty, and when it couldn't be
+//! written.  A text that is too large for it is only in the editor, which is said, and then
+//! the file is empty, so that no older text is pasted for it.
+//!
 //! # What takes long
 //!
 //! All of this is done before the next message is taken.  Before a file of [`LONG`] bytes or
@@ -154,7 +162,7 @@ use input::{Key, Pointer};
 use crate::body::BodyId;
 use crate::commands::{Commands, Job};
 use crate::dump::{self, Dump, TopTag, Wanted};
-use crate::editor::{Editor, Error, Piece, Side, Task, TextId, Track, WindowId, copied};
+use crate::editor::{Editor, Error, Piece, Shared, Side, Task, TextId, Track, WindowId, copied};
 use crate::events::{IS_OWN, Origin, Pointed};
 use crate::names;
 
@@ -188,6 +196,13 @@ const ASIDE: &str = ".~old";
 /// What is said after an error in the middle of the only copy.
 const DAMAGED: &str = "; the file is damaged, and the whole text is only in the window";
 
+/// The file with what was cut or copied last in any window, as messages name it.
+const SNARF: &str = "/dev/snarf";
+
+/// What is said when that can't be read, and when it doesn't take a text.
+const OWN: &str = "; what was cut in acme last is pasted";
+const ALONE: &str = "; what was cut can be pasted only in acme";
+
 /// The bytes of a file that may take long to read or write.
 const LONG: usize = 128 << 10;
 
@@ -211,7 +226,7 @@ const REFUSALS: [&str; 8] = [
 ];
 
 /// The names of the commands that are done here, besides those of [`command`](crate::command).
-const OWN: [&[u8]; 11] = [
+const COMMANDS: [&[u8]; 11] = [
     b"Exit", b"Putall", b"Dump", b"Load", b"Get", b"Put", b"Edit", b"Look", b"Zerox", b"Kill",
     b"ID",
 ];
@@ -219,7 +234,7 @@ const OWN: [&[u8]; 11] = [
 /// Whether the first word of `command` is the name of a command that is no program.
 fn is_own(command: &[u8]) -> bool {
     let name = command.split(u8::is_ascii_whitespace).find(|word| !word.is_empty());
-    name.is_some_and(|name| crate::command::OWN.contains(&name) || OWN.contains(&name))
+    name.is_some_and(|name| crate::command::OWN.contains(&name) || COMMANDS.contains(&name))
 }
 
 /// The files, as the system calls reach them by their paths.
@@ -228,6 +243,10 @@ pub trait Files {
     fn show(&mut self, editor: &mut Editor);
     /// Move the mouse to a point of the screen, if that can be done.
     fn point(&mut self, x: i32, y: i32);
+    /// What was cut or copied last in any program, or `None` when there is no place for that.
+    fn snarf(&mut self) -> Result<Option<Vec<u8>>, Reason>;
+    /// Have that be `bytes`.  After an error it may be a part of them.
+    fn set_snarf(&mut self, bytes: &[u8]) -> Result<(), Reason>;
     /// The number of this program, which no other has while it lives.
     fn pid(&mut self) -> u64;
     /// The time in milliseconds, from any start.
@@ -469,10 +488,31 @@ impl Session {
 
     /// Take a message of the mouse, and return whether the program is to end.
     pub fn mouse(&mut self, message: Pointer, files: &mut impl Files) -> bool {
-        let result = self.editor.mouse(message);
+        let result = self.with_snarf(files, |editor, shared| editor.mouse(message, shared));
         let is_end = self.heed(result).flatten().is_some_and(|task| self.perform(task, files));
         self.tell_changes(Origin::Mouse);
         is_end
+    }
+
+    /// Do `work`, which may paste what was cut in any program.
+    pub(crate) fn with_snarf<T>(
+        &mut self,
+        files: &mut impl Files,
+        work: impl FnOnce(&mut Editor, Shared) -> T,
+    ) -> T {
+        self.share_snarf(files);
+        let mut why = None;
+        let mut shared = || {
+            files.snarf().unwrap_or_else(|err| {
+                why = Some(err);
+                None
+            })
+        };
+        let result = work(&mut self.editor, &mut shared);
+        if let Some(why) = why {
+            self.say(&self.dir.clone(), &format!("{SNARF}: {why}{OWN}\n"));
+        }
+        result
     }
 
     /// Do what the editor can't, and return whether the program is to end.
@@ -519,6 +559,23 @@ impl Session {
             let name = lossy(self.editor.name(id).unwrap_or_default());
             self.say(&dir, &format!("{name}: the program that has its events doesn't read them\n"));
             self.editor.tell_changes(Origin::File);
+        }
+    }
+
+    /// Have other programs get what was cut or copied here since the last call.  When it can't be
+    /// told to them, they are to get nothing rather than what was cut before it, and so is
+    /// [`Files::snarf`], after which this editor pastes its own.  If that fails too, the next call
+    /// tries again.
+    pub fn share_snarf(&mut self, files: &mut impl Files) {
+        let Some(bytes) = self.editor.new_snarf() else { return };
+        match files.set_snarf(bytes) {
+            Err(why) if !why.is_not_found() => {
+                if files.set_snarf(b"").is_ok() {
+                    self.editor.share_snarf();
+                    self.say(&self.dir.clone(), &format!("{SNARF}: {why}{ALONE}\n"));
+                }
+            }
+            _ => self.editor.share_snarf(),
         }
     }
 

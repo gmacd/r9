@@ -26,7 +26,10 @@
 //! done after it.  A file server that doesn't answer holds up the program until it is killed or
 //! its window deleted.
 //!
-//! The window's size is asked for once, in [`main`], and what was cut stays in the editor.
+//! When the window gets another size, a picture isn't shown and says so, or the mouse does, and all
+//! is laid out and drawn anew.  `mouse` is opened before the pictures, so that none is missed.  What
+//! is cut goes to `/dev/snarf`, which all windows have, before a command runs or the program waits,
+//! and is taken from there when it is pasted.
 
 #![no_std]
 #![no_main]
@@ -156,6 +159,7 @@ fn serve(
                 break;
             }
         }
+        session.share_snarf(disk);
         programs.carry_out(session);
         programs.look(session);
         programs.answer(session);
@@ -182,6 +186,10 @@ fn take(session: &mut Session, disk: &mut Disk, input: &mut Input) -> Result<boo
                 (len, false)
             }
             Ok(Some((Message::Mouse(pointer), len))) => (len, session.mouse(pointer, disk)),
+            Ok(Some((Message::Resized, len))) => {
+                disk.draw_all(&mut session.editor)?;
+                (len, false)
+            }
             Ok(Some((Message::Turn, len))) => {
                 input.give_turn();
                 (len, false)

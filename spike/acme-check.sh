@@ -1,7 +1,8 @@
 #!/bin/sh
 # Boot the aarch64 kernel on QEMU's virt machine with a disk, and edit files with acme in a
 # window, with the machine's USB mouse and keyboard, by QEMU's monitor.
-# usage: acme-check.sh
+# usage: acme-check.sh [windows]
+# With `windows` it does what acme-windows.sh says, and else this:
 # Passes when a file is opened from a directory by the mouse, changed, saved and undone; one
 # that somebody else changed, and text that isn't saved, need to be asked for twice; a file of
 # 2 MB on the disk is saved with 200 quick keys in it, in order; a file that is bound to another
@@ -91,6 +92,7 @@ echo over >$1
 end of script
 cargo xtask mkfs "$dir/disk" 32M "$dir/files" >/dev/null 2>&1 || { echo "acme-check: no image"; exit 1; }
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt --no-windows --disk "$dir/disk") || exit 1
+part=${1:-}
 set -- $args
 
 mkfifo "$dir/monitor.in" "$dir/monitor.out" "$dir/keys"
@@ -163,6 +165,13 @@ go() {
     wait_for "no cursor at $1 $2" has_pixels "$1,$2,000000" "$(($1 + 1)),$(($2 + 1)),ffffff"
 }
 
+# See that acme has moved the mouse to the character whose left upper corner is $1, $2.
+expect_moved() {
+    mouse_x=$(($1 + 5)) mouse_y=$(($2 + 10))
+    wait_for "the mouse is not moved to $mouse_x $mouse_y" \
+        has_pixels "$mouse_x,$mouse_y,000000" "$((mouse_x + 1)),$((mouse_y + 1)),ffffff"
+}
+
 # Click a button at a place.  The monitor has 4 for the middle one and 2 for the right.
 left=1 middle=4 right=2
 click() {
@@ -213,13 +222,24 @@ command() {
     click $middle $((end_x + 5)) 84
 }
 
-tag=e4f8fc body=fffee6 blank=f4f4f0 filled=101870
+tag=e4f8fc body=fffee6 blank=f4f4f0 filled=101870 selection=ece494
+# Open the files $1 in a new window, whose first tag is at the height 74.
+start() {
+    echo "window -r 10 30 1000 700 acme $1 &" >&4
+    wait_for "no window for $1" has_pixels 500,84,$tag "16,84,ffffff" 800,400,$blank
+}
+
 wait_for "no shell was started" grep -qF 'init: starting rc' "$dir/log"
 shell "acme" "acme: no window: run it as"
 shell "wsys && mount /srv/wsys /mnt && echo windows^' can come'" "windows can come"
 shell "fn has { x=\`{cat \$1}; ~ \$\"x \$2 }; echo can^' look'" "can look"
 shell "fn gone { ! ps | grep acme >/dev/null }; echo can^' count'" "can count"
 shell "mkdir /tmp/t /tmp/t/s; echo one >/tmp/t/a; cd /tmp/t; echo files^' are there'" "files are there"
+
+if [ "$part" = windows ]; then
+    . spike/acme-windows.sh
+    exit
+fi
 
 # A directory, and in it the file a, which gets the room under the names.
 echo "window -r 10 30 1000 700 acme &" >&4
@@ -228,6 +248,7 @@ click $right 30 104
 top=196
 box="16,$((top + 10))"
 wait_for "the file is not opened" has_pixels "500,$((top + 10)),$tag" "$box,ffffff" "500,$((top - 1)),404048"
+expect_moved 26 $((top + 20))
 
 go 200 600
 type_keys x y ret
@@ -264,12 +285,6 @@ shell "if(! gone) echo it^' is there'" "it is there"
 run "Newcol Kill Exit" 30 Exit
 until_shell gone "Exit leaves a process"
 wait_for "the window is still there" has_pixels 500,400,304050
-
-# Open the files $1 in a new window, whose first tag is at the height 74.
-start() {
-    echo "window -r 10 30 1000 700 acme $1 &" >&4
-    wait_for "no window for $1" has_pixels 500,84,$tag "16,84,ffffff" 800,400,$blank
-}
 
 # 200 keys, 8 of them at once, as QEMU keeps no more that the machine hasn't asked for.  The
 # caret goes through rows of 48 columns.
@@ -315,18 +330,21 @@ until_shell gone "a kill leaves a process"
 # Button 3 at a line that grep printed opens the file there, and has the line selected.  Three
 # clicks at one word go to the next one, the one after it, and around the end to the word itself.
 shell "cp /n/disk/c c; grep -n needle c /dev/null >g; has g 'c:12: needle' && echo g^' is made'" "g is made"
-selection=ece494
 row() { echo $((top + 20 + 20 * ($1 - 1) + 1)); }
 start g
 click $right 50 104
 wait_for "line 12 is not selected" has_pixels "500,$((top + 10)),$tag" "26,$(row 12),$selection" \
     "26,$(row 11),$body" "26,$(row 13),$body"
+expect_moved 26 $(($(row 12) - 1))
 click $right 40 $(($(row 14) + 9))
 wait_for "the next word is not found" has_pixels "26,$(row 17),$selection" "26,$(row 14),$body"
+expect_moved 26 $(($(row 17) - 1))
 click $right 40 $(($(row 14) + 9))
 wait_for "the word after it is not found" has_pixels "26,$(row 19),$selection" "26,$(row 17),$body"
+expect_moved 26 $(($(row 19) - 1))
 click $right 40 $(($(row 14) + 9))
 wait_for "the first word is not found again" has_pixels "26,$(row 14),$selection" "26,$(row 19),$body"
+expect_moved 26 $(($(row 14) - 1))
 shell "kill acme | rc; echo finders^' were killed'" "finders were killed"
 until_shell gone "a kill leaves a process"
 

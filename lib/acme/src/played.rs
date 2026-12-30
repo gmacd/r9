@@ -86,7 +86,7 @@ impl Player {
     /// Send the mouse, and leave what is wrong to the caller.
     pub fn send(&mut self) -> Result<(), Error> {
         self.pointer.ms = self.pointer.ms.wrapping_add(10);
-        let task = self.editor.mouse(self.pointer);
+        let task = self.editor.mouse(self.pointer, &mut || None);
         self.hear(&task);
         self.tasks.extend(task?);
         Ok(())
@@ -467,7 +467,7 @@ fn act(random: &mut Random, p: &mut Player) -> (Result<(), Error>, Allowed) {
             let last = p.editor.last;
             let bodies = text.window().or(last.and_then(TextId::window)).map(Body);
             let result = if p.editor.text(text).is_ok() {
-                let result = p.editor.run(command, None).map(drop);
+                let result = p.editor.run(command, None, &mut || None).map(drop);
                 p.hear(&result);
                 result.and(p.editor.settle())
             } else {
@@ -565,7 +565,8 @@ fn poor_act(random: &mut Random, p: &mut Player, limit: usize) -> (Result<(), Er
         1 => with_allocations(limit, || p.editor.key(Key::Typed(ESC))),
         2 => {
             p.pointer.buttons ^= 1 << random.below(3);
-            let result = with_allocations(limit, || p.editor.mouse(p.pointer)).map(drop);
+            let result =
+                with_allocations(limit, || p.editor.mouse(p.pointer, &mut || None)).map(drop);
             p.hear(&result);
             result
         }

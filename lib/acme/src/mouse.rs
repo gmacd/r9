@@ -55,7 +55,7 @@ use core::mem::replace;
 use input::Pointer;
 
 use crate::desk::{Boxed, Hit};
-use crate::editor::{Editor, Error, Piece, Task, TextId, WindowId};
+use crate::editor::{Editor, Error, Piece, Shared, Task, TextId, WindowId};
 use crate::look;
 use crate::pane::Run;
 use crate::view::Button;
@@ -147,8 +147,8 @@ pub enum Edit {
 }
 
 impl Editor {
-    /// Take a message of the mouse.
-    pub fn mouse(&mut self, message: Pointer) -> Result<Option<Task>, Error> {
+    /// Take a message of the mouse.  `shared` is called only when something is pasted.
+    pub fn mouse(&mut self, message: Pointer, shared: Shared) -> Result<Option<Task>, Error> {
         let before = self.buttons;
         self.buttons = self.meant(message.held(), self.pointer.held());
         self.pointer = message;
@@ -165,7 +165,7 @@ impl Editor {
         }
         for (bit, button) in BUTTONS {
             if before & !self.buttons & bit != 0 {
-                add(self.release(button));
+                add(self.release(button, shared));
             }
         }
         if before & self.buttons == 0 {
@@ -174,7 +174,7 @@ impl Editor {
         }
         for (bit, button) in BUTTONS {
             if self.buttons & !before & bit != 0 {
-                add(self.press(button).map(|()| None));
+                add(self.press(button, shared).map(|()| None));
             }
         }
         add(self.settle().map(|()| None));
@@ -246,13 +246,13 @@ impl Editor {
         matches!(self.hold, Hold::Chord { text: held, .. } if held == text)
     }
 
-    fn press(&mut self, button: Button) -> Result<(), Error> {
+    fn press(&mut self, button: Button, shared: Shared) -> Result<(), Error> {
         self.era += 1;
         let click = self.click.take();
         match (self.hold, button) {
             (Hold::Free, _) => self.start(button, click),
-            (Hold::Select { text }, _) => self.chord(text, None, button),
-            (Hold::Chord { text, last }, _) => self.chord(text, last, button),
+            (Hold::Select { text }, _) => self.chord(text, None, button, shared),
+            (Hold::Chord { text, last }, _) => self.chord(text, last, button, shared),
             (Hold::Sweep { text, button: Button::Middle, .. }, Button::Left) => {
                 self.hold = Hold::Sweep { text, button: Button::Middle, has_argument: true };
                 Ok(())
@@ -305,7 +305,13 @@ impl Editor {
     }
 
     /// Cut or paste with button 1 held, or take back what the other button did.
-    fn chord(&mut self, text: TextId, last: Option<Chord>, button: Button) -> Result<(), Error> {
+    fn chord(
+        &mut self,
+        text: TextId,
+        last: Option<Chord>,
+        button: Button,
+        shared: Shared,
+    ) -> Result<(), Error> {
         let edit = if button == Button::Middle { Edit::Cut } else { Edit::Paste };
         if let Some(last) = last.filter(|last| last.is_done || last.edit != edit) {
             if !last.is_done || last.edit == edit {
@@ -321,7 +327,7 @@ impl Editor {
         }
         let result = match edit {
             Edit::Cut => self.cut(text, Run::Chord),
-            Edit::Paste => self.paste(text, Run::Chord),
+            Edit::Paste => self.paste(text, Run::Chord, shared),
         };
         let is_nothing = result == Ok(false);
         let last = Chord { edit, is_done: result.is_ok() };
@@ -353,7 +359,7 @@ impl Editor {
         Ok(())
     }
 
-    fn release(&mut self, button: Button) -> Result<Option<Task>, Error> {
+    fn release(&mut self, button: Button, shared: Shared) -> Result<Option<Task>, Error> {
         let Pointer { x, y, .. } = self.pointer;
         match self.hold {
             Hold::Select { .. } | Hold::Chord { .. } if button == Button::Left => {
@@ -370,7 +376,7 @@ impl Editor {
             }
             Hold::Sweep { text, button: held, has_argument } if button == held => {
                 self.give_up();
-                return self.finish(text, button, has_argument);
+                return self.finish(text, button, has_argument, shared);
             }
             _ => (),
         }
@@ -383,6 +389,7 @@ impl Editor {
         text: TextId,
         button: Button,
         has_argument: bool,
+        shared: Shared,
     ) -> Result<Option<Task>, Error> {
         let Pointer { x, y, .. } = self.pointer;
         let mut pane = self.desk.pane_mut(text)?;
@@ -413,7 +420,7 @@ impl Editor {
         }
         let command = self.piece(text, range)?;
         let argument = if has_argument { self.argument()? } else { None };
-        self.run(command, argument)
+        self.run(command, argument, shared)
     }
 
     /// What button 1 pointed at last.
