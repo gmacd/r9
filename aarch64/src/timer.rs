@@ -1,11 +1,12 @@
 //! The EL1 virtual timer: a periodic tick and a monotonic clock.
 //!
-//! The tick handler adds one period to the compare value rather than the
+//! The tick handler adds whole periods to the compare value rather than the
 //! period to the counter, so the tick rate does not drift with interrupt
-//! latency.  Ticks that fall due while interrupts are masked or the machine is
-//! stalled are not lost: they are taken one after another until the compare
-//! value is ahead of the counter again.  The monotonic clock is read from the
-//! counter, which never runs backwards.
+//! latency.  All ticks that fall due while interrupts are masked, the machine is
+//! stalled or the handler runs are taken as one.  Taken one after another they could keep a CPU
+//! from ever leaving the interrupt: with fewer CPUs than QEMU emulates, the host may take longer
+//! than a period to run the one whose turn it is to have a lock.
+//! The monotonic clock is read from the counter, which never runs backwards.
 //!
 //! The registers are in the Arm ARM, DDI 0487 M.d, D24.10: CNTFRQ_EL0
 //! (D24.10.1), CNTVCT_EL0 (D24.10.26), CNTV_CTL_EL0 (D24.10.28), and
@@ -46,7 +47,7 @@ const SELFTEST_OVERDUE_LOOKS: u64 = 10_000_000;
 static FREQ: AtomicU64 = AtomicU64::new(0);
 static PERIOD: AtomicU64 = AtomicU64::new(0);
 
-/// The ticks that each CPU has taken.
+/// The periods for which each CPU has taken a tick.
 static TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// The virtual count, CNTVCT_EL0.
@@ -116,13 +117,14 @@ fn counter_to_ns(counter: u64, freq: u64) -> u64 {
     (counter / freq) * 1_000_000_000 + (counter % freq) * 1_000_000_000 / freq
 }
 
-/// The next compare value: the current one plus one period.
-fn next_compare(compare: u64, period: u64) -> u64 {
-    compare + period
+/// How many periods lie between the compare value of the tick that is taken at `now` and the
+/// next: one, or as many as it takes for that to be ahead of `now`.
+fn periods_due(compare: u64, now: u64, period: u64) -> u64 {
+    now.saturating_sub(compare) / period + 1
 }
 
-/// Add one period to the compare value, count the tick, on CPU 0 drive the sleep
-/// hook so timed sleeps end at their deadline, and count the tick against
+/// On CPU 0 drive the sleep hook so timed sleeps end at their deadline, then
+/// move the compare value on and count the periods, and count one tick against
 /// this CPU's slice in its [`Mach`](port::mach::Mach), marking a reschedule
 /// due once the running process has used a
 /// [`SLICE_TICKS`](port::proc::SLICE_TICKS)-tick slice.  The mark is all the
@@ -130,13 +132,14 @@ fn next_compare(compare: u64, period: u64) -> u64 {
 /// [`preempt_check`](port::proc::preempt_check), which reads it after the
 /// handlers have run and the interrupt is ended at the GIC.
 fn tick_handler(_id: usize) {
-    let compare = next_compare(read_compare(), PERIOD.load(Ordering::Relaxed));
-    write_compare(compare);
     let cpu = cpu_id();
-    TICKS[cpu].fetch_add(1, Ordering::Relaxed);
     if cpu == 0 {
         port::sleep::timer_tick();
     }
+    let (compare, period) = (read_compare(), PERIOD.load(Ordering::Relaxed));
+    let periods = periods_due(compare, counter_in_order(), period);
+    write_compare(compare + periods * period);
+    TICKS[cpu].fetch_add(periods, Ordering::Relaxed);
     let mach = port::mach::mach();
     let used = mach.slice_ticks.fetch_add(1, Ordering::Relaxed) + 1;
     if used >= port::proc::SLICE_TICKS {
@@ -144,7 +147,7 @@ fn tick_handler(_id: usize) {
     }
 }
 
-/// The number of ticks that this CPU has taken.  Interrupts must be masked.
+/// The number of periods for which this CPU has taken a tick.  Interrupts must be masked.
 fn ticks() -> u64 {
     TICKS[cpu_id()].load(Ordering::Relaxed)
 }
@@ -370,12 +373,15 @@ mod tests {
         assert_eq!(HZ * tick_period(QEMU_FREQ), 62_499_960);
     }
 
+    /// Ticks that were missed are taken as one, and the next is in step with those before.
     #[test]
-    fn the_compare_value_advances_one_period_per_tick() {
-        let period = tick_period(QEMU_FREQ);
-        let first = next_compare(1_000_000, period);
-        assert_eq!(first, 1_520_833);
-        assert_eq!(first + 11 * period, 1_000_000 + 12 * period);
+    fn the_next_tick_is_the_first_that_is_ahead() {
+        for (now, periods) in [(1000, 1), (1099, 1), (1100, 2), (1101, 2), (9950, 90)] {
+            assert_eq!(periods_due(1000, now, 100), periods, "at {now}");
+            let next = 1000 + periods * 100;
+            assert!(next > now && next - now <= 100, "at {now}");
+        }
+        assert_eq!(periods_due(1000, 999, 100), 1);
     }
 
     #[test]
@@ -387,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_of_overdue_ticks_passes_the_self_test() {
+    fn overdue_ticks_pass_the_self_test() {
         let start = Snapshot { before: 1000, ticks: 5, compare: 1090, after: 1001 };
         let stalled = Snapshot { before: 9000, ticks: 5, compare: 1090, after: 9001 };
         let caught_up = Snapshot { before: 9002, ticks: 85, compare: 9090, after: 9003 };
