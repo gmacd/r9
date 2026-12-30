@@ -44,6 +44,8 @@ const RECORD_ALIGN: usize = align_of::<usize>();
 #[derive(Clone, Copy)]
 pub struct Crash {
     pid: Pid,
+    /// Whom it is for besides the host's owner.
+    owner: Option<Maker>,
     name: [u8; NAME_LEN],
     reason: DeathReason,
     program: ProgramFile,
@@ -62,6 +64,7 @@ impl Crash {
     const fn new() -> Crash {
         Crash {
             pid: 0,
+            owner: None,
             name: [0; NAME_LEN],
             reason: DeathReason::new(),
             program: ProgramFile::new(),
@@ -162,7 +165,9 @@ pub(super) fn record(reason: DeathReason, links: Links) {
     let mut crash = Crash::new();
     (crash.pid, crash.reason, crash.pc, crash.lr) = (me, reason, links.pc, links.lr);
     let (stack, interrupted) = with_table(|table| {
-        let proc = &table.procs[table.slot_of(me).expect("crash: process has no slot")];
+        let idx = table.slot_of(me).expect("crash: process has no slot");
+        crash.owner = Maker::who_controls(table, idx);
+        let proc = &table.procs[idx];
         crash.name = proc.name;
         crash.program = proc.program;
         let interrupted = proc.notes.as_ref().and_then(|notes| notes.interrupted());
@@ -185,7 +190,8 @@ pub(super) fn record(reason: DeathReason, links: Links) {
     });
 }
 
-/// The crashes that are kept, the oldest first.
+/// The crashes that are kept, the oldest first, and but for the host's owner only those of one's own
+/// processes.
 pub fn all() -> crate::Result<Vec<Crash>> {
     let mut all = Vec::new();
     all.try_reserve_exact(NCRASH).map_err(|_| ERR_NOMEM)?;
@@ -193,6 +199,9 @@ pub fn all() -> crate::Result<Vec<Crash>> {
         let first = crashes.next + NCRASH - crashes.len;
         all.extend((first..first + crashes.len).map(|at| &crashes.slots[at % NCRASH]));
     });
+    if !is_host_owner() {
+        all.retain(|crash: &Crash| crash.owner.is_some_and(|owner| owner.is_caller()));
+    }
     Ok(all)
 }
 

@@ -36,7 +36,8 @@
 //! What is written to `note` is sent to the process, and to `notepg` to every process
 //! in its note group but the one that writes, as [`note`](crate::proc::note) says: up to
 //! a NUL and cut to 128 bytes, and otherwise as it is, a newline too.  A write of more
-//! than 512 bytes is refused.  Both open to write only, by anybody.  `noteid` reads as
+//! than 512 bytes is refused.  Both open to write only.  A note to a group passes over the processes
+//! that the one who writes may send none.  `noteid` reads as
 //! the number of the group, in decimal, which is 0 for a kernel process, and nothing
 //! after it.  Of Plan 9's files, the read of `note` and the write of `noteid` are left
 //! out.
@@ -61,6 +62,10 @@
 //! the names as `rc` takes them, and then `cd` and the current directory.  One that is kept after
 //! a fault has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
 //! program.
+//!
+//! Only the process's user and the host's owner may use the files but `status`, `args` and `ns`, as
+//! each read and write asks, and in `crash` others see only what ended of their own.  A process
+//! that has [changed its user](crate::proc::become_user) is the host's owner's until its next exec.
 //!
 //! `crash` reads as the last programs that a fault ended, the oldest first, each as
 //! [`Crash`](crate::proc::crash::Crash) says.  Writing `clear` to it, with space around it
@@ -164,6 +169,14 @@ impl File {
             File::Note | File::NoteGroup => (false, true),
             _ => (true, false),
         }
+    }
+
+    /// Whether only the process's user and the host's owner may open it.  Each read and write asks
+    /// again, since the process may have another user than at the open, or the one that uses the
+    /// file.
+    fn is_private(self) -> bool {
+        use File::*;
+        !matches!(self, Dir | Status | Args | Space | Crash | Broken)
     }
 
     /// The name of one that only the root has.
@@ -529,18 +542,25 @@ impl Dev for Processes {
         dev::record_of(dev::PROC, chan.qid(), name).encode(buf)
     }
 
-    fn owner(&self, _qid: Qid) -> Owner {
-        Owner::Host
+    fn owner(&self, qid: Qid) -> Owner {
+        proc::owner_of(file_at(qid).0).map_or(Owner::Host, Owner::Maker)
     }
 
-    /// Each file goes the ways that it opens.
+    /// Everybody can see what runs, with which arguments and in which name space, and the process's
+    /// user and the host's owner all else.
     fn perm(&self, qid: Qid) -> crate::Result<u32> {
-        Ok(match file_at(qid).1 {
+        let (pid, file) = file_at(qid);
+        if pid != 0 {
+            proc::info(pid)?;
+        }
+        Ok(match file {
             File::Dir => 0o555,
+            File::Crash | File::Broken => 0o644,
+            file if !file.is_private() => 0o444,
             file => match file.ways() {
-                (true, true) => 0o666,
-                (true, false) => 0o444,
-                _ => 0o222,
+                (true, true) => 0o660,
+                (true, false) => 0o440,
+                _ => 0o220,
             },
         })
     }
@@ -577,6 +597,9 @@ impl Dev for Processes {
             return dev::read_records_with_len(dev::PROC, offset, buf, entries);
         }
         let (pid, file) = file_of(chan);
+        if file.is_private() {
+            dev::check(self, chan.qid(), 4)?;
+        }
         match file {
             File::Dir => {
                 proc::info(pid)?;
@@ -626,7 +649,7 @@ impl Dev for Processes {
             proc::set_broken_limit(number.ok_or(ERR_BADARG)?)?;
             return Ok(buf.len());
         }
-        proc::info(pid)?;
+        dev::check(self, chan.qid(), 2)?;
         match file {
             File::Note => note::post(pid, &Note::new(buf)?)?,
             File::NoteGroup => note::post_group(pid, &Note::new(buf)?)?,

@@ -148,3 +148,152 @@ fn the_owner_finds_a_process() {
     assert_eq!(forks(), NPROC_KEPT);
     reset_for_test();
 }
+
+/// The process `pid` has run another program.
+fn exec(pid: Pid) {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("it lives");
+        table.procs[idx].is_closed = false;
+    });
+}
+
+/// A process of the user `name` that has run another program since it became that.
+fn process_of(name: &str) -> Pid {
+    let pid = process(name);
+    if name != "r9" {
+        become_user(user(name)).expect("the owner may");
+        exec(pid);
+    }
+    pid
+}
+
+/// Open the file `name` of the process `pid`.
+fn open(pid: Pid, name: &str, mode: u64) -> crate::Result<Arc<Chan>> {
+    let ns = crate::namespace::boot()?;
+    let path = std::format!("#p/{pid}/{name}");
+    crate::dev::open(crate::namespace::lookup(&ns, path.as_bytes(), true)?, mode)
+}
+
+const PRIVATE: [(&str, u64); 13] = [
+    ("ctl", ORDWR),
+    ("ctl", OREAD),
+    ("regs", OREAD),
+    ("regs", OWRITE),
+    ("fpregs", ORDWR),
+    ("mem", OREAD),
+    ("mem", ORDWR),
+    ("note", OWRITE),
+    ("notepg", OWRITE),
+    ("noteid", OREAD),
+    ("fd", OREAD),
+    ("segment", OREAD),
+    ("syscall", OREAD),
+];
+
+/// Everybody sees that a process is there, and only its user and the host's owner look into it.
+#[test]
+fn a_process_is_its_users() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let [host, ann, anns, bob, none, other_none] =
+        ["r9", "ann", "ann", "bob", "none", "none"].map(process_of);
+    for (caller, target, may) in [
+        (host, ann, true),
+        (host, none, true),
+        (ann, anns, true),
+        (ann, ann, true),
+        (none, none, true),
+        (ann, host, false),
+        (ann, bob, false),
+        (ann, none, false),
+        (none, ann, false),
+        (none, host, false),
+        (none, other_none, false),
+    ] {
+        switch_to(caller);
+        for name in ["status", "args", "ns"] {
+            assert_eq!(open(target, name, OREAD).err(), None, "{caller} {target} {name}");
+        }
+        for (name, mode) in PRIVATE {
+            let refused = (!may).then_some(ERR_PERM);
+            assert_eq!(open(target, name, mode).err(), refused, "{caller} {target} {name}");
+        }
+        assert_eq!(open(target, "text", OREAD).err(), (!may).then_some(ERR_PERM));
+    }
+    reset_for_test();
+}
+
+/// Until it runs another program, one that has changed its user is the host's owner's only, and so
+/// is a file that was opened before.
+#[test]
+fn a_new_user_waits_for_the_next_program() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let [ann, login] = ["ann", "r9"].map(process_of);
+    let before = open(login, "noteid", OREAD).expect("it is its own");
+    let read = |chan: &Chan| crate::dev::read(chan, 0, &mut [0; 32]).err();
+    assert_eq!(read(&before), None);
+    become_user(user("ann")).expect("the owner may");
+    for caller in [login, ann] {
+        switch_to(caller);
+        assert_eq!(open(login, "mem", OREAD).err(), Some(ERR_PERM));
+        assert_eq!(read(&before), Some(ERR_PERM));
+        assert_eq!(open(login, "status", OREAD).err(), None);
+    }
+    exec(login);
+    assert_eq!((open(login, "mem", OREAD).err(), read(&before)), (None, None));
+    switch_to(process_of("bob"));
+    assert_eq!(read(&before), Some(ERR_PERM));
+    reset_for_test();
+}
+
+/// An open file is worth no more in the hands of another user, and says so of one that has ended.
+#[test]
+fn a_file_asks_again_at_each_use() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let [target, ann, bob] = ["ann", "ann", "bob"].map(process_of);
+    switch_to(ann);
+    let files = PRIVATE.map(|(name, mode)| (name, mode, open(target, name, mode).expect(name)));
+    switch_to(bob);
+    for (name, mode, file) in &files {
+        if *mode != OWRITE {
+            assert_eq!(crate::dev::read(file, 0, &mut [0; 8]), Err(ERR_PERM), "{name}");
+        }
+        if *mode != OREAD {
+            assert_eq!(crate::dev::write(file, 0, b"kill"), Err(ERR_PERM), "{name}");
+        }
+    }
+    reset_for_test();
+}
+
+/// A note to a group passes over those that the sender may not send one to.
+#[test]
+fn a_note_to_a_group_goes_to_ones_own() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    let [host, ann, anns, bobs] = ["r9", "ann", "ann", "bob"].map(process_of);
+    let set_group = |group| {
+        with_table(|table| {
+            for pid in [ann, anns, bobs] {
+                let idx = table.slot_of(pid).expect("it lives");
+                table.procs[idx].note_group = group;
+            }
+        });
+    };
+    set_group(note::group(ann).expect("it lives"));
+    let has_note = |pid| {
+        with_table(|table| {
+            let idx = table.slot_of(pid).expect("it lives");
+            table.procs[idx].notes.as_ref().is_some_and(|notes| notes.oldest().is_some())
+        })
+    };
+    let note = note::Note::new(b"hello").expect("it is short");
+    switch_to(ann);
+    assert_eq!(note::post_group(anns, &note), Ok(()));
+    assert_eq!([ann, anns, bobs].map(has_note), [false, true, false]);
+    switch_to(host);
+    assert_eq!(note::post_group(ann, &note), Ok(()));
+    assert_eq!([ann, anns, bobs].map(has_note), [true; 3]);
+    reset_for_test();
+}

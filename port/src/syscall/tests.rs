@@ -548,7 +548,7 @@ fn a_kernel_file_says_its_device_and_what_can_be_done() {
         ("/proc", b'p', dir(0o555)),
         (&own(""), b'p', dir(0o555)),
         (&own("status"), b'p', 0o444),
-        (&own("note"), b'p', 0o222),
+        (&own("note"), b'p', 0o220),
         ("#w/wdctl", b'w', 0o644),
         ("#$/pci", b'$', dir(0o555)),
         ("#f/fb", b'f', 0o600),

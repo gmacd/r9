@@ -115,7 +115,9 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 - Kept places are counted from the start of the table. So the owner has these places in all, not as many that are free, and where the owner's own entries fill the first ones a user gets none.
 - Who may open a posted name can post its Chan under a name of their own once the first name is gone, and `ns` then says that one. So a name that is open to others, as the disk's will be, must never be removed.
 - Names and segments outlive their makers. The end of a login must remove what isn't the host's: T9.
-- In `/proc` the modes are still today's, and all is the host's: T3.
+- T3: `/proc` as in section 3. Every file there but `status`, `args`, `ns`, `crash` and `broken` is checked at each read and write as at the open. That holds for `text` and `mem` too until an open `mem` keeps the memory of its moment, which needs M18's counted `Space`; then `mem` is checked at the open only.
+- T3: nobody looks at the user again after a wait for a stop. A change of user ends the wait with `permission denied`, and one that comes after the process is still tells nothing but that it was.
+- T3: between the check of a write and what it does, the process may get another user. It can only lose rights so: from `ann` to `none`, or from the host's owner to one whose memory stays the host's until the next exec.
 
 ## 6. Attacks to try, by T2 to T4
 

@@ -115,11 +115,6 @@ impl Stops {
         told: None,
     };
 
-    /// Stop after an exec no more.
-    pub(super) fn pass_execs(&mut self) {
-        self.hangs = false;
-    }
-
     /// Those of a child of a fork.
     pub(super) fn inherited(&self) -> Stops {
         let trace = if self.trace == Trace::No { Trace::No } else { Trace::ToEntry };
@@ -223,6 +218,15 @@ pub(super) fn tell(table: &mut Table, idx: usize, result: crate::Result<()>) {
         table.procs[waiting].stops.told = Some(result);
         crate::sleep::wake_process(table, waiter);
     }
+}
+
+/// Forget all that debuggers want of the running process in the slot `idx`, which gets another
+/// user, and tell the one that waits for it that this is no longer theirs.
+pub(super) fn forget(table: &mut Table, idx: usize) {
+    let stops = &mut table.procs[idx].stops;
+    stops.take_back();
+    (stops.trapped, stops.hangs) = (None, false);
+    tell(table, idx, Err(ERR_PERM));
 }
 
 /// End the wait for the process in the slot `idx`, which its CPU has just let go of, when it is
@@ -1038,5 +1042,25 @@ mod tests {
         with_proc(target, |proc| (proc.has_registers, proc.stops.is_asked) = (false, false));
         assert_eq!(set_hang(target, false), Ok(()));
         enter(target, || panic!("it hangs no more"));
+    }
+
+    /// A process that becomes another user is no more its debugger's, whoever waits for it is told,
+    /// and nothing that was asked of it is left.
+    #[test]
+    fn a_new_user_forgets_the_debugger() {
+        let (_guard, me, target) = setup();
+        with_proc(target, |proc| {
+            let stops = &mut proc.stops;
+            (stops.is_asked, stops.steps, stops.hangs) = (true, true, true);
+            (stops.trace, stops.trapped, stops.waiter) = (Trace::ToEntry, Some(Why::Step), me);
+        });
+        set_running(target);
+        become_user(User::new(b"ann").expect("a name")).expect("the owner may");
+        with_proc(target, |proc| {
+            assert!(!proc.stops.is_pending() && !proc.stops.hangs);
+            assert_eq!((proc.stops.trapped, proc.stops.waiter), (None, 0));
+        });
+        assert_eq!(with_proc(me, |proc| proc.stops.told), Some(Err(ERR_PERM)));
+        reset_for_test();
     }
 }
