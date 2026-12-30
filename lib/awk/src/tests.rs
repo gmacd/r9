@@ -96,6 +96,9 @@ impl System for Memory {
         if output.is_command {
             output.bytes.extend_from_slice(bytes);
         } else {
+            if output.name.starts_with(b"/full") {
+                return Err("no space".into());
+            }
             let mut world = self.0.borrow_mut();
             world.files.entry(output.name.clone()).or_default().extend_from_slice(bytes);
         }
@@ -483,7 +486,7 @@ fn a_name_is_one_kind_of_thing() {
             ),
             ("BEGIN { f(1) }", "1: the function f isn't defined"),
             ("function f(a) { }\nBEGIN { f(1, 2) }", "2: too many arguments for f"),
-            ("function f(a) { } BEGIN { f = 1 }", "f is both a function and a variable"),
+            ("function f(a) { } BEGIN { f = 1 }", "1: f is both a function and a variable"),
             ("function f(a) { } function f(b) { }", "1: the function f is defined twice"),
             ("function f(a, a) { }", "1: a parameter is there twice"),
             ("BEGIN { NR[1] }", "1: NR is both an array and a variable"),
@@ -821,7 +824,6 @@ fn a_safe_program_has_no_commands_and_files() {
         "getline < \"f\"",
         "\"f\" | getline",
         "system(\"f\")",
-        "close(\"f\")",
         "printf \"a\" > \"f\"",
     ] {
         let result = Program::parse(format!("{{ {wrong} }}").as_bytes(), true);
@@ -832,7 +834,88 @@ fn a_safe_program_has_no_commands_and_files() {
         );
     }
     assert!(Program::parse(b"{ getline; getline x; print x > 1 ? 2 : 3 }", true).is_err());
-    assert!(Program::parse(b"{ getline; getline x; print (x > 1) }", true).is_ok());
+    assert!(
+        Program::parse(b"{ getline; getline x; print (x > 1); close(\"f\"); fflush() }", true)
+            .is_ok()
+    );
+}
+
+/// Output that fails is an error whenever that is found out, and none of the input.
+#[test]
+fn output_that_fails() {
+    let many: String = (0..5000).map(|n| format!("{n}\n")).collect();
+    let files = [("many", &many[..])];
+    let loops = "BEGIN { while ((getline x < \"many\") > 0) print x > \"/full\"; print \"read\" }";
+    let failed = |line, message: &str| Err(Error { line, message: message.into() });
+    assert_eq!(run_with(loops, &[], &files), (vec![], failed(Some(1), "/full: no space")));
+    let (_, result) = run_with("{ print > \"/full\" }", &["few"], &[("few", "ab\ncd\nef\n")]);
+    assert_eq!(result, failed(None, "/full: no space"));
+    let end = "BEGIN { print 1; printf \"\" > \"/full\"; printf \"\" > \"/full2\"
+               print 2 > \"/full\"; print 3 > \"/full2\"; exit 3 }";
+    let (log, result) = run_with(end, &[], &[]);
+    assert_eq!(result, failed(None, "/full: no space"));
+    assert_eq!(log, ["out 1\n", "warn /full2: no space"]);
+    let flushed = "BEGIN { print 2 > \"/full\"; fflush(\"/full\"); print 1 }";
+    assert_eq!(run_with(flushed, &[], &[]), (vec![], failed(Some(1), "/full: no space")));
+    let closed = "BEGIN { print 2 > \"/full\"; print close(\"/full\") }";
+    let (log, result) = run_with(closed, &[], &[]);
+    assert_eq!(
+        (&log[..], result),
+        (&["warn /full: no space".into(), "out -1\n".into()][..], Ok(0))
+    );
+}
+
+/// One name for several streams, and when what is kept back is written.
+#[test]
+fn streams_with_one_name() {
+    let both = "BEGIN { print 1 > \"say x\"; print 2 | \"say x\"; close(\"say x\")
+                \"say x\" | getline a; getline b < \"say x\"; print a, b }";
+    let expected = ["start say x", "say x read 2\n", "start say x", "out x 1\n"];
+    assert_eq!(run_with(both, &[], &[]).0, expected);
+    let flushed = "BEGIN { print 1 > \"f\"; x = fflush(\"f\"); getline y < \"f\"; print x, y }";
+    assert_eq!(run_with(flushed, &[], &[]).0, ["out 0 1\n"]);
+    let to = "BEGIN { print \"say x\" | getline }";
+    let (log, _) = run_with(to, &[], &[("stdin", "a\n")]);
+    assert_eq!(log, ["start 1", "1 read say x\n"]);
+    let (log, _) = run_with("{ print }", &[], &[("stdin", "ab\ncd\nefgh\n")]);
+    assert!(log.len() > 1 && log[0].starts_with("out ab"), "{log:?}");
+}
+
+/// Rows that show what only a certain order of steps gets wrong.
+#[test]
+fn what_is_easily_broken() {
+    check(
+        "a\nb::c\n\nd\n",
+        &[
+            ("BEGIN { FS = \"::\" } { print NF; RS = \"\" }", "1\n2\n1\n"),
+            ("BEGIN { OFMT = \"%.2f\"; printf \"%s\\n\", 3.14159 }", "3.14159\n"),
+            ("BEGIN { $0 = \"x\"; $1 = \"9\"; print ($0 < 10) }", "1\n"),
+            (
+                "function f(a, k) { for (k in a) return k }
+                 BEGIN { z[1]; z[2]; for (k in z) print k f(z) }",
+                "11\n21\n",
+            ),
+            ("BEGIN { printf \"%.0c%d\\n\", \"ab\", log(-1) }", "a0\n"),
+            (
+                "BEGIN { n = split(\"a b c a c b b a c\", p, \" \")
+                 for (i = 1; i <= n; i++) printf \"%d\", match(\"abc\", p[i]); print \"\" }",
+                "123132213\n",
+            ),
+            ("BEGIN { RS = \"\"; FS = \"a)|(b\" } { print NF }", "unmatched ) in FS"),
+            ("BEGIN { print (1, 2) ^ 3 }", "1: syntax error at ^"),
+            ("BEGIN { for (k in a { } }", "1: syntax error at {"),
+            ("BEGIN { for (;;break) { } }", "1: syntax error at break"),
+            ("BEGIN { while (1) for (;;continue) { } }", "1: syntax error at continue"),
+            ("BEGIN { while (1) for (exit;;) { } }", "1: syntax error at exit"),
+            ("BEGIN {\n\nf = 1 }\nfunction f() { }", "4: f is both a function and a variable"),
+        ],
+    );
+    let split = ["a".repeat(8), "é".into(), "b".into()].concat();
+    let program = "BEGIN { RS = \"é\" } { print length() }";
+    for start in 0..8 {
+        let expected = format!("{}\n1\n", 8 - start);
+        assert_eq!(output(program, &split[start..]), expected);
+    }
 }
 
 /// The time and the stack are bounded, whatever the program is.
@@ -855,9 +938,13 @@ fn deep_programs() {
         ("y=", ""),
         ("!", ""),
         ("f(", ")"),
+        ("getline < ", ""),
     ] {
         assert_eq!(deep(start, end, 100_000 / start.len()), refused, "{start}");
     }
+    let target = ["BEGIN { print 1 > ", &"getline < ".repeat(50_000), "1 }"].concat();
+    let result = Program::parse(target.as_bytes(), false);
+    assert_eq!(result.err().map(|err| err.message), refused);
     let statements = ["BEGIN ", &"{".repeat(10_000), &"}".repeat(10_000)].concat();
     assert!(Program::parse(statements.as_bytes(), false).is_err());
     let long = ["BEGIN { x = 1", &" + 1".repeat(5000), "; print x }"].concat();

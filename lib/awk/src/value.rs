@@ -181,6 +181,7 @@ pub fn print(format: &[u8], values: &[Value], numbers: Option<&Text>) -> Result<
             }
             b'd' | b'i' => {
                 let number = next()?.number();
+                let number = if number.is_nan() { 0.0 } else { number };
                 let number = number.min(i64::MAX as f64 - 1024.0);
                 conversion.number("l", number, &mut out);
             }

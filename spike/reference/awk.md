@@ -9,7 +9,7 @@ of Plan 9, and `popen.c` of 9front, read on 2026-12-30. The page is the base. **
 
 - `-f` may come several times: the files are one program. `-f -` is standard input. `-v` may come several times, and is done before the program starts. `--` ends the options.
 - `-F t` is a tab (**src**), and the value has the escapes of a string.
-- `-safe`: no commands, no files to write or read by the program, no `ENVIRON`. **src** These are errors of syntax.
+- `-safe`: no commands, no files to write or read by the program, no `ENVIRON`. **src** These are errors of syntax. The operands are still read, also those that the program puts in `ARGV`. **r9** `close` and `fflush` are allowed, as they reach nothing new.
 - **r9** `-mf n` and `-mr n` are taken and do nothing, as nothing has such a limit. `-d` and `-V` are left out.
 - An operand `var=value` is an assignment, done when its turn as a file comes, with the escapes of a string. A name starts with a letter or `_`; `a==b` is a file (**src**).
   Those behind the last file are done before `END`. `-` is standard input. An empty operand is passed over. Without a file, standard input is read.
@@ -124,5 +124,10 @@ of Plan 9, and `popen.c` of 9front, read on 2026-12-30. The page is the base. **
 - **r9** An empty expression, also as an alternative, matches the empty string: `$0 ~ s` is true for an empty `s`.
 
 ## Errors
+
+- **src** Output that can't be written when a file is closed is only a warning. **r9** So it is for `close`, which gives -1, but at the end of the program it is an error like any other.
+  An error of writing while input is read is that of the output, and ends the program.
+- **r9** `next`, `nextfile`, `exit`, `return`, `break` and `continue` can't be in the parentheses of a `for`.
+- **r9** `%d` of what is no number (`nan`) is 0. `close` needs its parentheses, and so do all functions but `length`. In a class `]` and `/` need a `\`.
 
 - **src** A message has `awk: `, the text and the line. **r9** `awk: file:line: text`, or without the file if the program is on the command line. The status of `awk` is `error`, or the number of `exit` if it isn't 0.

@@ -46,11 +46,15 @@ struct Name {
     text: Vec<u8>,
     link: usize,
     is_array: Option<bool>,
+    /// The line that it is first in.
+    line: u32,
 }
 
 #[derive(Default)]
 struct Called {
     name: Vec<u8>,
+    /// The line that it is first in.
+    line: u32,
     /// Its first parameter among the names, and how many there are, once it is defined.
     parameters: Option<(usize, usize)>,
     code: Code,
@@ -263,14 +267,19 @@ impl<'a> Parser<'a> {
     }
 
     fn add_name(&mut self, name: &[u8]) {
-        self.names.push(Name { text: name.into(), link: self.names.len(), is_array: None });
+        self.names.push(Name {
+            text: name.into(),
+            link: self.names.len(),
+            is_array: None,
+            line: self.line,
+        });
     }
 
     fn function(&mut self, name: &'a [u8]) -> usize {
         let next = self.functions.len();
         let number = *self.function_numbers.entry(name).or_insert(next as u32) as usize;
         if number == next {
-            self.functions.push(Called { name: name.into(), ..Called::default() });
+            self.functions.push(Called { name: name.into(), line: self.line, ..Called::default() });
         }
         number
     }
@@ -608,7 +617,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         if self.token != Token::Semicolon {
-            self.simple_statement()?;
+            self.for_part()?;
         }
         self.expect(&Token::Semicolon)?;
         self.skip_newlines()?;
@@ -622,7 +631,7 @@ impl<'a> Parser<'a> {
         self.skip_newlines()?;
         let step_start = self.code.len();
         if self.token != Token::RightParenthesis {
-            self.simple_statement()?;
+            self.for_part()?;
         }
         let step = self.code.split_off(step_start);
         self.expect(&Token::RightParenthesis)?;
@@ -661,6 +670,15 @@ impl<'a> Parser<'a> {
             self.token,
             Token::Semicolon | Token::Newline | Token::RightBrace | Token::RightParenthesis
         )
+    }
+
+    /// What a `for` does first or in each round, which can't go elsewhere.
+    fn for_part(&mut self) -> Result<(), Error> {
+        use Keyword::{Break, Continue, Exit, Next, NextFile, Return};
+        if let Token::Keyword(Break | Continue | Exit | Next | NextFile | Return) = self.token {
+            return Err(self.unexpected());
+        }
+        self.simple_statement()
     }
 
     /// A statement that has no others in it.
@@ -1010,7 +1028,7 @@ impl<'a> Parser<'a> {
                 let mut source = Source::Operands;
                 if self.accept(&Token::Compare(Comparison::Less))? {
                     self.refuse_if_safe()?;
-                    self.binary(level::ADD)?;
+                    self.within(|parser| parser.binary(level::ADD))?;
                     source = Source::File;
                 }
                 self.emit(Op::Getline(source, place));
@@ -1202,7 +1220,7 @@ impl<'a> Parser<'a> {
             self.emit(Op::Builtin { builtin, count: 0 });
             return Ok(());
         }
-        if matches!(builtin, Builtin::System | Builtin::Close | Builtin::Fflush) {
+        if builtin == Builtin::System {
             self.refuse_if_safe()?;
         }
         self.advance()?;
@@ -1309,9 +1327,10 @@ impl Parser<'_> {
             }
         }
         for function in &self.functions {
-            if self.global_numbers.contains_key(&function.name[..]) {
+            if let Some(&number) = self.global_numbers.get(&function.name[..]) {
+                let line = function.line.max(self.names[self.globals[number as usize]].line);
                 let name = String::from_utf8_lossy(&function.name);
-                return Err(Error::new(&format!("{name} is both a function and a variable")));
+                return Err(Error::at(line, &format!("{name} is both a function and a variable")));
             }
         }
         let is_array: Vec<bool> = (0..self.names.len())

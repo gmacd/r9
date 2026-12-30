@@ -875,6 +875,9 @@ impl<S: System> Runner<'_, S> {
     }
 }
 
+/// The next record, none at the end, or why it can't be read.
+type Read = Result<Option<Text>, String>;
+
 /// Input and output.
 impl<S: System> Runner<'_, S> {
     /// The next record of the operands, which is counted.
@@ -886,14 +889,13 @@ impl<S: System> Runner<'_, S> {
                 Current::Stdin => {
                     let record = self.stdin_record();
                     self.current = Current::Stdin;
-                    record.map_err(|err| format!("stdin: {err}"))?
+                    record?.map_err(|err| format!("stdin: {err}"))?
                 }
                 Current::File(mut reader, name) => {
                     let record = self.record_of(&mut reader);
-                    let record =
-                        record.map_err(|err| format!("{}: {err}", String::from_utf8_lossy(&name)));
+                    let shown = String::from_utf8_lossy(&name).into_owned();
                     self.current = Current::File(reader, name);
-                    record?
+                    record?.map_err(|err| format!("{shown}: {err}"))?
                 }
             };
             if record.is_some() {
@@ -949,24 +951,28 @@ impl<S: System> Runner<'_, S> {
         Ok(true)
     }
 
-    fn stdin_record(&mut self) -> Result<Option<Text>, String> {
+    fn stdin_record(&mut self) -> Result<Read, String> {
         let mut stdin = self.stdin.take().ok_or("in use")?;
         let record = self.record_of(&mut stdin);
         self.stdin = Some(stdin);
         record
     }
 
-    /// The next record of `reader`.  All output is written before more input is read.
-    fn record_of(&mut self, reader: &mut Reader<S::Input>) -> Result<Option<Text>, String> {
+    /// The next record of `reader`.  All output is written before more input is read, and the outer
+    /// error is one of that.
+    fn record_of(&mut self, reader: &mut Reader<S::Input>) -> Result<Read, String> {
         let separator = self.special(Special::Rs);
         if self.ending.0 != separator {
             self.ending = (separator.clone(), Ending::new(&separator));
         }
         let ending = self.ending.1.clone();
-        reader.record(&ending, |input, bytes| {
-            self.flush()?;
+        let mut flushed = Ok(());
+        let record = reader.record(&ending, |input, bytes| {
+            flushed = self.flush();
+            flushed.clone()?;
             self.system.read(input, bytes)
-        })
+        });
+        flushed.map(|()| record)
     }
 
     fn getline(&mut self, source: Source, place: Option<Place>) -> Result<f64, String> {
@@ -996,16 +1002,11 @@ impl<S: System> Runner<'_, S> {
         })
     }
 
-    /// The next record of a file or command, which is opened if it isn't open.  The inner error is
-    /// that this didn't work.
-    fn stream_record(
-        &mut self,
-        name: Text,
-        is_command: bool,
-    ) -> Result<Result<Option<Text>, String>, String> {
+    /// The next record of a file or command, which is opened if it isn't open.
+    fn stream_record(&mut self, name: Text, is_command: bool) -> Result<Read, String> {
         refuse_empty(&name)?;
         if !is_command && matches!(&name[..], b"-" | b"/dev/stdin") {
-            return Ok(self.stdin_record());
+            return self.stdin_record();
         }
         let is_it = |stream: &Stream<S>| {
             stream.name == name
@@ -1031,7 +1032,7 @@ impl<S: System> Runner<'_, S> {
         let mut reader = reader.take().ok_or("in use")?;
         let record = self.record_of(&mut reader);
         self.streams[at].end = End::Input(Some(reader));
-        Ok(record)
+        record
     }
 
     /// Write `bytes` to standard output or to `target`, which is opened if it isn't open.
@@ -1098,7 +1099,8 @@ impl<S: System> Runner<'_, S> {
         }
         for stream in self.streams.iter_mut().filter(|stream| stream.name == *name) {
             if let End::Output(writer) = &mut stream.end {
-                writer.flush(&mut self.system)?;
+                let flushed = writer.flush(&mut self.system);
+                flushed.map_err(|err| format!("{}: {err}", String::from_utf8_lossy(name)))?;
                 result = 0.0;
             }
         }
@@ -1110,35 +1112,42 @@ impl<S: System> Runner<'_, S> {
         let mut status = -1.0;
         while let Some(at) = self.streams.iter().position(|stream| stream.name == *name) {
             let stream = self.streams.remove(at);
-            status = self.end(stream);
+            status = self.end(stream).unwrap_or_else(|err| {
+                self.system.warn(&err);
+                -1.0
+            });
         }
         status
     }
 
-    fn end(&mut self, stream: Stream<S>) -> f64 {
+    /// Close `stream`, and return the status of its command.
+    fn end(&mut self, stream: Stream<S>) -> Result<f64, String> {
         match stream.end {
             End::Input(reader) => {
-                reader.map_or(0.0, |reader| self.system.close_input(reader.into_input()))
+                Ok(reader.map_or(0.0, |reader| self.system.close_input(reader.into_input())))
             }
             End::Output(mut writer) => {
                 let flushed = writer.flush(&mut self.system);
-                let Sink::Output(output) = writer.sink else { return 0.0 };
+                let Sink::Output(output) = writer.sink else { return Ok(0.0) };
                 let status = self.system.close_output(output);
-                if let Err(err) = flushed {
-                    let name = String::from_utf8_lossy(&stream.name);
-                    self.system.warn(&format!("{name}: {err}"));
-                    return -1.0;
-                }
-                status
+                flushed
+                    .map(|()| status)
+                    .map_err(|err| format!("{}: {err}", String::from_utf8_lossy(&stream.name)))
             }
         }
     }
 
+    /// Close all, and return the first error of writing.  The others are only warnings.
     fn close_all(&mut self) -> Result<(), String> {
-        let flushed = self.stdout.flush(&mut self.system).map_err(of_stdout);
+        let mut flushed = self.stdout.flush(&mut self.system).map_err(of_stdout);
         self.leave_file();
         for stream in core::mem::take(&mut self.streams) {
-            self.end(stream);
+            let ended = self.end(stream).map(drop);
+            match (&flushed, ended) {
+                (Ok(()), ended) => flushed = ended,
+                (Err(_), Err(err)) => self.system.warn(&err),
+                _ => {}
+            }
         }
         flushed
     }
