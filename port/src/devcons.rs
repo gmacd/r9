@@ -83,7 +83,7 @@
 //! as the FIFO takes to have in it what raises that.
 
 use crate::arch::cpu_id;
-use crate::mcslock::{IrqLock, LockNode};
+use crate::mcslock::IrqLock;
 use crate::once::Once;
 use crate::proc::note;
 use crate::qlock::QLock;
@@ -152,8 +152,6 @@ struct Cons {
     log: IrqLock<EarlyLog>,
     /// Outside the lock, so that CPU makes no reference to what the holder may still use.
     uart: SyncUnsafeCell<Option<&'static dyn Uart>>,
-    /// The place of that CPU in the lock's queue, which it never leaves.
-    seizer: LockNode,
     seized_by: AtomicUsize,
 }
 
@@ -162,7 +160,6 @@ impl Cons {
         Cons {
             log: IrqLock::new("cons", EarlyLog::new()),
             uart: SyncUnsafeCell::new(None),
-            seizer: LockNode::new(),
             seized_by: AtomicUsize::new(NOBODY),
         }
     }
@@ -216,9 +213,8 @@ impl Cons {
             return;
         }
         self.seized_by.store(cpu_id(), Ordering::Relaxed);
-        // SAFETY: only the first CPU to seize the output gets here, and only once.
-        unsafe { self.log.join_for_good(&self.seizer) };
-        wait(&mut || self.seizer.has_lock());
+        self.log.close();
+        wait(&mut || self.log.is_over());
     }
 }
 
@@ -709,8 +705,8 @@ pub(crate) mod tests {
         std::string::String::from_utf8(uart.0.into_inner().unwrap()).unwrap()
     }
 
-    /// A console, where it writes to, and a place in the queue of its lock.
-    type Recorded = (&'static Cons, &'static Recorder, &'static LockNode);
+    /// A console and where it writes to.
+    type Recorded = (&'static Cons, &'static Recorder);
 
     /// A console of its own that writes to a [`Recorder`], for the life of the tests.
     fn recorded() -> Recorded {
@@ -720,21 +716,18 @@ pub(crate) mod tests {
         let uart: &'static Recorder = std::boxed::Box::leak(std::boxed::Box::new(uart));
         let cons: &'static Cons = std::boxed::Box::leak(std::boxed::Box::new(Cons::new()));
         cons.set_uart(uart);
-        let recorded: Recorded =
-            (cons, uart, std::boxed::Box::leak(std::boxed::Box::new(LockNode::new())));
+        let recorded: Recorded = (cons, uart);
         ALL.lock().unwrap().push(recorded);
         recorded
     }
 
-    /// A CPU that panics in the middle of a print has its message out, and those that ask for
-    /// the output later, or asked before, never get it.
+    /// A CPU that panics in the middle of a print has its message out, and the output is never
+    /// free again.
     #[test]
     fn a_cpu_that_panics_in_a_print_prints() {
         let status = splhi();
-        let (cons, uart, other) = recorded();
+        let (cons, uart) = recorded();
         cons.log.with(|_| {
-            // SAFETY: the node is new.
-            on_test_cpu(1, || unsafe { cons.log.join_for_good(other) });
             let mut looks = 0;
             cons.seize(|done| looks = (0..3).take_while(|_| !done()).count());
             assert_eq!(looks, 3, "it had the lock already");
@@ -744,11 +737,9 @@ pub(crate) mod tests {
             cons.print(format_args!("ked"));
         });
         assert_eq!(*uart.0.lock().unwrap(), b"panicked");
-        let (cons, _, late) = recorded();
+        assert!(cons.log.is_over());
+        let (cons, _) = recorded();
         cons.seize(|done| assert!(done()));
-        // SAFETY: the node is new.
-        on_test_cpu(1, || unsafe { cons.log.join_for_good(late) });
-        assert!(!late.has_lock());
         splx(status);
     }
 
@@ -777,7 +768,7 @@ pub(crate) mod tests {
     #[test]
     fn the_message_waits_for_the_print_of_another_cpu() {
         let status = splhi();
-        let (cons, uart, _) = recorded();
+        let (cons, uart) = recorded();
         let (finish, other) = print_slowly(cons);
         cons.seize(|done| {
             assert!(!done());
@@ -796,7 +787,7 @@ pub(crate) mod tests {
     #[test]
     fn the_message_does_not_wait_for_a_slow_cpu() {
         let status = splhi();
-        let (cons, uart, _) = recorded();
+        let (cons, uart) = recorded();
         let (finish, other) = print_slowly(cons);
         cons.seize(|done| assert!(!done()));
         cons.print(format_args!("panic"));

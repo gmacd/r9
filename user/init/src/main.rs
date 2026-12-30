@@ -193,7 +193,7 @@ fn handle(note: &str) -> bool {
 }
 
 /// Wait until the processes of [`HALTING`] have ended, also those that are named meanwhile, but
-/// no longer than [`HALTING_LIMIT`].
+/// no longer than [`HALTING_LIMIT`].  Say which ones are ended before they are done.
 fn await_halting() {
     let end = libr9::nsec() + HALTING_LIMIT;
     let is_there = |slot: &AtomicU64| {
@@ -202,6 +202,10 @@ fn await_halting() {
     };
     while HALTING.iter().any(is_there) && libr9::nsec() < end {
         libr9::sleep(10);
+    }
+    for slot in HALTING.iter().filter(|slot| is_there(slot)) {
+        let pid = slot.load(Ordering::Relaxed);
+        libr9::eprintln!("init: no longer waits for process {pid}");
     }
 }
 

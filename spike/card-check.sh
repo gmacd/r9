@@ -107,15 +107,26 @@ has " 1 *5 *10"
 run 'rm -r $home/bin; halt' "$halted" "$drive"
 
 # A shell that halts the machine runs its sigexit, also one that another started, but one that hangs
-# doesn't keep the machine.  A shell that can't tell init ends all the same.
+# doesn't keep the machine.  A shell that can't tell init ends all the same.  Under load a shell can
+# need longer than init waits.  Init says so then, and the run is repeated, as it shows nothing.
+# The prompt of the shell may stand before it.
+cut="^\(% \)*init: no longer waits for process"
+says_bye() {
+    for _ in 1 2 3 4 5; do
+        run "$1" "$halted" "$drive"
+        tr -d '\r' <"$log" | grep -q "$cut"
+        was_cut=$?
+        run 'cat $home/bye; rm $home/bye; echo shell^ed' "shelled" "$drive"
+        [ $was_cut = 0 ] || break
+    done
+    [ $was_cut != 0 ] || fail "five times a shell had no time for its sigexit"
+    has "bye 3"
+}
 bye='fn sigexit {for(i in 1 2 3) {echo bye $i >>$home/bye; ls / >/dev/null}}; halt'
-run "$bye" "$halted" "$drive"
-run 'cat $home/bye; rm $home/bye; echo shell^ed' "shelled" "$drive"
-has "bye 3"
-run "rc -c '$bye'" "$halted" "$drive"
-run 'cat $home/bye; rm $home/bye; echo shell^ed' "shelled" "$drive"
-has "bye 3"
+says_bye "$bye"
+says_bye "rc -c '$bye'"
 run 'fn sigexit {while() sleep 1000}; halt' "$halted" "$drive"
+has "$cut"
 run 'init=99999; halt' "$halted" "$drive"
 run 'rc -c halt & rc -c halt & @{halt}' "$halted" "$drive"
 
