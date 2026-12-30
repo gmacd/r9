@@ -3,13 +3,15 @@
 Written on 2026-12-30 for `milestones/M20.md`. Sections 1 and 7 to 10 are by one agent, from the manuals and sources of Plan 9 and 9front and from r9 at 947f7a0; sections
 2 to 6 and the two tables after them by another, from manuals, papers and specifications. All in our own words. No source of Linux was opened. **Unverified** marks what is from memory or was not found.
 
+A third agent read section 7 as an attacker (`../reviews/M20-design.md`), and it was changed after that.
+
 In short:
 
 - A user is a name, as in Plan 9. The kernel keeps one for each process, and writes it into each attach that it sends to a server.
 - One user, the host's owner, has the devices and may become another user. Everybody may become `none`, who may do least. There is no setuid.
 - Each server checks for itself. The kernel checks its own files, by one function.
 - **Today everybody is `none`**, and so is each file on a card that exists. That has to change before `none` can mean "nobody".
-- **A server can believe the name only if nobody but the kernel speaks to it.** Whoever opens a posted connection that isn't mounted yet can send any name.
+- **A server can believe the name only if nobody but the kernel speaks to it.** Whoever opens a posted connection that isn't mounted yet can send any name. Tried in QEMU: the file that was made belonged to the forged user.
 - A mount keeps the user who made it. So a login makes a new name space, or the new user would go on as the old one.
 
 ## 1. Plan 9 and 9front
@@ -260,31 +262,62 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
 
 ### 7.2 Names
 
-- A name has 1 to 27 bytes, as `diskfs` has room for, without control characters and without `? = + - / :`. The kernel refuses others.
-- Three have a meaning: the host's owner, whatever they are called; `none`; and `adm`, who owns `/adm`.
+- A name has 1 to 27 bytes, as `diskfs` has room for: letters, digits, `_`, `.` and bytes above 127, and not `.` at the start. So no name is a path, a list or two words.
+- Three have a meaning: the host's owner, whatever they are called; `none`; and `adm`, who owns `/adm`. The owner can't be called `none` or `adm`.
 - `none` never counts as an owner. A file of `none` is open to what its mode gives to others, and no more.
 - The kernel knows no groups. For its own files the host's owner has the group's rights, as in Plan 9.
+- **One rule for kernel and servers**, that of `intro(5)`: who fits several sets of bits may do what any of them allows. That is different from the table above, which follows Unix.
 
 ### 7.3 The kernel
 
-- `Proc` has a user, which `rfork` copies and `exec` keeps.
-- `/dev/user` reads it. Anybody may write `none`. **The host's owner may write any name.** Neither can be undone. The caller's own process changes and no other.
-- `/dev/hostowner` reads the owner. It can be written once, by `init`, before there is any other user.
-- That takes the place of `cap(3)` for now. The host's owner could get a capability for any user anyway, so nothing is lost for a program that runs as the owner, as a login does. `cap(3)` is needed when a server that runs as `none` lets people in from the network; it can come then without a change to the rest.
-- One function checks a file's owner and mode, as the devices of Plan 9 do. It is called where a Chan is opened, created or removed, and not in each device, so that a new device can't forget it.
-- `/proc/n`: the process's user. `status`, `args`, `ns` and `text` can be read by all; `mem`, `regs`, `ctl`, `note`, `notepg` and what else shows or changes its inside by its user and the host's owner. `none` opens those only for its own note
-  group. The check is made at open. `mem` then keeps the memory of that moment, as M18's counted `Space` allows: checking at use let programs of Linux be tricked in 2012 (section 6). `regs` and `ctl` fail
-  once the process has another user or another program than at the open, or an old descriptor would command the new user's process.
-- `^C` comes from the console and needs no permission.
-- `/srv`: a name has the user who made it, and the mode, which the create gives. It is checked beside what the Chan allows. Only its user and the host's owner remove it (S-16). Of the 32 places, the last 8 are for the host's owner.
+**The user of a process**
+- `Proc` has a user, which `rfork` copies and `exec` keeps. A Broken process keeps it too.
+- `/dev/user` reads it. Anybody may write `none`. **The host's owner may write any name.** Neither can be undone. The writer's own process changes and no other.
+- **The user who counts is the writer's at the write**, not the one who opened the file. The same holds for `/dev/hostowner`.
+- The write fails while the process shares its memory (M18) or its descriptor table with another. The look and the change are one hold of the process table, so that no fork comes between.
+- It gives the process a new note group, and clears `hang`.
+- It drops nothing else: **open files, mounts, the environment and memory of `#g` stay**. So by itself it protects from nothing; `login` and `none` do the rest (7.6).
+- `/dev/hostowner` reads the owner. It can be written once, by the owner, and `init` always does, if only with the same name. All processes of the old owner get the new name.
+- That takes the place of `cap(3)` for now. The host's owner could get a capability for any user anyway, so nothing is lost for a program that runs as the owner, as a login does. `cap(3)` is needed when a server that runs as `none`
+  lets people in from the network; it can come then without a change to the rest.
+
+**Files of devices**
+- One function checks a file's owner and mode. It is called where a Chan is opened, created or removed, and not in each device, so that a new device can't forget it. Each device says who owns a file, and has no default for it.
+
+| Files | Owner | Mode |
+|---|---|---|
+| `cons`, `null`, `zero`, `pid`, `ppid`, reading `time` | host's owner | all may use them |
+| `consctl` | host's owner | all; `notegroup N` only for a process of the writer's user |
+| writing `time`; `wdctl`; `crash` and `broken` of `/proc` | host's owner | the owner writes; in `crash` others see only their own records |
+| `kbd`, `mouse`, `kbdin`, `mousein`, `fb`, `fbctl`, `fbmem` | host's owner | 600. In a window `wsys` serves its own |
+| `audio`, `volume` | host's owner | 660 |
+| `sd`, `usb` | host's owner | as today |
+| `#d`, `#e`, pipes | who asks | as today |
+| `#s`, `#g` | who made it | as the create says; the owner may remove |
+| `#p` | the process's user | below |
+
+T2 makes this table whole, with each file of each device, before its code.
+
+**`/proc/n`**
+- `status`, `args` and `ns` can be read by all, so arguments are public, and the page says so. All else by the process's user and the host's owner: `text`, `mem`, `regs`, `fpregs`, `ctl`, `note`, `notepg`, `fd`, `segment`.
+- `none` may open those only if the other process is `none` too **and** in its note group.
+- The check is made at open. `mem` then keeps the memory of that moment, as M18's counted `Space` allows: checking at use let programs of Linux be tricked in 2012 (section 6). All others that show or
+  change the process fail once it has another user than at the open. A wait for a stop looks at the user again when it wakes.
+- An open `mem` keeps the memory of a process that has ended, so a user may have only a few of them. T3 says how many.
+- A note to a group goes only to processes of the sender's user, unless the host's owner sends it. `^C` comes from the console and needs no permission.
+
+**`/srv`**
+- A name has the user who made it, and the mode, which the create gives. It is checked beside what the Chan allows. Only its user and the host's owner remove it (S-16), and only its user writes the descriptor.
+- **A Chan is posted once.** Today a second name for it can be made, and `ns` then prints that name, behind which its maker can put another server (tried).
+- Of the 32 names, the 32 pipes, the 16 mounted connections and the processes, some are kept for the host's owner, so that they can still log in to repair. T4 says how many.
 - A server's name for the kernel's own processes is the host's owner.
 
 ### 7.4 What a server can believe
 
 The kernel writes the name into the attach, and a server believes it. That is right only if no program can write to the connection itself. Three ways:
 
-1. **A post for mounts only.** Who makes the name says so with a bit in its mode. What an open of it gives can be mounted, and can't be read or written. The kernel already does that for a connection that
-   is mounted; this makes it so from the start. `diskfs`, `ramfs`, `wsys` and `acme` post that way. Names that are pipes for other uses stay as they are.
+1. **A post for mounts only.** Who makes the name says so with a bit in its mode. The write of the descriptor puts the bit on the **Chan**, so that it holds for every copy, and fails while somebody reads or writes it. From then on it can be mounted, and can't be read or written. The kernel already does that for a connection that
+   is mounted; this makes it so from the start. `diskfs`, `ramfs`, `wsys` and `acme` post that way. Names that are pipes for other uses stay as they are. It also ends what was tried besides: a server ended by four bytes, or a mount kept waiting by half a message.
 2. Only the host's owner can open the name, and mounts it for others. Then all work as the host's owner through one mount, and no server can tell users apart.
 3. A proof for each attach, as with `factotum`. That is what a network needs, and much for one machine.
 
@@ -300,42 +333,57 @@ The first is recommended. The server's own end stays with the server. A server o
 
 ### 7.6 The start, and a login
 
-- `init` runs as the host's owner. A file on the card, `/adm/owner`, names them; without a disk it is `r9`. So the automatic runs are never asked.
-- The shell starts without a password only if the card says so, by the word `nologin` after the name in `/adm/owner`. If a disk is there and the file is missing or can't be read, `init` says so and asks at the
-  console what to do, but opens no shell as the owner by itself.
-- The shell runs as the host's owner, as on a terminal of Plan 9. Without `nologin`, `init` runs `login` first.
-- `login name` asks for the password, becomes the user, makes a name space from nothing by a file `/lib/namespace`, mounts the disk again as that user, and starts the shell in their home. It closes all but the console first.
-- `none name...` runs a program as `none`: for what one doesn't trust.
-- `/adm/keys` has the hashes, and only the host's owner reads it: Argon2id, 19 MiB and 2 passes to start with, the parameters beside each hash, the time measured on a Pi 4 (section 5). A line that is
-  empty or damaged lets nobody in. The card comes without any password.
+**`init`**
+- It runs as the host's owner. A file on the card, `/adm/owner`, names them. Then it writes `/dev/hostowner` and mounts the disk again, under the new name.
+- **Without any disk** the owner is `r9` and nobody is asked, so the automatic runs go on. That means that the machine has none. A disk that is there and can't be mounted, a second one with an `/adm/owner` of its own, or a file that is missing
+  or can't be read is a fault: `init` says so and asks at the console what to do, but opens no shell as the owner by itself.
+- The shell runs as the host's owner, as on a terminal of Plan 9. It starts without a password only if the card says so, by the word `nologin` after the name in `/adm/owner`. Else `init` runs `login`.
+- It posts the disk as `/srv/disk`, for mounts only and open to all, before there is any other user, and never removes it. Without a disk it takes the name all the same. Otherwise somebody could put a server there that the next login takes its home from.
+- When a login ends, it ends every process that isn't the host's owner's, before it asks again: one that is left could read the next password from the console.
+- `halt` as the status of a shell counts only from the owner's.
+
+**`login name`**
+- It asks for the password. An unknown name takes as long as a known one, and a wrong try is followed by a pause. `^C` starts it again and does nothing else.
+- Then, in this order: a clean environment and directory, all closed but the console, a new name space, the user, the name space by `/lib/namespace`, the disk mounted as the new user, the shell in their home.
+- r9 has no key that proves that a prompt is real. The page says so.
+
+**`none name...`** runs a program as `none`: for what one doesn't trust. It does all that `login` does but the password and the home, and keeps descriptors 0 to 2. Without that the program would have the owner's files through the owner's mounts.
+
+**The rest**
+- `/lib/namespace` comes from the boot archive first. It gives each user a `/tmp` of their own, as who may write a directory may remove what others have there.
+- `$path` becomes `/bin .`. Today `.` is first, so an `ls` in somebody's directory runs in place of the real one (tried).
+- `/adm` is 755 and `adm`'s; `owner` and `users` are 644, `keys` 600. `login` refuses if others can read `keys` or write any of them.
+- `/adm/keys` has the hashes: Argon2id, 19 MiB and 2 passes to start with, the parameters beside each hash, the time measured on a Pi 4 (section 5). A line that is empty or damaged lets nobody in. The card comes without any password.
+- `passwd` is for the host's owner, who sets anybody's. For users to change their own it takes a server, as there is no setuid; that can come with `factotum`.
 
 ### 7.7 Cards that exist
 
-Their files are `none`'s, and the home is `/usr/none`. Once `none` is nobody, these files belong to nobody, and the user can't write their own. So `diskfs` gets an option that gives all files of one user to another, and `cardcheck` or `init` says when a card needs it. It is run once, by hand, after a copy.
+Their files are `none`'s, and the home is `/usr/none`. Once `none` is nobody, these files belong to nobody, and the user can't write their own. So `diskfs` gets an option that gives all files of one user to another, and `cardcheck` or `init` says when a card needs it. It is run once, by hand, after a copy. It takes several names, as `r9` may own some by then.
 
 ### 7.8 What this doesn't do
 
 - Whoever holds the card reads it. Nothing is encrypted.
 - The user at the board is the host's owner, so on a machine with one user nothing protects the devices from that user's own programs. `none` does.
-- A full table, all memory or all CPUs taken by one user still hurts the others.
+- A full table, all memory or all CPUs taken by one user still hurts the others, but for the few places that are kept.
+- A user can hold an exclusive file open for good.
 
 ## 8. Subtasks
 
 | # | What | Depends on |
 |---|---|---|
 | T1 | Names; a user in `Proc`; `/dev/user`, `/dev/hostowner`; `ps` shows it | |
-| T2 | The check of owner and mode at open, create and remove; each device's modes gone through | T1 |
-| T3 | `/proc`: owner, `mem` of the moment of the open, `ctl` and `regs` after a change of user, notes (S-17) | T2 |
-| T4 | `/srv`: owner, mode, posts for mounts only (S-16) | T2 |
+| T2 | The table of all devices' files, then the check of owner and mode at open, create and remove | T1 |
+| T3 | `/proc`: owner, `mem` of the moment of the open, the others after a change of user, notes and groups (S-17) | T2 |
+| T4 | `/srv` and `#g`: owner, mode, one post for a Chan, posts for mounts only, by all our servers (S-16) | T2 |
 | T5 | The mount device sends the user | T1, T4 |
-| T6 | `lib/fileserver`: the checks, with a table of cases made from the manual before the code | |
+| T6 | `lib/fileserver`: the checks, by the cases of `permissions.md` | |
 | T7 | `diskfs`: `/adm/users`, `-a`, files from one user to another; the owner no longer changed by a wstat | T6 |
 | T8 | `ramfs`, `wsys`, `acme` | T5, T6 |
-| T9 | `init`: the host's owner, `/adm/owner`, the home; the card's files; the board's card | T5, T7 |
-| T10 | `login`, `none`, `passwd`, `newuser`, `/lib/namespace`; `chgrp` | T9 |
+| T9 | `login`, `none`, `passwd`, `newuser`, `/lib/namespace`; `chgrp` | T5, T7 |
+| T10 | `init`: the host's owner, `/adm`, `/srv/disk`, the end of a login; the card's files; the board's card | T9 |
 | T11 | Pages, a review of the whole as an attacker, the board | all |
 
-T6 can start at once, beside T1. Between T5 and T9 the servers check nothing for real, so that each step can be merged: `diskfs` starts with `-a` until T9.
+T6 can start at once, beside T1. Until T10 every process is the host's owner's and `diskfs` starts with `-a`, so that each step can be merged and nothing is worse than today.
 
 Tests: a selftest runs as `none` and as a second user, and tries each file of each device, another's process, another's name in `/srv`, and each request to each server. What is to be refused is written down first, from this sheet.
 
@@ -346,7 +394,7 @@ Tests: a selftest runs as `none` and as a second user, and tries each file of ea
    fewer rights: safer against one's own programs, and each use of a disk or of USB needs a step more.
 3. **The host's owner may become any user by a write to `/dev/user`**, and `cap(3)` comes with the network. Recommended. The other way is `cap(3)` now: closer to Plan 9, and nobody would use it yet.
 4. **Posts for mounts only**, so that servers can believe the name (7.4). Recommended. Plan 9 has no such bit. The other way is a proof at each attach, with a `factotum`, now.
-5. **What is your user called, and is there a password?** Recommended: a name of your choice, `nologin` on your card for now, and passwords in M20 for whoever wants them. Passwords could also wait for M22.
+5. **What is your user called, and is there a password?** Recommended: a name of your choice, `nologin` on your card for now, and passwords in M20 for whoever wants them, set by the host's owner. Passwords could also wait for M22.
 6. **One's own processes may read each other's memory**, as in Plan 9 and classic Unix. Recommended: `db` attaches to what runs, and a program with keys can close itself with `private`. The other way is only the parent or a debugger that was named.
 7. **The cards that exist are changed once by hand**, from `none` to your user, after a copy (7.7). Recommended. The other way is to write them anew.
 8. **Argon2id: the crate `argon2`, or our own?** Recommended: the crate, in `login` and `passwd` only. It would be the first code from crates.io in a program that r9 carries. Written by ourselves it would be tested against the RFC's vectors.
@@ -354,6 +402,7 @@ Tests: a selftest runs as `none` and as a second user, and tries each file of ea
 ## 10. Not verified
 
 - What modes the files of `/proc` have by default in Plan 9 was not looked up.
+- What was read as an attacker is the sheet before its last change. The change itself nobody has reviewed.
 - What the checks cost at each walk and open. To be measured in T2 and T6.
 - QNX: whether the ids a server gets are those of the connect or of the moment it asks. The pages don't say. Also whether reads and writes are checked against the open mode by its library.
 - QNX: the policy's rules for changing type were read only in part.
@@ -364,7 +413,6 @@ Tests: a selftest runs as `none` and as a second user, and tries each file of ea
 - The date of the OWASP page, and the exact publication day of SP 800-63B-4. Of the latter only the first third was read.
 - Time and memory of Argon2id on a Pi 4 or 5: not measured, no figure found.
 - `docs.kernel.org` addresses: I read the files in the clone, not those pages.
-- That a raw attach on a posted pipe works in r9 today: concluded from the module's comment and `attach`, not tried.
 
 ## 11. Sources of sections 2 to 6
 
