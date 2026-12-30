@@ -22,7 +22,7 @@ For the work now under way, first:
   code that the note interrupted. Our kernel keeps that context, so the record gets it as a second chain. (b) A `brk` with another number than the
   panic's is an ordinary fault with the reason `breakpoint`, until T8.
 - **T3, settled in part.** 9front on arm64 takes class 0x3c as `brk` and 0x32 as a step from user mode, and its debuggers use the pc of a `brk`
-  without a correction, so ELR is the address of the `brk`. Where the 16-bit number is in ESR is still to be read in the Arm ARM.
+  without a correction, so ELR is the address of the `brk`. The 16-bit number is in bits 0 to 15 of ESR (section 5).
 
 Changed in the design:
 
@@ -195,8 +195,11 @@ From Arm's *AArch64 self-hosted debug*, 102120 v1.1 (documentation-service.arm.c
 Cortex-A76 manual, r3p1 (.../static/602fa9141e2cbd4091013c48), and AAPCS64 6.4.6
 (github.com/ARM-software/abi-aa, `aapcs64.rst`).
 
-- **BRK** always traps and can't be masked. ELR is then the address of the BRK itself, and its exception class is 0x3c (9front's arm64 port works so). That
-  its 16-bit number is in the low bits of ESR is **unverified**.
+- **BRK** always traps and can't be masked. ELR is then the address of the BRK itself, and its exception class is 0x3c (9front's arm64 port works so).
+  The class is 0b111100 for a `brk` in AArch64 state. Its ISS has the instruction's number in bits 15 to 0, as the field *Comment*; bits 24 to 16 are zero.
+  Read in Arm's description of ESR_EL1, release 2026-03 of the A-profile system registers, which the register pages of DDI 0487 are made from:
+  "ISS encoding for an exception from execution of a Breakpoint instruction". Arm's own page (developer.arm.com, DDI 0601) could not be fetched, so
+  this was Arm's file as kept at kib.kiev.ua/x86docs/ARM/XML/2026-09/SysReg_xml_A_profile_2026-03_96-2026-03_rel/xhtml/AArch64-esr_el1.html.
 - **Step**: set MDSCR_EL1.SS and SPSR_EL1.SS, and `eret`: one instruction runs, and then EL1 is entered. It needs the OS lock
   clear. The A76 sets that lock at a cold reset (C1.3.2), and nothing in r9 touches it or MDSCR_EL1. The class of the exception from user mode is
   0x32 (9front's list of classes; 9front itself never steps by hardware). SS is bit 0 of MDSCR_EL1 and bit 21 of SPSR_EL1 (**search**).
@@ -426,7 +429,7 @@ Not in this list: `snap`, watchpoints, a server for `gdb` on the host, inlined f
 
 ## 10. Not verified
 
-- Everything marked above. The Arm facts marked so must be read in the Arm ARM (DDI 0487) before T3 and T9: where ESR has the number of a `brk`, and what
+- Everything marked above. The Arm facts marked so must be read in the Arm ARM (DDI 0487) before T9: what
   an `eret` does with SPSR.SS when an interrupt comes first.
 - Why 9front made its changes: neither its manuals nor the files read say so.
 - That the kernel's kept context of a note can be walked as T3 now says: seen in the comments of `note.rs`, not tried.
