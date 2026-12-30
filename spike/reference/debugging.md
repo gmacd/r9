@@ -1,49 +1,117 @@
 # Debugging user programs: what others do, and a design for r9
 
 Taken on 2026-12-30 for M17 from manuals, papers, specifications and articles, in our own words. No
-source code of a kernel or a debugger was opened. Each fact has the page where it was read. Marks:
+source code of a kernel or a debugger was opened for that. Each fact has the page where it was read. Later the same day the
+parts about Plan 9 were checked against the trees of Plan 9 and 9front, their sources too; the next section says what came of it. Marks:
 
 - **unverified**: from memory. Check it before a brief relies on it.
 - **search**: read only in a search engine's summary of the page, not on the page.
 - **measured**: found here on 2026-12-30, with the toolchain of the tree. Section 5 says how.
 - **r9**: what we choose, or what the tree does today.
+- **corrected**: was wrong or open before the check against Plan 9 and 9front.
+
+## Checked against Plan 9 and 9front, 2026-12-30
+
+For the work now under way, first:
+
+- **T1, no change.** Plan 9 has no frame pointers: its own compiler gives each function a frame of fixed size and writes the size into the symbol
+  table. LLVM's frames give us no such number, so frame pointers stay right.
+- **T2, one more test.** Plan 9 shows a bare address when the nearest name is more than 4096 bytes below it. Our table must know where the
+  last function ends too, so that an address behind the text, or in a gap that the writer knows of, gets no name instead of a wrong one.
+- **T3, two additions.** (a) A note handler starts with x29 = 0, so a fault in a handler shows the handler alone. acid has a command of its own for the
+  code that the note interrupted. Our kernel keeps that context, so the record gets it as a second chain. (b) A `brk` with another number than the
+  panic's is an ordinary fault with the reason `breakpoint`, until T8.
+- **T3, settled in part.** 9front on arm64 takes class 0x3c as `brk` and 0x32 as a step from user mode, and its debuggers use the pc of a `brk`
+  without a correction, so ELR is the address of the `brk`. Where the 16-bit number is in ESR is still to be read in the Arm ARM.
+
+Changed in the design:
+
+| Subtask | Change | Because |
+|---|---|---|
+| T6 | `start` also takes back a stop that is still pending | A sleeping process is *still* but not Stopped, so `stack` could not have undone its own stop |
+| T6 | One waiter at a time; a second gets `in use`. An interrupted wait leaves the stop pending | So in both systems, and simple |
+| T7 | All Broken processes end when memory or process slots run out | Both systems free them when memory is short. We have 64 slots |
+| T7 | `stop` and `waitstop` return at once for a Broken one; it takes no notes | So in both |
+| T8 | A `brk` stops a process only while a debugger waits for it; else it is a crash | So in both. A program whose debugger is gone must not hang for ever |
+| T10 | `startsyscall` holds for one stop; a fork hands it to the child | So in both, and `ratrace` follows children by it |
+
+Nothing found speaks against decision 67. Four Broken processes is the number in both systems too. That our `stop` returns for a process asleep in a call
+differs from both, as the decision says; they can afford to wait because their `mem` and `regs` can be read without any stop.
+
+Files read, in both trees unless noted. `sys/man`: 1/acid, 1/db, 1/kill, 1/ps, 1/ratrace, 1/stop (9front), 2/debugger, 2/mach, 2/notify, 2/symbol, 3/proc, 4/snap, 6/a.out,
+6/snap; of db, mach, ps and symbol only parts. `sys/doc`: acid.ms, in parts. `sys/src/9/port`: devproc.c, proc.c, sysproc.c, segment.c, in parts; in 9front also fault.c,
+syscallfmt.c, devswap.c; in Plan 9 also swap.c. 9front only: `sys/src/9/arm64/trap.c`, `sys/src/9/pc/devarch.c` (watchpoints), `sys/src/9/cycv/main.c`,
+`sys/src/libmach/7db.c`, `sys/src/cmd/ratrace.c` (compared with Plan 9's), `sys/src/cmd/acid/proc.c`, `sys/src/cmd/db/trcrun.c`, `sys/lib/acid/port`, `rc/bin/broke`.
+Single lines found by search, not read as files: `sys/src/9/pc/trap.c`, `sys/src/9/port/portclock.c`, `pgrp.c`, `qio.c`, `portdat.h`.
 
 ## 1. Plan 9 and 9front
 
-proc(3), 4th edition (9p.io/magic/man2html/3/proc). A copy of a later page, which has `watchpt` and so
-is probably 9front's, is at man.aiju.de/3/proc.
+proc(3) of both trees. The manual leaves much open, and is wrong in places; what is marked *source* was learned from the kernels.
 
-- `mem`: the offset is a virtual address. A transfer ends at the end of the segment. A write needs the
-  process Stopped. Kernel memory can be read there too.
-- `regs`, `fpregs`: binary, machine-dependent. `kregs` is read only.
+- `mem`: the offset is a virtual address. The manual says that a transfer goes up to the end of the segment. **Corrected** (source): in Plan 9 one call stops at the
+  end of a page; in 9front it goes to the end of the segment. A write needs the process Stopped. Kernel memory can be read there too, by the owner of the machine.
+- `regs`, `fpregs`: binary, machine-dependent. `kregs` is read only. A write changes only the harmless bits of the processor state. **Corrected** (source): the
+  kernels don't ask for Stopped at a write of registers, though acid's manual says so. Ours does.
 - `segment`: a line for each segment: type, flags, start, end, reference count.
-- `fd`: the current directory, then a line for each open file: number, mode, type, device, qid, iounit,
-  offset, name.
+- `fd`: the current directory, then a line for each open file: number, mode, type, device, qid, iounit, offset, name.
 - `text`: stands for the file the process runs, so that a debugger can get at its symbols.
-- `ctl`: `stop`, `start`, `waitstop`, `startstop` (start, then waitstop), `hang` (stop after the next exec,
-  inherited), `nohang`, `kill`, `close n`, `private` (nobody reads the memory).
-- `stop`, `waitstop` and `startstop` block the writer until the process is Stopped or has ended. If a note comes
-  for the process meanwhile, it stops instead of taking it.
-- `watchpt` (the later page): lines of `type address length`. A write is taken whole or not at all. A hit is the
-  note `sys: watchpoint` with the line's number.
-- Neither page has `startsyscall`, `syscall` or Broken. ratrace(1) names `/proc/pid/syscall` and `ctl` as its files
-  (9p.io/magic/man2html/1/ratrace). That `startsyscall` runs to the next system call is **unverified**.
+- `syscall` (source, and ratrace(1)): the text of the last traced call; empty when there is none. proc(3) doesn't list it.
+- A read of `ctl` gives the pid in 9front, and nothing useful in Plan 9 (source). **Corrected**: we had found nothing.
+
+**The messages of `ctl`**, the same in both unless noted:
+
+- `stop`: marks the process and blocks the writer until it is Stopped or has ended. The process stops itself on its way back to user mode.
+- `waitstop`: only the wait. `start`: fails unless Stopped. `startstop`: fails unless Stopped; goes on, and waits.
+- **Corrected** (source): the manual says of every message that ends in `stop` that a note stops the process instead of being delivered. Only `startstop` does that. A
+  process under `waitstop` takes its notes as usual. acid's manual says that `startstop` stops at system calls too; it doesn't.
+- A stop lasts until `start`, and the mark is used up by it. There is one mark, so a later message replaces an earlier one.
+- One process can wait for a given target; a second gets an error (source). If the wait is interrupted the mark stays. No message takes it back.
+- `startsyscall`: fails unless Stopped. Goes on, and waits until the process is at the entry of its next system call, before anything of it is done. The next
+  `startsyscall` runs the call and stops at its end, with the result in `syscall`. Notes don't stop it. A child forked meanwhile starts with the mark, so it stops at its own
+  first call. **Settled**: this was unverified. proc(3) doesn't have it in either tree.
+- `hang`: stop after each exec, before the first instruction, until `nohang`. A fork and an exec keep it.
+- `kill`: the process ends when it next crosses between user and kernel. A sleep that can be interrupted ends; one that is Stopped is started to die; a Broken one is freed.
+- `trace`, with nothing to toggle, or 0 or 1: events of the **scheduler** go to `/proc/trace`, binary. It has nothing to do with system calls. `event` adds one by hand.
+- `close n`, `closefiles`, `private` (nobody reads the memory; inherited by a fork, cleared by an exec), `noswap`, `profile`, `pri`, `fixedpri`, `wired`, and those for real-time processes.
+
+**A process asleep in a call.** `stop` doesn't disturb it: the mark waits, and so does the debugger, for as long as the call lasts. acid prints "Waiting..." meanwhile.
+But `mem` and `regs` can be read in any state, without a stop, so the stack of a hung program can be had at once. 9front's `interrupt` makes the call fail, if somebody wants it to end.
+
+**Why reads are safe there** (source). Registers are copied as they are, without a lock; of a running process they are those of its last entry to the kernel. Memory: Plan 9 keeps the page
+from being taken while it copies, at most a page at a time. 9front takes a reference to the segment, which then outlives even the end of the process, and has a process of the
+kernel map the segment and copy, so that faults and missing pages are handled as for anybody. In neither does the target stand still; only Stopped gives a true picture.
+
+**Notes and breakpoints.** A breakpoint is a note, `sys: breakpoint`. Under `startstop` it stops the process. The debugger then reads `note`, which says why it stopped
+**and takes the note away**; else it would be delivered at `start` and end the program. With no debugger waiting, a breakpoint is a fatal error like any.
+
+**Watchpoints** (9front only). `watchpt` has lines of `type address length`, the type of `r`, `w`, `x` and `-`. A write at offset 0 replaces the list, at another offset adds to it; opening with
+truncation clears it. A write is taken whole or not at all. A hit is the note `sys: watchpoint` with the numbers of the lines. Only PCs have it, by the four debug registers, which move with the process. Most
+other machines refuse a line; arm64 accepts it and **does nothing**, which we must not copy. acid sets each one in every process it looks at.
+
+**What 9front changed**: watchpoints; `interrupt` and `nointerrupt`, which unlike a note stay pending until a call would block; reads of any length; `kfpregs` and `notefpregs`, since a note
+handler may use floating point; `noswap` is inherited; `ratrace` can join a running process, as it begins with `stop`, and prints from several processes without mixing lines.
+The manuals give no reasons; those here are ours.
 
 The rest:
 
-- **Broken**: a process that dies of an error the system caught may linger for a debugger, and holds its memory.
-  `broke` prints the commands that end such processes (unix.com/man-page/plan9/1/kill). How many it keeps is in no manual we found.
-- **acid** (9p.io/sys/doc/acidpaper.html, 9p.io/magic/man2html/1/acid): a small language. Symbols are variables,
-  `*` reads memory and `@` reads the text file. A breakpoint is an instruction written into `mem`; the
-  original is read from the text file, so it need not be kept. A step puts breakpoints on all instructions that may
-  come next. A write to text gives the process a copy of the segment, so others don't hit the breakpoint. The
-  authors' own complaints: one must learn a language, there is too much to type, and names collide.
-- **db** (9p.io/magic/man2html/1/db): terse commands: `$c` stack, `$r` registers, `:b` breakpoint, `:s` step.
-- **snap** and **snapfs** (9p.io/magic/man2html/4/snap, .../6/snap): a snapshot is a text header and the contents of
+- **Broken**: a process that dies of an error the system caught may linger for a debugger, and holds its memory. `broke` prints the commands that end such processes (kill(1)).
+  **Corrected** (source): at most **4** are kept, and a fifth frees the oldest. All are freed when memory is short, in 9front also when the kernel finds no process slot for itself. Only errors
+  such as a fault or a breakpoint leave one, never a kill, an ordinary note or `exits`. The files are closed and **the parent gets the status first**; memory and registers stay. `stop` and
+  `waitstop` return at once for one, and notes to it are refused. Its children leave no records, as if it had ended.
+- **A message at the end** (source): the kernel writes a line with the reason and the pc to descriptor 2 of a process that dies of an error.
+- **acid** (acid(1), acid.ms): a small language. Symbols are variables, `*` reads memory and `@` reads the text file. A breakpoint is an instruction written into `mem`; the
+  original is read from the text file, so it need not be kept. No machine steps by hardware: a step puts breakpoints on all instructions that may
+  come next. A write to text gives the process a text segment of its own, so others don't hit the breakpoint. **Corrected** (source): the manual says that a fork keeps breakpoints, but
+  the child gets clean text from the file, also one that shares memory. The authors' own complaints (9p.io/sys/doc/acidpaper.html): one must learn a language, there is too much to type, and names collide.
+- **db** (db(1)): terse commands: `$c` stack, `$r` registers, `:b` breakpoint, `:s` step.
+- **Names** (a.out(6), symbol(2), debugger(2)): in the program's file: a table of names with addresses, one from addresses to lines, and the frame size of each function. A leaf function has a mark of its own, which says
+  that the return address is still in the link register. A stack ends at `main` or after 40 levels. A name further than 4096 bytes below an address isn't used. For a stripped program acid takes the
+  process and, beside it, a file that has the names.
+- **snap** and **snapfs** (snap(4), snap(6)): a snapshot is a text header and the contents of
   the same `/proc` files, with zero and repeated pages left out. `snapfs` serves it as a `/proc`, so each debugger
   works on it unchanged.
-- **ratrace**: the kernel makes the text: pid, name, call, pc, arguments with the first 32 bytes of data, then the
-  result, the error string, and the start and stop in nanoseconds.
+- **ratrace** (ratrace(1)): the kernel makes the text: pid, name, call, pc, arguments with the first 32 bytes of data, then the
+  result, the error string, and the start and stop in nanoseconds. It finds the pid of a child in the result of the fork, and follows it.
 
 ## 2. QNX
 
@@ -127,11 +195,11 @@ From Arm's *AArch64 self-hosted debug*, 102120 v1.1 (documentation-service.arm.c
 Cortex-A76 manual, r3p1 (.../static/602fa9141e2cbd4091013c48), and AAPCS64 6.4.6
 (github.com/ARM-software/abi-aa, `aapcs64.rst`).
 
-- **BRK** always traps and can't be masked. That ELR is then the address of the BRK itself, that its 16-bit number is in the low
-  bits of ESR, and that its exception class is 0x3c, are **unverified**.
+- **BRK** always traps and can't be masked. ELR is then the address of the BRK itself, and its exception class is 0x3c (9front's arm64 port works so). That
+  its 16-bit number is in the low bits of ESR is **unverified**.
 - **Step**: set MDSCR_EL1.SS and SPSR_EL1.SS, and `eret`: one instruction runs, and then EL1 is entered. It needs the OS lock
-  clear. The A76 sets that lock at a cold reset (C1.3.2), and nothing in r9 touches it or MDSCR_EL1. The class of the exception, 0x32,
-  is **unverified**. SS is bit 0 of MDSCR_EL1 and bit 21 of SPSR_EL1 (**search**).
+  clear. The A76 sets that lock at a cold reset (C1.3.2), and nothing in r9 touches it or MDSCR_EL1. The class of the exception from user mode is
+  0x32 (9front's list of classes; 9front itself never steps by hardware). SS is bit 0 of MDSCR_EL1 and bit 21 of SPSR_EL1 (**search**).
 - An exception between a load-exclusive and its store-exclusive makes the store fail, so **a stepped atomic loop never ends**.
   GDB steps over the whole sequence instead (**search**: sourceware.org/ml/gdb-patches/2014-03/msg00624.html).
 - **Hardware**: the A76 has six breakpoints and four watchpoints (C1.2.2). They are registers of a CPU, so they must move with the process.
@@ -165,9 +233,9 @@ Measured on the tree: debug builds of programs, made as `xtask` builds them (nig
 |---|---|---|
 | Files in `/proc`, words in `ctl`, a wait that blocks | Plan 9 | It fits r9, works from `rc`, and can be served by others later |
 | Breakpoints by writes to `mem`, with a private copy of the text | Plan 9 | The kernel needs no list of breakpoints |
-| Broken; the bound is ours, for the memory | Plan 9, Fuchsia | A crash that is hard to repeat can be looked at |
+| Broken, at most 4, freed when memory is short | Plan 9, Fuchsia | A crash that is hard to repeat can be looked at |
 | A short record of each crash, always | QNX `-b`, Hubris | Costs almost nothing, needs no debugger, and outlives the process |
-| The parent hears of the end at once | Hubris | A shell must not hang on a broken child |
+| The parent hears of the end at once | Plan 9, Hubris | A shell must not hang on a broken child |
 | Names in the program's own file | Plan 9, Go | They can't be of another build |
 | Snapshots as `/proc` files | Plan 9 | One debugger for live and dead |
 | Frame pointers | | One flag, one short walk, and no tables. r9 builds all its code, `core` too |
@@ -197,6 +265,7 @@ Measured on the tree: debug builds of programs, made as `xtask` builds them (nig
    write the message and the place to descriptor 2, then execute `brk` with a number of ours. The kernel gives such an end the
    status `panic`, as now. C's `abort` does the same.
 5. `stack` with no argument prints the crashes with names.
+6. A `brk` with any other number is a fault with the reason `breakpoint`. From T8 on it stops the process instead, if a debugger waits for it.
 
 This needs no change of process states and no reads across CPUs.
 
@@ -204,6 +273,9 @@ This needs no change of process states and no reads across CPUs.
 in the stack segment, or that isn't above the last. Every read may fail; then the walk ends. A function that faulted before it set
 x29 hides its caller, so x30 is recorded too, and shown as "perhaps" when it isn't the first return address. Look
 a return address up as address - 4: a call that never returns may be the last instruction of its function.
+
+**In a note handler.** The handler starts with x29 = 0, so the chain ends in it. When one runs at the fault, the record goes on with a line `in note`, and then `pc`, `lr` and `at` lines
+of the context that the note interrupted, which the kernel keeps. Both chains together have at most 32 frames.
 
 ### The files
 
@@ -218,11 +290,12 @@ a return address up as address - 4: a call that never returns may be the last in
 | `fd` | the current directory, then Plan 9's line for each descriptor | |
 | `text` | the file that was executed, opened to read | |
 | `syscall` | the call the process is in or was stopped at, as text | |
-| `ctl` | why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `note <text>`, `fault: ...` | the messages below |
+| `ctl` | the pid, then why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `note <text>`, `fault: ...` | the messages below |
 | `/proc/crash` (in the root) | the last 8 crashes | `clear` |
 | `/proc/broken` (in the root) | how many Broken processes are kept at most | a number, 0 to 8 |
 
-The read of `ctl` is ours; Plan 9 has nothing for it that we found. A record of `/proc/crash`, with a blank line after each:
+The read of `ctl` is ours. 9front gives the pid there, so ours begins with it, and a program that wants the number still finds it. Plan 9's debugger learns the
+reason from `note` instead, and must take the note away; with ours a breakpoint is no note, and nothing need be taken. A record of `/proc/crash`, with a blank line after each:
 
 ```
 crash 57 rc
@@ -241,14 +314,15 @@ at 0x10a40
 | `kill` | any | as today; also ends a Stopped or Broken process |
 | `stop` | live | asks for a stop and waits, as `waitstop` |
 | `waitstop` | live | waits until the process is still (below); fails with `process does not exist` if it ended |
-| `start` | Stopped | goes on |
+| `start` | Stopped, or with a stop pending | goes on; a pending stop is taken back |
 | `startstop` | Stopped | `start` and `waitstop` in one, so no stop is missed between them |
 | `step` | Stopped | one instruction, then Stopped; waits |
 | `hang`, `nohang` | live | stop before the first instruction after the next exec; inherited by a fork |
-| `startsyscall` | Stopped | goes on to the entry or the end of the next system call; waits |
+| `startsyscall` | Stopped | goes on to the entry of the next system call, or, from an entry, to the end of that call; waits. For one stop only. Notes don't stop it. A child forked meanwhile begins with it |
 
 A message in the wrong state fails with `process not stopped`. A wait can be interrupted by a note, as any sleep. While somebody waits for a
-stop, a note stops the process before it is delivered, as in Plan 9; `start` then delivers it. If the debugger dies, the process stays
+stop, a note stops the process before it is delivered, as Plan 9's manual has it for all waits (its kernel does it for `startstop` only); `start` then delivers it. A system call never
+stops it, except under `startsyscall`. One process at a time can wait for a target; a second gets `in use`. An interrupted wait leaves the stop pending. If the debugger dies, the process stays
 Stopped, and a `start` from the shell frees it.
 
 ### States
@@ -257,10 +331,12 @@ Stopped, and a `start` from the shell frees it.
   in no call. A process in user mode gets there at the next tick, within about 8 ms (120 Hz).
 - **Asleep in a call**: a stop does **not** interrupt it. The mark waits, and the process stops when the call ends. A hung program is the main
   thing to look at, so `stop` and `waitstop` also return when the process is asleep with the mark set. Such a process is *still*: it runs
-  no instruction of its own before it stops. Here we leave Plan 9, whose manual says that they wait for Stopped.
+  no instruction of its own before it stops. Here we leave Plan 9, where they wait until the call ends. Plan 9 allows reads in any state and so doesn't need this; our reads need
+  a process that is still.
 - **Broken**: after a fault, the process closes its files, gives its status to its parent, and then sleeps in the kernel with its memory, text and
-  registers kept. Only `kill` wakes it, and it ends by the usual way. Its pid stays in `/proc`. When there are too many, the oldest is
-  killed. The parent's `await` takes the status without freeing the slot.
+  registers kept. Only a fault leaves one, never a kill or a note. Only `kill` wakes it, and it ends by the usual way. Its pid stays in `/proc`, and `fd` is empty. When there are too many, the oldest is
+  killed. **When there is no page or no process slot left, all are killed**, and a request that may sleep waits for their end and is tried once more; one that may not fails as today. `stop` and `waitstop` return at once for it, notes to it are refused, and its children are those of a
+  process that has ended. The parent's `await` takes the status without freeing the slot.
 
 ### Locks, when the process is on another CPU
 
@@ -280,19 +356,22 @@ What this means:
 - Between two reads a sleeping process may go on. Only one that is Stopped or Broken gives a true picture. `stack` therefore stops, reads, and starts
   again, and only when it was not stopped before.
 - `procs` is taken by every CPU (S-37). A 4 KiB copy is about the size of a pipe's under its own lock (8 KiB), but here all CPUs wait. Measure it with a dump
-  of a large process while Doom runs. If it shows, go to a mark that keeps the scheduler from the process.
+  of a large process while Doom runs. If it shows, wait for M18: its `Space` is counted, so a reader can hold a reference and copy without `procs`, as 9front does with a segment.
 - `segment` and `fd` copy their data out in one hold each, and format after it.
-- With M18, processes will share memory. Then a write to `mem` races with the others, and a breakpoint is hit by all. The brief of M18 must say who is stopped.
+- With M18, processes will share memory. Then a write to `mem` races with the others, and a breakpoint is hit by all.
+  In Plan 9 it is not: there each process has text of its own once it is written, even when it shares the rest. The brief of M18 must say who is stopped.
 
 ### Breakpoints and steps
 
 - The debugger stops the process, reads the original instruction from `text`, and writes `brk` into `mem`.
 - A write to a text page gives that process its own copy of **that page**, read and execute only. The shared `Text` is never written. The new page must
-  go through the same cache work as `arch_pages_to_text`. A fork gives the child the shared text, so it has no breakpoints.
+  go through the same cache work as `arch_pages_to_text`. A fork gives the child the shared text, so it has no breakpoints, as in Plan 9.
+- A `brk` that isn't the panic's stops the process if somebody waits for it (`startstop`, `waitstop`, `step`). Else it is a fault, with a record and a Broken process. So a debugger uses `startstop`, not `start`
+  and then `waitstop`.
 - To go on from a breakpoint: put the instruction back, `step`, write `brk` again, `start`. A process has one thread, so nothing runs past meanwhile.
 - `step` sets SPSR.SS in the frame, and MDSCR_EL1.SS on the way out with interrupts masked. The next entry clears it. Each CPU clears its OS lock at start.
 - The debugger must not step into a load-exclusive loop: it puts a breakpoint after the store-exclusive and runs to it.
-- Hardware breakpoints and watchpoints: not in M17's first round. A `watchpt` file like Plan 9's can come later.
+- Hardware breakpoints and watchpoints: not in M17's first round. A `watchpt` file like 9front's can come later; until then there is no such file, rather than one that does nothing.
 
 ### Names
 
@@ -316,15 +395,15 @@ Each is about a day of an agent's work or less.
 | # | What | Done when |
 |---|---|---|
 | T1 | Frame pointers in all programs, C too; build unstripped, strip as a step of `xtask`; measure the cost | a check in `xtask` fails if a program's functions don't set x29; sizes and the time of the command checks before and after are in the task's notes |
-| T2 | Table of names: format, writer in `xtask`, reader in `lib/debug` | host tests: names of each edge address; an ELF of the build gives the same names as `llvm-nm`; damaged tables give an error, never a panic |
-| T3 | The walk at a fault, `/proc/crash`; panic by `brk` with message and place | self-test: a program that faults three calls deep, one that panics, one whose x29 is wild, one that overflows its stack; the addresses are right and the kernel lives |
+| T2 | Table of names: format, writer in `xtask`, reader in `lib/debug` | host tests: names of each edge address; an address before the first or behind the last function has none; an ELF of the build gives the same names as `llvm-nm`; damaged tables give an error, never a panic |
+| T3 | The walk at a fault, `/proc/crash`; panic by `brk` with message and place | self-test: a program that faults three calls deep, one that panics, one whose x29 is wild, one that overflows its stack, one that faults in a note handler, one with a stray `brk`; the addresses are right and the kernel lives |
 | T4 | `stack` for crashes. **The first step ends here** | in QEMU and on the Pi, `selftest` crashes and `stack` prints the function names in order |
 | T5 | `regs`, `mem`, `segment`, `text`, `fd` to read; the lock rules; audit updated; `stack <pid>` | `stack` of an `rc` asleep at its prompt has names; a stress of reads while the target forks, execs and ends on 4 CPUs finds no fault and no lost page |
-| T6 | Stopped: `stop`, `start`, `waitstop`, `startstop`, `hang`; the read of `ctl` | a program in an endless loop is stopped, read and started, and its sum is right; stops race with kills, notes and exits in a stress |
-| T7 | Broken, `/proc/broken`, `broke` | a crashed program's memory can be read after its parent went on; the fifth ends the oldest; the leak check of pages passes after `broke` |
-| T8 | Writes to `mem` and `regs`; a private copy of a text page | a `brk` stops one of two processes of the same program; the other and a fork run on; pstate can't be set to EL1 |
+| T6 | Stopped: `stop`, `start`, `waitstop`, `startstop`, `hang`; the read of `ctl` | a program in an endless loop is stopped, read and started, and its sum is right; a pending stop is taken back by `start`; a second waiter gets `in use`; stops race with kills, notes and exits in a stress |
+| T7 | Broken, `/proc/broken`, `broke` | a crashed program's memory can be read after its parent went on; the fifth ends the oldest; a fork with no slot left ends them all and succeeds; the leak check of pages passes after `broke` |
+| T8 | Writes to `mem` and `regs`; a private copy of a text page | a `brk` stops one of two processes of the same program; the other and a fork run on; without a waiter the `brk` is a crash; pstate can't be set to EL1 |
 | T9 | `step`, and `db` | a script sets a breakpoint by name, steps over it, and goes on, also with an atomic on the way; the same on the Pi |
-| T10 | `startsyscall`, `syscall`, and `ratrace` | the trace of `cat` shows open, pread, pwrite and their results; the traced program ends as without it |
+| T10 | `startsyscall`, `syscall`, and `ratrace` | the trace of `cat` shows open, pread, pwrite and their results; a child is followed; the traced program ends as without it |
 | T11 | Real times in `status` | a busy loop of 1 s shows 1 s of user time within a tick or two, on any CPU; `ps` shows it |
 | T12 | The kernel's panics with names | frame pointers and a table (about 120 KB) in the kernel; a forced panic prints names, also with a broken stack |
 | T13 | File and line in stacks | a panic in `selftest` gives the right line; the added size is noted |
@@ -338,7 +417,7 @@ Not in this list: `snap`, watchpoints, a server for `gdb` on the host, inlined f
 |---|---|---|
 | 1 | Frame pointers in all programs, always? | **Yes**, also in release builds. If T1 measures more than 3 %, look at it again |
 | 2 | Names in each program, or beside it on the card? | **In it.** About 11 % more file. Doom's image doesn't matter here |
-| 3 | Keep Broken processes by default? | **Yes, at most 4**, none above 64 MiB. `/proc/broken` changes it; the automatic checks set 0 where they look for leaks |
+| 3 | Keep Broken processes by default? | **Yes, at most 4**, as Plan 9 and 9front, none above 64 MiB. `/proc/broken` changes it; the automatic checks set 0 where they look for leaks |
 | 4 | Should a crash print its stack by itself? | **No**: the shell says the status as now, and `stack` shows the rest. A print would run over the desktop |
 | 5 | Lines (T13) in every program, 15 to 23 % more? | **Decide after T4.** For panics the place is in the message already |
 | 6 | A stop that also returns for a process asleep in a call, unlike Plan 9? | **Yes**: hung programs are half of why M17 exists |
@@ -347,9 +426,9 @@ Not in this list: `snap`, watchpoints, a server for `gdb` on the host, inlined f
 
 ## 10. Not verified
 
-- Everything marked above. The Arm facts marked so must be read in the Arm ARM (DDI 0487) before T3 and T9: ELR and ESR after `brk`, the class of a step, and what
+- Everything marked above. The Arm facts marked so must be read in the Arm ARM (DDI 0487) before T3 and T9: where ESR has the number of a `brk`, and what
   an `eret` does with SPSR.SS when an interrupt comes first.
-- man.9front.org and man.cat-v.org refused our requests, so 9front's own pages were not read there. What `startsyscall` does exactly comes from nowhere we can cite:
-  the message above is **our** definition. Search summaries also quoted some of 9front's and Linux's source. The one fact that came from there was taken out: the bound on Broken processes is ours.
+- Why 9front made its changes: neither its manuals nor the files read say so.
+- That the kernel's kept context of a note can be walked as T3 now says: seen in the comments of `note.rs`, not tried.
 - Whether the Pi's firmware leaves the OS lock set, and whether QEMU models it. T9 clears it in any case.
 - The time a copy of 4 KiB under `procs` takes, and the cost of frame pointers in time, on the Pi.
