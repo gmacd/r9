@@ -72,12 +72,11 @@ Make files where their names say, also outside the current directory.
 Go on after an error of reading, with zeros for what is missing.
 Without it such an error ends the reading of an archive, and a file that is written has zeros from
 there on.
-Zeros where a header should be end the archive, unless
-.B s
-is given too and there was damage before.
 .TP
 .B s
 Go on after damage in the archive, with the next file that is found.
+Without damage before them, zeros where a header should be are the end of the archive, also with
+.BR s .
 .TP
 .B u g
 The numbers of the owner and the group for other systems, which are 0 otherwise.

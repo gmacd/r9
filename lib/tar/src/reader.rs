@@ -83,7 +83,8 @@ impl<S: Source> Reader<S> {
         self.was_damaged
     }
 
-    /// Where the end of the archive begins, once there are no more members.
+    /// Where the end of the archive begins, once there are no more members and nothing was
+    /// damaged.
     pub fn end(&self) -> u64 {
         self.position - if self.has_end { BLOCK as u64 } else { 0 }
     }
@@ -105,6 +106,7 @@ impl<S: Source> Reader<S> {
             let is_empty = len == BLOCK && block == [0; BLOCK];
             if is_empty && is_lost {
                 self.has_end = true;
+                extra = None;
                 continue;
             }
             if len == 0 || is_empty {
