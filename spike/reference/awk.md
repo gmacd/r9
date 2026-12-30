@@ -91,6 +91,8 @@ of Plan 9, and `popen.c` of 9front, read on 2026-12-30. The page is the base. **
 | `getline <file`, `cmd \| getline` | `$0 NF` |
 | `getline var <file`, `cmd \| getline var` | `var` |
 
+  **r9** An error of the main input ends the program, for the first two forms as for the rules.
+
 ## Functions
 
 - `length` without parentheses or argument is that of `$0`; of an array its elements. Lengths and places are in characters from 1, for `substr`, `index`, `match` too.
@@ -104,12 +106,12 @@ of Plan 9, and `popen.c` of 9front, read on 2026-12-30. The page is the base. **
 - `utf(n)` is the character with that number. `tolower`, `toupper`: **r9** all letters that have one of the other case, not only those of ASCII.
 - `printf`, `sprintf`: `% d i o x X u c s e E f g G`, with flags, width, precision and `*`. **src** `%c` is a character by its number, or the first one of a string. Too few arguments end the program, more are done and dropped.
   **r9** Width and precision of `%s` and `%c` count characters, and an unknown conversion is an error.
-- `system(cmd)`, `close(name)` and `fflush([name])`. **src** `close` is a statement. **r9** It is a function, as the page has it. It gives 0, the command's status, or -1 if nothing had that name.
+- `system(cmd)`, `close(name)` and `fflush([name])`. **src** `close` is a statement. **r9** It is a function, as the page has it. It gives 0, the command's status, or -1 if nothing had that name or output to it failed.
 - **r9** A command's status is 0 if it is empty, its number if it is one, and else 1.
 
 ## Files and commands
 
-- `print > name` empties the file at the first time and then goes on until `close`; `>>` adds. The same name in both, and in different statements, is the same file. A command is known by its text.
+- `print > name` empties the file at the first time and then goes on until `close`; `>>` adds from where the file ended when it was opened. The same name in both, and in different statements, is the same file. A command is known by its text.
 - **r9** The time order between standard output and other files is kept only at these points.
 - **src** `/dev/stdin`, `/dev/stdout` and `/dev/stderr` are the descriptors 0, 1 and 2, on any system. `getline <"-"` is standard input.
 - Commands are done by `rc -c`. **src** At the end all are closed and awaited.
@@ -125,7 +127,7 @@ of Plan 9, and `popen.c` of 9front, read on 2026-12-30. The page is the base. **
 
 ## Errors
 
-- **src** Output that can't be written when a file is closed is only a warning. **r9** So it is for `close`, which gives -1, but at the end of the program it is an error like any other.
+- **src** Output that can't be written when a file is closed is only a warning. **r9** So it is for `close`, which gives -1, but at the end of the program it is an error like any other. If the program ends with an error already, it is a warning again.
   An error of writing while input is read is that of the output, and ends the program.
 - **r9** `next`, `nextfile`, `exit`, `return`, `break` and `continue` can't be in the parentheses of a `for`.
 - **r9** `%d` of what is no number (`nan`) is 0. `close` needs its parentheses, and so do all functions but `length`. In a class `]` and `/` need a `\`.

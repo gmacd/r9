@@ -186,10 +186,15 @@ impl<'p, S: System> Runner<'p, S> {
     pub fn run(mut self) -> (S, Result<i32, Error>) {
         let result = self.run_parts();
         let closed = self.close_all();
-        let result = result.and_then(|()| {
-            closed.map_err(|message| Error { line: None, message }).map(|()| self.status)
-        });
-        (self.system, result)
+        let result = match (result, closed) {
+            (Ok(()), closed) => closed.map_err(|message| Error { line: None, message }),
+            (failed, Ok(())) => failed,
+            (failed, Err(err)) => {
+                self.system.warn(&err);
+                failed
+            }
+        };
+        (self.system, result.map(|()| self.status))
     }
 
     fn run_parts(&mut self) -> Result<(), Error> {
@@ -1107,17 +1112,22 @@ impl<S: System> Runner<'_, S> {
         Ok(result)
     }
 
-    /// Close all that has this name, and return the status, or -1 if nothing has it.
+    /// Close all that has this name, and return the status of the last, or -1 if output to one of
+    /// them failed or nothing has the name.
     fn close(&mut self, name: &Text) -> f64 {
         let mut status = -1.0;
+        let mut has_failed = false;
         while let Some(at) = self.streams.iter().position(|stream| stream.name == *name) {
             let stream = self.streams.remove(at);
-            status = self.end(stream).unwrap_or_else(|err| {
-                self.system.warn(&err);
-                -1.0
-            });
+            match self.end(stream) {
+                Ok(ended) => status = ended,
+                Err(err) => {
+                    self.system.warn(&err);
+                    has_failed = true;
+                }
+            }
         }
-        status
+        if has_failed { -1.0 } else { status }
     }
 
     /// Close `stream`, and return the status of its command.

@@ -106,6 +106,9 @@ impl System for Memory {
     }
 
     fn write_stdout(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if self.0.borrow().files.contains_key(&b"/dev/full"[..]) {
+            return Err("no space".into());
+        }
         self.log(format!("out {}", show(bytes)));
         Ok(())
     }
@@ -865,6 +868,52 @@ fn output_that_fails() {
     );
 }
 
+/// Every way on which an error of output that was kept back comes out: the program ends there, and
+/// nothing after it is done.
+#[test]
+fn output_that_failed_before() {
+    let of_file = [
+        "system(\"next\")",
+        "\"next\" | getline",
+        "getline x < \"few\"",
+        "getline x < \"-\"",
+        "print 1 > \"other\"",
+        "fflush()",
+        "for (;;) print \"a long line of text\" > \"/full\"",
+        "getline",
+        "exit 3",
+    ];
+    let files = [("few", "a\n")];
+    for what in of_file {
+        let program = format!("BEGIN {{ print 2 > \"/full\"; {what}; print \"after\" }}");
+        let (log, result) = run_with(&program, &["few"], &files);
+        let err = result.expect_err(what);
+        assert_eq!((&log[..], &err.message[..]), (&[][..], "/full: no space"), "{what}");
+        assert_eq!(err.line.is_some(), what != "exit 3", "{what}");
+    }
+    let files = [("few", "a\n"), ("/dev/full", "")];
+    for what in of_file.into_iter().chain(["fflush(\"/dev/stdout\")"]) {
+        let what = what.replace("\"/full\"", "\"/dev/stdout\"");
+        let program = format!("BEGIN {{ print 2; {what}; print \"after\" }}");
+        let (log, result) = run_with(&program, &["few"], &files);
+        let err = result.expect_err(&what);
+        assert_eq!((&log[..], &err.message[..]), (&[][..], "stdout: no space"), "{what}");
+        assert_eq!(err.line.is_some(), what != "exit 3", "{what}");
+    }
+    let failed = "BEGIN { printf \"\" > \"/full\"; printf \"\" > \"/full2\"; printf \"\" | \"next\"
+                   print 1 > \"/full\"; print 2 > \"/full2\"; print 3 | \"next\"; x = 1 / 0 }";
+    let (log, result) = run_with(failed, &[], &[]);
+    assert_eq!(result.expect_err("it divides").message, "division by zero");
+    assert_eq!(
+        log,
+        ["start next", "warn /full2: no space", "next read 3\n", "warn /full: no space"]
+    );
+    let names = "BEGIN { n = \"/full\"; printf \"\" > n; printf \"\" | n; print 1 > n; print 1 | n
+                  print close(n), close(n) }";
+    let (log, result) = run_with(names, &[], &[]);
+    assert_eq!((log.last().map(|line| &line[..]), result), (Some("out -1 -1\n"), Ok(0)));
+}
+
 /// One name for several streams, and when what is kept back is written.
 #[test]
 fn streams_with_one_name() {
@@ -905,6 +954,9 @@ fn what_is_easily_broken() {
             ("BEGIN { print (1, 2) ^ 3 }", "1: syntax error at ^"),
             ("BEGIN { for (k in a { } }", "1: syntax error at {"),
             ("BEGIN { for (;;break) { } }", "1: syntax error at break"),
+            ("{ for (;;next) { } }", "1: syntax error at next"),
+            ("{ for (;;nextfile) { } }", "1: syntax error at nextfile"),
+            ("function f() { for (;;return) { } }", "1: syntax error at return"),
             ("BEGIN { while (1) for (;;continue) { } }", "1: syntax error at continue"),
             ("BEGIN { while (1) for (exit;;) { } }", "1: syntax error at exit"),
             ("BEGIN {\n\nf = 1 }\nfunction f() { }", "4: f is both a function and a variable"),
