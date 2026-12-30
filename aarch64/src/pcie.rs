@@ -1410,6 +1410,9 @@ pub mod tests {
     /// The USB controllers' registers, by offset in BAR1.
     const USB: core::ops::Range<u64> = 0x20_0000..0x40_0000;
 
+    /// The Ethernet MAC's.
+    const ETHERNET: core::ops::Range<u64> = 0x10_0000..0x10_4000;
+
     /// The root complex, its resets, RP1 and the MIP as the firmware leaves them,
     /// with the link up.  It checks that each access is one the hardware can take,
     /// and records the writes to the root complex by offset, and others by CPU
@@ -1447,8 +1450,9 @@ pub mod tests {
         /// RP1's registers but those of its interrupts, by offset in BAR1.
         pub rp1_regs: HashMap<u64, u32>,
 
-        /// RP1's USB controllers, for the tests that use them.
+        /// RP1's USB controllers, for the tests that use them, and its Ethernet.
         pub usb: Option<Box<dyn Peripheral>>,
+        pub ethernet: Option<Box<dyn Peripheral>>,
 
         pub regs: HashMap<usize, u32>,
         pub config: HashMap<usize, u32>,
@@ -1520,6 +1524,7 @@ pub mod tests {
                 bridge_stuck: false,
                 rp1_regs: RP1_RESET_REGS.into(),
                 usb: None,
+                ethernet: None,
                 regs,
                 config,
                 bar_sizes,
@@ -1781,6 +1786,9 @@ pub mod tests {
                 (1, offset) if USB.contains(&offset) => {
                     self.usb.as_mut().expect("no usb").read(self.now, offset)
                 }
+                (1, offset) if ETHERNET.contains(&offset) => {
+                    self.ethernet.as_mut().expect("no ethernet").read(self.now, offset)
+                }
                 place => panic!("a read of rp1 at {place:x?}"),
             }
         }
@@ -1815,6 +1823,9 @@ pub mod tests {
                 }
                 (1, offset) if USB.contains(&offset) => {
                     self.usb.as_mut().expect("no usb").write(self.now, offset, value)
+                }
+                (1, offset) if ETHERNET.contains(&offset) => {
+                    self.ethernet.as_mut().expect("no ethernet").write(self.now, offset, value)
                 }
                 place => panic!("a write to rp1 at {place:x?}"),
             }
