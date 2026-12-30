@@ -179,7 +179,7 @@ fn check_users() {
         wait_for_end();
     }
 
-    let said = format!("diskfs: {IMAGE}: 1 files given to bob\n");
+    let said = format!("diskfs: {IMAGE}: files given to bob: 1\n");
     capture(DISKFS, &["-g", "ann", "bob", IMAGE], b"").expect_ok(&said);
     mount(&["-a", IMAGE], "tmpimage");
     let uid = path_stat("/mnt/new").map(|stat| stat.uid);

@@ -39,7 +39,7 @@ pub trait Tree {
     fn attributes(&mut self, id: Id) -> Result<Attributes, &'static str>;
 
     /// The groups that the server is to go by from now on, or `None` if it knows them already.  It
-    /// asks at each attach, and goes by those that it has when this fails.
+    /// asks at each attach with the checks on, and goes by those that it has when this fails.
     fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
         Ok(None)
     }

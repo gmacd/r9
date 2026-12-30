@@ -21,8 +21,15 @@ const GROUPS: [&str; 2] = ["adm", "users"];
 /// The most bytes that it may have.
 pub const GROUPS_MAX: usize = 64 * 1024;
 
-/// The error for a list of users and groups that is no text, or too long.
-pub const ERR_GROUPS: &str = "/adm/users: not a text of up to 64 kilobytes";
+/// What is said of a list of users and groups that is no text, or too long.
+pub const ERR_GROUPS: &str = "/adm/users: not used, as it is no text of up to 64 kilobytes";
+
+/// What is said of a list that isn't to be trusted.
+pub const ERR_OPEN_GROUPS: &str =
+    "/adm/users: not used, as everybody can write it, /adm or the root";
+
+/// The bit of a mode that lets everybody write a file.
+const ALL_WRITE: u32 = 0o002;
 
 /// A file that `count` fids have open, and whether it has been removed since.
 #[derive(Clone, Copy)]
@@ -66,8 +73,10 @@ pub struct Fs<D> {
     /// Whether the write that goes on has changed what the file had before: its bytes, or a block
     /// of its pointers.
     pub(crate) must_undo: bool,
-    /// The list of groups that [`new_groups`](Fs::new_groups) gave last, `Some(None)` for none.
-    known_groups: Option<Option<Qid>>,
+    /// The list of groups that [`new_groups`](Fs::new_groups) gave last, and whether everybody could
+    /// change it, `Some(None)` for none.
+    known_groups: Option<Option<(Qid, bool)>>,
+    report: fn(&str),
 }
 
 /// Make an empty file system that takes all of `dev`, in place of what is there.  The
@@ -156,6 +165,7 @@ impl<D: Device> Fs<D> {
             is_read_only: false,
             must_undo: false,
             known_groups: None,
+            report: |_| (),
         };
         fs.free = fs.count_free()?;
         Ok(fs)
@@ -249,21 +259,43 @@ impl<D: Device> Fs<D> {
         Err(ERR_FULL)
     }
 
-    /// The groups of `/adm/users`, and none without that file, or `None` when it hasn't changed since
-    /// this gave them last.
+    /// Have `report` told what is wrong with the list of groups, once for each state of it.
+    pub fn set_report(&mut self, report: fn(&str)) {
+        self.report = report;
+    }
+
+    /// The groups of `/adm/users`, or `None` when it hasn't changed since this gave them last.  There
+    /// are none without that file, nor when it can't be used or everybody can change it.
     pub fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
-        let list = match GROUPS.iter().try_fold(ROOT, |dir, name| self.walk(dir, name)) {
-            Ok(id) => Some(id),
-            Err(ERR_NOENT | ERR_NOTDIR) => None,
-            Err(err) => return Err(err),
-        };
-        let found = list.map(|id| self.qid(id)).transpose()?;
+        let mut is_open = self.mode(ROOT)? & ALL_WRITE != 0;
+        let mut list = Some(ROOT);
+        for name in GROUPS {
+            list = match list.map(|dir| self.walk(dir, name)) {
+                None | Some(Err(ERR_NOENT | ERR_NOTDIR)) => None,
+                Some(found) => Some(found?),
+            };
+            if let Some(id) = list {
+                is_open |= self.mode(id)? & ALL_WRITE != 0;
+            }
+        }
+        let found = list.map(|id| Ok::<_, &str>((self.qid(id)?, is_open))).transpose()?;
         if self.known_groups == Some(found) {
             return Ok(None);
         }
-        let groups = list.map(|id| self.read_groups(id)).transpose()?;
+        let groups = match list {
+            None => Ok(Groups::default()),
+            Some(_) if is_open => Err(ERR_OPEN_GROUPS),
+            Some(id) => self.read_groups(id),
+        };
+        let groups = match groups {
+            Err(why @ (ERR_GROUPS | ERR_OPEN_GROUPS | ERR_ISDIR)) => {
+                (self.report)(if why == ERR_ISDIR { ERR_GROUPS } else { why });
+                Groups::default()
+            }
+            groups => groups?,
+        };
         self.known_groups = Some(found);
-        Ok(Some(groups.unwrap_or_default()))
+        Ok(Some(groups))
     }
 
     /// The groups that the file `id` lists.
@@ -283,11 +315,12 @@ impl<D: Device> Fs<D> {
         Groups::new(core::str::from_utf8(&text).map_err(|_| ERR_GROUPS)?)
     }
 
-    /// Have all files that belong to a user or group of `from` belong to `to`, and return how many
-    /// those were.  Who changed a file last stays.  When this is cut short some have been given,
+    /// Have all files that belong to a user or group of `from` belong to `to`, which must be a name
+    /// that somebody can have, and return how many those were.  Who changed a file last stays.  When this is cut short some have been given,
     /// and it can be done again.
     pub fn give(&mut self, from: &[&str], to: &str) -> Result<usize, &'static str> {
         self.check_writable()?;
+        let to = Some(to).filter(|to| fileserver::is_user(to)).ok_or(ERR_BADOWNER)?;
         let to = owner(to)?;
         let mut given = 0;
         for first in (0..self.layout.inodes).step_by(BLOCK / INODE_LEN) {

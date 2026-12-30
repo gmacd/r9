@@ -71,7 +71,9 @@ fn set(client: &mut Disks, path: &[&str], stat: Stat<'_>) {
 
 /// Everybody attached to a disk whose root is `ann`'s, 755, with the group `dev`.
 fn new_client() -> Disks {
-    let mut client = Client::new(Disk::formatted(BLOCKS).mount());
+    let mut disk = Disk::formatted(BLOCKS).mount();
+    disk.new_groups().unwrap();
+    let mut client = Client::new(disk);
     client.server.set_groups(Groups::new(GROUPS).unwrap());
     for (fid, uname) in (0..).zip(USERS).skip(1) {
         client.ok(T::Attach { fid, afid: NOFID, uname, aname: "" });

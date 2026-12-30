@@ -19,7 +19,7 @@ use ninep::{DMDIR, Stat};
 use crate::{Result, fat};
 
 /// The user and group of the files `mkfs` makes.
-const OWNER: &str = "none";
+const OWNER: &str = "r9";
 
 /// The partitions of a disk that a machine starts from: the firmware's, and r9's.
 const BOOT: &str = "boot";

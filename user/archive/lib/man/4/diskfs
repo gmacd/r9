@@ -55,6 +55,9 @@ Give all files of these users and groups to the user
 .IR new ,
 print how many they were, and serve nothing.
 Copy the disk before.
+A disk whose files are
+.BR none 's
+needs that, as nobody owns those.
 .PP
 Who may do what with a file is said by its owner, its group and its mode, as
 .IR chmod (1)
@@ -72,10 +75,19 @@ The leader may be left out: then each member is one.
 A line that begins with
 .B #
 says nothing.
+A space after a comma would be part of the name.
 A change of the file counts from the next mount on.
+The list isn't used, which is said at the console, if it is no text or everybody can write it,
+.B /adm
+or the root, as anybody could give themselves a group then.
 Only with
 .B -a
 can anybody give a file to another user.
+.PP
+The blocks that were used last are kept in memory, up to 1 MB of them, or fewer when there is
+less room.
+Nothing else may write to the file while it is served.
+A partition refuses a second program that would.
 .PP
 Every change is on the disk before it is answered, so the machine can stop at any time, and
 .B -r
@@ -97,5 +109,7 @@ mount -c /srv/sd1fs /tmp/other
 .IR prep (8),
 .IR init (8)
 .SH BUGS
-Don't serve or make a file system in a common file that is served already: nothing stops that, and
+Don't serve or make a file system in a common file that is served already, and don't use
+.B -g
+on it: nothing stops that, and
 it destroys files.

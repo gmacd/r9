@@ -327,7 +327,7 @@ The first is recommended. The server's own end stays with the server. A server o
 ### 7.5 Servers
 
 - `lib/fileserver` does the checks, once for all: walk, open, create, remove and wstat by the rules of `intro(5)` and `stat(5)`. The cases are in `permissions.md`. A tree gives the owner, the group, the mode and the directory of a file. The server has the list of groups and answers who is in one or leads it (done, `Groups` in `lib/fileserver`). The programs have the checks off until T7 and T8, as the kernel attaches everybody as `none` before T5.
-- `diskfs` reads `/adm/users` when it starts, and again when told. Without the file each user leads their own group, as `ramfs` does.
+- `diskfs` reads `/adm/users` when it starts, and at a mount when it has changed (done, T7). It doesn't use a list that everybody can write, or could have put there. Without the file each user leads their own group, as `ramfs` does.
 - `diskfs -a` checks nothing, to mend a file system, and only the host's owner can start it, as the disk is theirs.
 - `ramfs` keeps the owner of each file.
 - `wsys` and `acme`: the files belong to the user who started the server. Others are refused at the attach.
@@ -380,7 +380,7 @@ Their files are `none`'s, and the home is `/usr/none`. Once `none` is nobody, th
 | T6 | `lib/fileserver`: the checks, by the cases of `permissions.md` | |
 | T7 | `diskfs`: `/adm/users`, `-a`, files from one user to another; the owner no longer changed by a wstat | T6 |
 | T8 | `ramfs`, `wsys`, `acme`. A window's `consctl` takes any pid, and `wsys` sends its `interrupt` and `hangup` there as the host's owner: it must take only processes of the user who writes. How many segments one user's windows may take | T5, T6 |
-| T9 | `login`, `none`, `passwd`, `newuser`, `/lib/namespace`; `chgrp`. On a card that is there: `diskfs -g none r9`, and `chmod 755` of its root (decision 88) | T5, T7 |
+| T9 | `login`, `none`, `passwd`, `newuser`, `/lib/namespace`; `chgrp`. On a card that is there, in this order: `diskfs -g none r9`; the root 755; all other directories that everybody can write; then `/adm` and what is in it, with the owner and modes of 7.6. A test that another user is refused there (decision 88). The group of a file that is replaced (S-108) | T5, T7 |
 | T10 | `init`: the host's owner, `/adm`, `/srv/disk`, the end of a login; the card's files; the board's card | T9 |
 | T11 | Pages, a review of the whole as an attacker, the board | all |
 

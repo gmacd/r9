@@ -28,6 +28,7 @@ run spike/disk-check.sh virt
 run spike/disk-check.sh virt fs
 run spike/disk-check.sh raspi4b fs
 run spike/power-check.sh
+run spike/reads-check.sh
 run spike/screen-check.sh raspi4b
 run spike/screen-check.sh virt
 run spike/desktop-check.sh
