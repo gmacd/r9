@@ -1,0 +1,85 @@
+# The plan for S-91, S-90 and S-92: files on the disk
+
+2026-12-30, on `spike/s91-speed` from 153195e. No code yet. What Plan 9's servers do is in `reference/disk-speed.md`.
+
+## Where the time goes
+
+Counted on raspi4b in QEMU with the image of a card, by QEMU's trace of the card's commands and by `ratrace` on `diskfs`. Each request is one block of 4096 bytes. An empty command has 42 reads and 2 writes, for the shell's history, which are taken off here.
+
+| | reads of the card | writes | on the board, 375eaea | wanted |
+|---|---|---|---|---|
+| start `ed`, 270 KB (66 blocks) | 255 | 1 | 0.18 s | 0.1 s |
+| save 2.7 KB as a new file | 166 | 6 | 0.14 s | 0.2 s |
+| save it over the old one | 540 | 18 | 0.47 s | 0.2 s |
+| read 958 KB (234 blocks) | 946 | 1 | 0.68 s | |
+
+- **The reads are the time.** 0.7 ms for a read and 4.5 ms for a write explain all four figures of the board to a few hundredths of a second. The two numbers are fitted, not measured.
+- **Nearly all are of blocks that were just read.** `diskfs` keeps nothing but a block of the bitmap. The 540 reads of a save are of about ten blocks. Each message reads the inode's block again, and each block of a file past the twelfth reads its block of pointers again.
+- **A save over a file is about 130 messages,** the history's included. Each of the 20 or so times that a path is looked up takes five or six of them, and up to 14 to 22 reads.
+- **Flushes cost nothing here.** Each write waits until the card has stored it, and `flush` then has nothing to do. So the number of writes is what counts.
+- Each program that is started and each directory that is read costs a write, for the time of the last access.
+- S-95 changes none of these counts, only the time of the processor for each message. It is in the base; its effect is to be seen on the board.
+
+## Step 1: a cache in `diskfs`
+
+A cache of blocks between the file system and the card, the least recently used one replaced. Every write goes to the card at once, as now, and into the cache after that. So the order of the writes is the same, and so is what a loss of power can do. The recorded requests, played against caches of several sizes, history included:
+
+| reads left, with a cache of | none | 16 blocks | 64 | 256 |
+|---|---|---|---|---|
+| start `ed` | 297 | 62 | 59 | 58 |
+| the same again | 297 | 68 | 63 | 0 |
+| save a new file | 208 | 6 | 5 | 0 |
+| save over the old one | 582 | 0 | 0 | 0 |
+| read 958 KB | 988 | 235 | 235 | 234 |
+| the check at the start | 1100 | 347 | 334 | 329 |
+
+**Proposed: 256 blocks, 1 MB,** for each disk that is served. By the fitted times, not yet seen:
+
+| | now | expected | wanted |
+|---|---|---|---|
+| start `ed` | 0.18 s | 0.05 s | 0.1 s |
+| save over a file | 0.47 s | 0.08 s | 0.2 s |
+| save a new file | 0.14 s | 0.03 s | 0.2 s |
+| read | 1.4 MB/s | 5 to 6 MB/s | |
+
+This alone should reach both aims. A block whose write failed leaves the cache.
+
+## Step 2: a rename that takes the place of a file (S-92, S-90)
+
+9P has none, and no server of Plan 9 has one: a rename to a name that exists is an error. It must stay one, as programs rely on it. So it needs a way to ask for it:
+
+| | How it is asked for | For | Against |
+|---|---|---|---|
+| **A, proposed** | a wstat with the name `/speed` | no file can have such a name, so every other server refuses it and changes nothing; the program then does as today | our own addition to 9P |
+| B | every rename replaces | nothing new in the protocol | against the manual; a program that counts on the error loses a file |
+| C | a file `ctl` in the server | plain | two files to name in a text, and a file in each tree that isn't the user's |
+
+`diskfs` and `ramfs` both get it, and `path_replace` asks for it first.
+
+**On the disk**, each a write of its own, in this order: the slot of the new file's other name is cleared; the slot of the old file gets the new one's inode; the old file is freed as in a remove; the directory's inode. A slot is in one sector, so the name leads to the old file or the new one at every moment, and is never missing.
+
+- A cut after the first write leaves a new file without a name, and after the second an old one. `-r` knows and removes such files already, so no new kind of damage comes.
+- `name.~old` is no longer made on `diskfs`. `-r` goes on putting back those that are there from before, and other servers still need it.
+- Two programs that replace one file no longer get in each other's way: the last one stays.
+- About 12 writes in place of 18, and far fewer messages.
+
+**What is left of S-90** is `name.~PID.N` after a cut while the new file is written. Proposed: the new file is made with 9P's mark for temporary files, `DMTMP`, which `diskfs` keeps already. The replacement takes the mark away, for one more write, between the first and the second one above. `-r` then removes files that have the mark and a name of the form `~PID.N`, both, so no file that a user made goes. The other way is to leave S-90 as it is.
+
+## Step 3: the time of the last access
+
+Proposed: `diskfs` writes it only if the one that is there is older than the last change or than a day. That saves a write for most program starts and two for each save. The other ways are never to write it, or to leave it.
+
+## Not proposed now
+
+- **Delayed writes.** Plan 9's servers answer before the data is on the disk, and lose up to 10 to 30 s of work. `powertest` promises that what was said to be saved is there.
+- **Read-ahead and larger requests.** With the cache a file is read at nearly the 6.4 MB/s that the card gives in pieces of 4096 bytes. To go beyond that, `devsd` must take larger pieces and `diskfs` ask for several blocks at once. The bus is run at 25 MHz, so 12.5 MB/s is the limit until that changes too. To be looked at once the board has shown step 1.
+- **Messages of 8192 bytes and the header**, as Plan 9 has. Ours hold 8168 bytes of data, so reads drift across the blocks; with the cache that costs nothing at the card.
+
+## How it is checked
+
+- The host tests of `lib/diskfs` cut the power between any two writes and in one. They run with the cache too, and get the replacement: old or new, whole, under its name, after each cut.
+- `spike/power-check.sh`, with more cuts than usual. It gets a program that looks for the file all the time, and never may miss it.
+- The counts above again, with the same script, which goes into the tree as a check of the number of requests. It counts and measures no time, so a busy host doesn't matter.
+- On the board `cardspeed` and `powertest`, when a card is in.
+
+Each step is merged by itself, the first one first. Decisions 120 (the cache), 121 (the rename), 122 (temporary files) and 123 (the access time) follow the answer.
