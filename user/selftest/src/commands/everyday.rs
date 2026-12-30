@@ -264,12 +264,16 @@ fn check_chmod() {
 
     let time = |args: &[&str]| {
         let ran = capture("/boot/bin/time", args, b"in");
-        let line = ran.errors.lines().last().unwrap_or("").split_once("r \t ");
-        let (real, line) = line.unwrap_or_else(|| libr9::exits("selftest: time printed no time"));
-        let is_time = real.split_once('.').is_some_and(|(whole, part)| {
-            whole.parse::<u64>().is_ok() && part.len() == 2 && part.parse::<u8>().is_ok()
-        });
-        expect(is_time, "time printed something else");
+        let line = ran.errors.lines().last().unwrap_or("").split_once(" \t ");
+        let (times, line) = line.unwrap_or_else(|| libr9::exits("selftest: time printed no time"));
+        expect(times.split(' ').count() == 3, "time printed something else than three times");
+        for (time, unit) in times.split(' ').zip(["u", "s", "r"]) {
+            let parts = time.strip_suffix(unit).and_then(|time| time.split_once('.'));
+            let is_time = parts.is_some_and(|(whole, part)| {
+                whole.parse::<u64>().is_ok() && part.len() == 2 && part.parse::<u8>().is_ok()
+            });
+            expect(is_time, "time printed something else");
+        }
         (ran.output, String::from(line), ran.status)
     };
     let done = |output: &str, line: &str, status: &str| (output.into(), line.into(), status.into());
@@ -284,6 +288,9 @@ fn check_chmod() {
     let ran = capture("/boot/bin/rc", &["-c", line], b"");
     let is_right = ran.errors.ends_with(" /boot/bin/sleep 1\n") && ran.status.is_empty();
     expect(is_right, "time took another child for its command");
+    let real = ran.errors.split(' ').nth(2).and_then(|real| real.split_once('.'));
+    let is_long = real.is_some_and(|(whole, _)| whole.parse::<u64>().is_ok_and(|whole| whole >= 1));
+    expect(is_long, "a sleep of a second took less");
     misused("time", "command [arg ...]", &[&[]]);
 
     let sep =

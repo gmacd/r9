@@ -142,7 +142,7 @@ the second. Both files are in order by that field. `-` is standard input.
 
 - **9f** (`time.c`) The line is as `0.01u 0.02s 1.50r`, a space, a tab, a space and the command with at most five arguments and then `...`. If the status isn't empty it follows as ` # status=`.
   `time` has the command's status. The command is looked for as it is, and then in `/bin`. An interrupt ends the command, and `time` still prints.
-- **r9** The kernel doesn't keep user and system times before M17, so only `1.50r` is printed. A name with a `/` is not looked for in `/bin`, and one without is only there.
+- **r9** The times are those that the kernel gives with the end of the command, so the real one starts at the fork. A name with a `/` is not looked for in `/bin`, and one without is only there.
 
 ## cal
 
