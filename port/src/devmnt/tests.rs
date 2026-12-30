@@ -1177,7 +1177,8 @@ fn a_servers_error_is_text() {
 }
 
 /// An error text longer than the buffer for the reply is an error like any other,
-/// wherever the buffer cuts it, and one with no text gets some.  A text that is
+/// wherever the buffer cuts it, and one with no text gets some.  No control character is left in
+/// it.  A text that is
 /// not text, or a length that is not its own, is still a bad reply.
 #[test]
 fn an_error_of_any_length_is_an_error() {
@@ -1198,6 +1199,14 @@ fn an_error_of_any_length_is_an_error() {
         let kept = &name[..name.floor_char_boundary(crate::proc::ERRSTR_LEN)];
         let sent = name.clone();
         let reply = move |tag| encoded(tag, &R::Error { name: &sent });
+        assert_eq!(stat_after(Box::new(reply)), (Some(ERR_SERVER), kept.into()));
+    }
+    for (sent, kept) in [
+        ("\x1b[2J\nls: \u{e9}\x7f\t", "?[2J?ls: \u{e9}??"),
+        ("\r", "?"),
+        ("not found", "not found"),
+    ] {
+        let reply = move |tag| encoded(tag, &R::Error { name: sent });
         assert_eq!(stat_after(Box::new(reply)), (Some(ERR_SERVER), kept.into()));
     }
     let empty = stat_after(Box::new(|tag| encoded(tag, &R::Error { name: "" })));

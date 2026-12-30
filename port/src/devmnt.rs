@@ -75,7 +75,8 @@
 //! fit includes a record longer than [`RECORD_MAX`](dev::RECORD_MAX), and one with
 //! a name no path could hold: empty, `.`, `..`, or with a `/` or a control character in it, but
 //! that a root may be called `/` in its own stat.  Nor may its owner, its group and who changed it
-//! last have a control character, but they may be empty.  A name longer than the kernel's
+//! last have a control character, but they may be empty.  In the text of an error each such
+//! character becomes a `?`, as the reason is worth more than the refusal.  A name longer than the kernel's
 //! own files have, [`NAME_MAX`](dev::NAME_MAX), is allowed.  A server that answers
 //! neither a request nor its flush holds the process until the connection closes.
 
@@ -852,15 +853,21 @@ impl Drop for Session {
 }
 
 /// The reply in `message`.  The text of an error goes to the running process,
-/// and [`ERR_SERVER`] stands for it.
+/// and [`ERR_SERVER`] stands for it.  A terminal may show that text, so a `?` is there in place of
+/// each control character.
 fn decode(message: &[u8]) -> crate::Result<R<'_>> {
     let name = match R::decode(message) {
         Ok((_, R::Error { name })) => name,
         Ok((_, reply)) => return Ok(reply),
         Err(_) => cut_error(message).ok_or(ERR_BADREPLY)?,
     };
-    let len = name.floor_char_boundary(crate::proc::ERRSTR_LEN);
-    crate::proc::set_errstr(if name.is_empty() { UNSAID } else { &name[..len] });
+    let mut text = [0; crate::proc::ERRSTR_LEN];
+    let len = name.floor_char_boundary(text.len());
+    let text = &mut text[..len];
+    text.copy_from_slice(&name.as_bytes()[..len]);
+    text.iter_mut().filter(|byte| byte.is_ascii_control()).for_each(|byte| *byte = b'?');
+    let text = core::str::from_utf8(text).unwrap_or_default();
+    crate::proc::set_errstr(if text.is_empty() { UNSAID } else { text });
     Err(ERR_SERVER)
 }
 
