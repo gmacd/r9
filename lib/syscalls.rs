@@ -3,6 +3,10 @@
 /// length, as the reason its parent collects.
 pub const EXITS: u64 = 0;
 
+/// The number in the `brk` instruction by which a program ends itself after a panic.  Its
+/// parent collects `panic`.
+pub const PANIC_TRAP: u16 = 0x7239;
+
 /// The number of the `rfork` call: with [`RFPROC`], it makes a child
 /// that is a copy of the caller, returning 0 in the child and the
 /// child's pid in the parent.  It fails with `interrupted`, and makes no child, when

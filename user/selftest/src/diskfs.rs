@@ -164,7 +164,26 @@ fn check_repair() {
     capture("/boot/bin/mount", &["/srv/tmpimage", "/mnt"], b"").expect_ok("");
     remove_all(&["/srv/tmpimage"]);
     unmount();
-    mount(&[IMAGE], "tmpimage");
-    unmount();
+    check_settled();
     libr9::println!("diskfs: repair ok");
+}
+
+/// A file whose replacement was cut short has its name again after `-r`, and not without it.
+fn check_settled() {
+    mount(&[IMAGE], "tmpimage");
+    write_file("/mnt/cut", b"old");
+    write_file("/mnt/cut.~7.0", b"new");
+    let aside = Stat { name: "cut.~old", ..Stat::unchanged() };
+    libr9::path_wstat("/mnt/cut", &aside).unwrap_or_else(|err| libr9::fail("/mnt/cut", err));
+    unmount();
+    mount(&[IMAGE], "tmpimage");
+    expect(path_stat("/mnt/cut").is_err(), "diskfs changed a name without -r");
+    unmount();
+    let said = format!("diskfs: {IMAGE}: cut: the old one, as the new one was cut short\n");
+    capture(DISKFS, &["-r", IMAGE], b"").expect_error("", &said, "");
+    capture("/boot/bin/mount", &["/srv/tmpimage", "/mnt"], b"").expect_ok("");
+    remove_all(&["/srv/tmpimage"]);
+    expect(read_file("/mnt/cut") == b"old", "a file that was put aside did not come back");
+    remove_all(&["/mnt/cut", "/mnt/cut.~7.0"]);
+    unmount();
 }

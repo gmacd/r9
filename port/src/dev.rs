@@ -204,6 +204,14 @@ impl<'a> Lines<'a> {
     }
 }
 
+/// Text is added as it is written, and that ends early once the buffer is full.
+impl core::fmt::Write for Lines<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.add_bytes(text.as_bytes());
+        if self.done == self.buf.len() { Err(core::fmt::Error) } else { Ok(()) }
+    }
+}
+
 /// Copy what `bytes`, the whole of a file, holds from `offset` on into `buf`, and return how much.
 pub(crate) fn read_at(bytes: &[u8], offset: u64, buf: &mut [u8]) -> usize {
     let start = usize::try_from(offset).unwrap_or(bytes.len()).min(bytes.len());
@@ -527,6 +535,11 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
 /// that has one tree.
 pub fn new_instance() -> u64 {
     NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The number of the device in the stat records of the files of `instance`.
+pub fn number_of(instance: u64) -> u32 {
+    instance as u32
 }
 
 /// A new Chan, reached by `name` and not open, for the child `elem` of the

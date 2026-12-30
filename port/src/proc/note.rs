@@ -209,6 +209,11 @@ impl Notes {
         self.waiting[..self.count].first().copied()
     }
 
+    /// Where the program was that a handler has interrupted, or `None` when none runs.
+    pub(super) fn interrupted(&self) -> Option<arch::Links> {
+        self.is_handling.then(|| arch::kept_links(&self.context))
+    }
+
     /// Whether the process caused itself a note that ends it.
     pub(super) fn is_fatal(&self) -> bool {
         self.fatal.is_some()

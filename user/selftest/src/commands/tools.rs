@@ -20,7 +20,12 @@ pub fn check() {
 /// Start the program `name` on `args`, with `input` and `output` as its descriptors 0 and 1
 /// where there is one, and without the descriptors `ours`.
 #[track_caller]
-fn start(name: &str, args: &[&str], [input, output]: [Option<&File>; 2], ours: &[&File]) -> u64 {
+pub fn start(
+    name: &str,
+    args: &[&str],
+    [input, output]: [Option<&File>; 2],
+    ours: &[&File],
+) -> u64 {
     let forked = libr9::fork(libr9::RFPROC | libr9::RFFDG);
     if let Ok(Forked::Child) = forked {
         for (fd, file) in (0..).zip([input, output]) {
@@ -40,7 +45,7 @@ fn start(name: &str, args: &[&str], [input, output]: [Option<&File>; 2], ours: &
 
 /// Expect the child `pid` to end with `status`.
 #[track_caller]
-fn ends_with(pid: u64, status: &str) {
+pub(super) fn ends_with(pid: u64, status: &str) {
     let ended = libr9::wait().unwrap_or_else(|err| libr9::fail("wait", err));
     if ended.status != status {
         libr9::eprintln!("status {:?}", ended.status);
@@ -64,12 +69,12 @@ fn interrupt_asleep(pid: u64, name: &str) {
     sent.unwrap_or_else(|err| libr9::fail(&path, err));
 }
 
-fn pipe() -> (File, File) {
+pub(super) fn pipe() -> (File, File) {
     File::pipe().unwrap_or_else(|err| libr9::fail("pipe", err))
 }
 
 /// The time of the console's device.
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     libr9::file_number(libr9::TIME).unwrap_or_else(|err| libr9::fail(libr9::TIME, err))
 }
 
@@ -282,30 +287,20 @@ fn check_sort() {
 
 /// What a `sort -o` that was cut short, or that has no room, leaves.
 fn check_sort_leftovers() {
-    let exists = "file already exists: remove it first";
     make_file("f", b"2\n1\n", 0o644);
-    make_file("f.~sort", b"other", 0o644);
-    fails("sort", &["-o", "f", "f"], &[("f.~sort", exists)]);
-    expect_file("f.~sort", b"other", 0o644);
-    works("rm", &["f.~sort"]);
-    make_dir("f.~sort");
-    fails("sort", &["-o", "f", "f"], &[("f.~sort", exists)]);
-    expect_file("f", b"2\n1\n", 0o644);
-    works("rm", &["-r", "f.~sort"]);
-
     rename("f", "f.~old");
     fails("sort", &["-c", "-o", "f", "f"], &[("f", NOT_FOUND)]);
     works("sort", &["-o", "f", "f"]);
     expect_file("f", b"1\n2\n", 0o644);
-    expect(is_gone("f.~old") && is_gone("f.~sort"), "sort left a file");
+    expect(is_gone("f.~old"), "sort left a file");
 
     make_dir("full");
     works("ramfs", &["-m", "1", "full"]);
     let large = "2\n1\n".repeat(150_000);
     make_file("full/f", large.as_bytes(), 0o640);
-    fails("sort", &["-o", "full/f", "full/f"], &[("full/f.~sort", "file system full")]);
+    fails("sort", &["-o", "full/f", "full/f"], &[("full/f", "file system full")]);
     expect_file("full/f", large.as_bytes(), 0o640);
-    expect(is_gone("full/f.~sort"), "sort left a part of a file");
+    prints("ls", &["full"], "full/f\n");
     unbind("full");
 }
 
@@ -324,7 +319,7 @@ fn check_sort_mounts() {
     bound.unwrap_or_else(|err| libr9::fail("other/g", err));
     works("sort", &["-o", "other/g", "one/f"]);
     expect_file("other/f", b"1\n2\n", 0o644);
-    expect(is_gone("other/g.~sort"), "sort left a file");
+    prints("ls", &["other"], "other/f\nother/g\n");
     unbind("other/g");
 
     works("sort", &["-o", "two/f", "one/f"]);

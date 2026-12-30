@@ -171,6 +171,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "debug"
+version = "0.1.0"
+
+[[package]]
 name = "diskfs"
 version = "0.1.0"
 dependencies = [
@@ -521,6 +525,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d163a63c116ce562a22cda521fcc4d79152e7aba014456fb5eb442f6d6a10109"
 
 [[package]]
+name = "tools"
+version = "0.1.0"
+dependencies = [
+ "cformat",
+ "command",
+ "ninep",
+ "regexp",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -657,6 +671,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "debug",
  "diskfs",
  "disktable",
  "fileserver",

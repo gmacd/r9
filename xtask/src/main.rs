@@ -6,7 +6,7 @@ use std::{
     io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{self, Command},
+    process::{self, Command, Stdio},
     str::FromStr,
     sync::Mutex,
     time::Instant,
@@ -23,6 +23,9 @@ mod expect;
 mod fat;
 mod frames;
 mod gdb;
+mod names;
+mod programs;
+mod records;
 mod serve;
 mod stopcheck;
 mod terminal;
@@ -636,7 +639,8 @@ const USER_TARGET: &str = "aarch64-unknown-none";
 
 /// Builds the user workspace for aarch64 and packs every program in
 /// `user/` as `bin/<name>`, and the files under `user/archive` by their
-/// paths there, into the boot image at `target/user/boot.img`, which the kernel embeds.  The other
+/// paths there, into the boot image at `target/user/boot.img`, which the kernel embeds.  The
+/// programs are packed as [`programs::ship`] makes them, and stay whole in `user/target`.  The other
 /// arches embed nothing, so their builds skip this.  The copy happens
 /// only when the bytes change, so a rebuild that produces the same image
 /// does not make the kernel rebuild for want of a newer file.  The link
@@ -672,16 +676,10 @@ fn build_user(
     names.retain(|name| name != "doom" || game.is_some());
     names.sort();
 
-    let mut files: Vec<ArchiveFile> = Vec::new();
-    for name in &names {
-        let data = fs::read(workspace().join(format!(
-            "user/target/{}/{}/{}",
-            USER_TARGET,
-            profile.dir(),
-            name
-        )))?;
-        files.push((format!("bin/{name}"), data));
-    }
+    let built = workspace().join(format!("user/target/{USER_TARGET}/{}", profile.dir()));
+    let shipped = programs::ship(&built, &names, &workspace().join("target/user"), verbose)?;
+    let paths = names.iter().map(|name| format!("bin/{name}"));
+    let mut files: Vec<ArchiveFile> = paths.zip(shipped).collect();
     add_tree(&workspace().join("user/archive"), "", &mut files)?;
     if let Some((name, data)) = game {
         files.push((format!("lib/{name}"), data));
@@ -713,9 +711,9 @@ fn build_user(
 
 /// The programs that start the machine, mend a disk that can't be mounted, or run so often that
 /// they are kept in memory.
-const CORE: [&str; 21] = [
+const CORE: [&str; 22] = [
     "bind", "cat", "cp", "diskfs", "echo", "init", "kill", "ls", "mc", "menu", "mkdir", "mount",
-    "prep", "ps", "ramfs", "rc", "rm", "test", "unmount", "usbd", "window",
+    "prep", "ps", "ramfs", "rc", "rm", "stack", "test", "unmount", "usbd", "window",
 ];
 
 /// The directory for the files that go on the disk.
@@ -759,7 +757,7 @@ fn write_tree(dir: &Path, files: &[ArchiveFile]) -> Result<()> {
 const DOOM_MANIFEST: &str = "user/doom/Cargo.toml";
 
 /// Builds the programs of the workspace of `manifest` into `user/target`, with Doom's C if its
-/// directory is given.
+/// directory is given.  They have frame pointers, as [`records`] checks, and their symbols.
 fn build_programs(
     manifest: &str,
     profile: Profile,
@@ -773,7 +771,8 @@ fn build_programs(
     cmd.arg("--target").arg(USER_TARGET);
     cmd.arg("-Z").arg("build-std=core,alloc");
     cmd.arg("--config").arg(format!(
-        "build.rustflags='-Clink-args=-T{}/user/lib/user.ld -Clink-args=-zmax-page-size=4096'",
+        "build.rustflags='-Clink-args=-T{}/user/lib/user.ld -Clink-args=-zmax-page-size=4096 \
+         -Cforce-frame-pointers=yes'",
         workspace().display()
     ));
     if profile == Profile::Release {
@@ -1390,7 +1389,7 @@ struct TestStep {
 }
 
 /// The packages whose tests run on the host.
-const TESTED: [&str; 24] = [
+const TESTED: [&str; 26] = [
     "port",
     "ninep",
     "heap",
@@ -1408,10 +1407,12 @@ const TESTED: [&str; 24] = [
     "sam",
     "acme",
     "rc",
+    "tools",
     "diskfs",
     "disktable",
     "fileserver",
     "cformat",
+    "debug",
     "doomport",
     "usb",
     "xtask",
@@ -1510,10 +1511,12 @@ impl TestStep {
         runs.push((strings(&["--package", "sam"]), vec![]));
         runs.push((strings(&["--package", "acme"]), vec![]));
         runs.push((strings(&["--package", "rc"]), vec![]));
+        runs.push((strings(&["--package", "tools"]), vec![]));
         runs.push((strings(&["--package", "diskfs"]), vec![]));
         runs.push((strings(&["--package", "disktable"]), vec![]));
         runs.push((strings(&["--package", "fileserver"]), vec![]));
         runs.push((strings(&["--package", "cformat"]), vec![]));
+        runs.push((strings(&["--package", "debug"]), vec![]));
         runs.push((strings(&["--package", "doomport"]), vec![]));
         runs.push((strings(&["--package", "usb"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
@@ -1759,6 +1762,19 @@ fn exclude_other_arches(arch: Arch, cmd: &mut Command) {
 /// Annotates the error result with the calling binary's name.
 fn annotated_status(cmd: &mut Command) -> Result<process::ExitStatus> {
     Ok(cmd.status().map_err(|e| format!("{}: {}", cmd.get_program().to_string_lossy(), e))?)
+}
+
+/// Runs `cmd`, which must succeed, and returns what it prints.
+fn output_text(cmd: &mut Command, verbose: bool) -> Result<String> {
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let output = cmd.stderr(Stdio::inherit()).output().map_err(|e| format!("{program}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("{program} failed").into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]

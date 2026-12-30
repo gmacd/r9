@@ -73,6 +73,11 @@ pub fn flush() {
     end_on_error(BUFFERS.try_with(|buffers| buffers.flush(write_out)).unwrap_or(Ok(())));
 }
 
+/// Write out every buffer, as far as they can be, in a program that ends for something else.
+pub fn flush_if_able() {
+    let _ = BUFFERS.try_with(|buffers| buffers.flush(write_out));
+}
+
 fn write_out(fd: u64, bytes: &[u8]) -> Result<(), Error> {
     write_whole(fd, bytes, -1)
 }
@@ -82,7 +87,7 @@ fn write_out(fd: u64, bytes: &[u8]) -> Result<(), Error> {
 pub fn end_on_error(result: Result<(), Error>) {
     if let Err(err) = result {
         let _ = print_now(2, format_args!("{}\n", Line("write error", err)));
-        let _ = BUFFERS.try_with(|buffers| buffers.flush(write_out));
+        flush_if_able();
         syscall::exits(err.as_str())
     }
 }

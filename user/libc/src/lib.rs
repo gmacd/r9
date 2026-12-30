@@ -209,10 +209,10 @@ pub extern "C" fn putchar(byte: c_int) -> c_int {
     c_int::from(byte as u8)
 }
 
-/// End the program as one that failed.
+/// End the program as a panic does.
 #[unsafe(no_mangle)]
 pub extern "C" fn abort() -> ! {
-    libr9::exits("abort")
+    libr9::abort(format_args!("abort"))
 }
 
 /// # Safety

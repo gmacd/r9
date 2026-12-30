@@ -11,11 +11,8 @@
 //!
 //! The limits are for the debug profile, whose kernel is the one the gate boots.
 
-use crate::{Result, llvm_tool};
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use crate::{Result, llvm_tool, output_text};
+use std::{path::Path, process::Command};
 
 /// The most bytes a frame takes.
 const LIMIT: u64 = 2048;
@@ -60,20 +57,7 @@ const HAND_WRITTEN: [&str; 7] = [
 /// kernel at `kernel` takes more than its limit, or no more than [`LIMIT`] when it
 /// has an allowance.
 pub fn check(kernel: &Path, verbose: bool) -> Result<()> {
-    let mut cmd = Command::new(llvm_tool("OBJDUMP", "llvm-objdump"));
-    cmd.args(["-d", "--demangle", "--no-show-raw-insn", "--no-leading-addr"]);
-    cmd.arg(kernel);
-    if verbose {
-        println!("Executing {cmd:?}");
-    }
-    let output = cmd
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|e| format!("{}: {e}", cmd.get_program().to_string_lossy()))?;
-    if !output.status.success() {
-        return Err("objdump failed".into());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = disassembly(kernel, verbose)?;
     let frames = frames(&text)?;
     let known = ALLOWED.iter().map(|allowed| allowed.name).chain(HAND_WRITTEN);
     check_present(&frames, known)?;
@@ -85,6 +69,15 @@ pub fn check(kernel: &Path, verbose: bool) -> Result<()> {
     let lines: Vec<String> =
         large.iter().map(|(name, size)| format!("  {size} bytes: {name}")).collect();
     Err(format!("stack frames over the limit of {LIMIT} bytes:\n{}", lines.join("\n")).into())
+}
+
+/// The disassembly of the ELF file `elf`: for each function a line `<name>:`, and then its
+/// instructions, without their addresses.
+pub fn disassembly(elf: &Path, verbose: bool) -> Result<String> {
+    let mut cmd = Command::new(llvm_tool("OBJDUMP", "llvm-objdump"));
+    cmd.args(["-d", "--demangle", "--no-show-raw-insn", "--no-leading-addr"]);
+    cmd.arg(elf);
+    output_text(&mut cmd, verbose)
 }
 
 /// Fail when one of `names` is not a function of `frames`.
@@ -195,7 +188,7 @@ fn taken(code: &str, lowered: &mut Lowered) -> Option<u64> {
 }
 
 /// The value of an immediate, shifted or not, or `None` when it is not one.
-fn constant(text: &str) -> Option<u64> {
+pub fn constant(text: &str) -> Option<u64> {
     let (n, shift) = text.split_once(", lsl #").unwrap_or((text, "0"));
     number(n)?.checked_shl(number(shift)?.try_into().ok()?)
 }

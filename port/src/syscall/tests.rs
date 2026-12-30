@@ -1,6 +1,7 @@
 use super::*;
 use alloc::string::String;
 
+mod crash;
 mod exec;
 mod groups;
 mod interrupt;

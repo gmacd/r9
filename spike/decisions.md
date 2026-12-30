@@ -508,6 +508,10 @@ Taken on 2026-12-30 so that M17 can start; section 9 of `reference/debugging.md`
 in their file, about 11 % more. At most 4 crashed processes are kept. A crash doesn't print its stack by itself. A stop also returns for a process that is asleep in a
 call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody may debug any process, as anybody may kill it. Lines in stacks (T13) are decided after T4.
 
+Frame pointers were to be looked at again above 3 %. Measured in M17-T1, in instructions under QEMU: `sed` takes 4.2 % more, the command checks as a whole 0.7 %.
+It was looked at, and all functions keep them, also those that call nothing: a crash in such a function then has a sure caller. With records only in
+functions that call others `sed` would take about 1.7 % more. The time on the Pi is still to be measured. Graham may change this.
+
 ## 72. The times of processes are counted at each way into and out of the kernel
 
 2026-12-30, M17-T11. Each CPU reads the generic timer's counter when a program enters the kernel, when it goes back, and at each switch. It adds up in its own `Mach`,
@@ -540,7 +544,7 @@ What that changes outside `/proc`, tried on both kernels in the review:
 
 - A program that runs keeps its file server alive, as an open file or a current directory does. After an unmount, `diskfs` goes on until the last program from it has ended, and a second one on the same disk is refused with `file in use`.
   `halt` is as before: it ends the programs first, and the disk is clean.
-- A power cut while a removed program runs leaves its inode and blocks to repair, as with any removed file that is open.
+- A power cut while a removed program runs leaves its inode and blocks to repair, as with any removed file that is open. Both are S-73.
 - A file that only one may have open (`DMEXCL`) can't be executed a second time while the first runs.
 - `cp` over a running program writes in the same file, so `text` gives the new bytes without a sign. `mv` and `path_replace` make another file. A mark can be made later from the `Edition` that the exec has already.
 
@@ -560,3 +564,24 @@ Where we leave Plan 9 in the stops: a wait is over for a process asleep in a cal
 
 2026-12-30, S-80. `kill name | rc` ended at the first process that was gone by then. An error of `rc`'s own still ends a shell that isn't interactive (23),
 as in 9front. So the lines are `@ echo kill >/proc/N/ctl`, and one that fails ends only its subshell.
+
+## 81. `dd` has no EBCDIC
+
+2026-12-30, M19-T1. `-conv ascii`, `ebcdic` and `ibm` are refused by name. They need three tables of 256 codes for tapes that nobody will read here.
+
+## 90. Which programs replace a file whole, and which write in place
+
+2026-12-30, M15-T4.
+
+- `cp`, `mv`, `ed` and `sort -o` have all of a file's new contents before the old one goes, so they write beside it. `>` in `rc`, `tee`, `sed`'s `w` and C's `fopen` give a stream to others, which may read it while it grows, and have no moment at which the file is done: they write in place, as in Plan 9. A script that wants a file whole writes another and uses `mv`.
+- A replaced file is a new one: its qid changes, it belongs to who wrote it, and who has the old one open keeps that. It needs room for both on the disk. Plan 9's `cp` and `ed` write in place.
+- What can't be replaced is written in place without a word: a device, a file that something is bound to (for `mv` in one directory that is an error), a directory that takes no new files. A full or broken disk is an error, and the old file stays.
+- The new file is `name.~PID.N`. One that a loss of power leaves is not removed by anything (S-90).
+
+## 91. `diskfs -r` ends a replacement that was cut short
+
+2026-12-30, M15-T4. 9P has no rename over a file that is there, so there is a moment in which nothing has the name: the old file is `name.~old`, and the new one has its own name for now. Only a program that wrote the file again put that right, so another found no file. Now `-r`, which `init` uses at each start, gives `name.~old` its name back if nothing has it.
+
+- It is done at the start and not by whoever misses the file, as another program may be in the middle of a replacement then.
+- Nothing is removed. If the new file is in place, the old one stays as `name.~old` until the next replacement.
+- The check of the disk sees all names anyway, so a start without such a name costs nothing more, and one with it reads only the directories that have one.

@@ -19,6 +19,15 @@ pub fn user_died(reason: DeathReason) -> ! {
     unreachable!("user_died: a dead process was scheduled again");
 }
 
+/// End the running process with `reason` as [`user_died`] does, for a fault in user mode whose
+/// trap frame the machine's handle `frame` names, and leave a [record](crash) of it.  Its
+/// parent finds the record once it has collected the process.
+pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
+    splx(IntrStatus::Enabled);
+    crash::record(reason, crate::arch::user_links(frame));
+    user_died(reason)
+}
+
 /// Take the notes, the file-descriptor group, the file of the program, the current
 /// directory, the name-space group and the environment group out of the running process
 /// `pid`, in one hold of the table lock, and drop them after releasing it.  A group's drop

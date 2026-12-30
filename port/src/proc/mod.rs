@@ -54,7 +54,7 @@
 //! from the parent's saved register state with the call's return value
 //! zeroed.  An exception from user mode that is not an interrupt ends the
 //! process with a short [`DeathReason`] the machine formats from the trap
-//! frame.
+//! frame, and leaves a record in [`crash`].
 //!
 //! Every process records the pid of its maker, its parent, and a process
 //! that dies leaves its slot in the table as a zombie holding its reason
@@ -97,6 +97,7 @@ use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
 
 mod attach;
+pub mod crash;
 mod exec;
 mod exit;
 mod fork;
@@ -112,10 +113,10 @@ pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, f
 pub use exec::{
     ERR_CHANGED, ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image,
 };
-pub use exit::{Ended, check_interrupted, kill, user_died, wait, wait_ended};
+pub use exit::{Ended, check_interrupted, kill, user_died, user_faulted, wait, wait_ended};
 pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
-pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
+pub use info::{ARGS_LEN, Args, ERR_GONE, Info, ProgramFile, args, info, pids};
 pub use inspect::{
     ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_RUNNING, Files, files, read_memory, registers, segments,
     text_file,
@@ -285,6 +286,8 @@ pub(crate) struct Proc {
     name: [u8; NAME_LEN],
     /// The arguments of that exec.
     args: Args,
+    /// The file of the program that exec loaded, which for a script is its interpreter.
+    program: ProgramFile,
     pub(crate) state: State,
     /// The CPU that is on its stack, or still has its context to save or its address space
     /// loaded.  The scheduler sets this as it picks the process and clears it after the
@@ -407,6 +410,7 @@ impl Proc {
             pid: 0,
             name: [0; NAME_LEN],
             args: Args::new(),
+            program: ProgramFile::new(),
             state: State::Free,
             cpu: None,
             place: sched::Place::Fresh,
@@ -807,6 +811,31 @@ pub(crate) fn uproc(
     let loaded =
         Loaded { aspace, text: None, file: None, segments, entry, sp, argc: 0, argv: 0, args };
     uproc_loaded(name, loaded, fdg)
+}
+
+/// Have the running process run the program `path`, which held `edition`, and be called `name`.
+#[cfg(test)]
+pub(crate) fn set_program_for_test(path: &[u8], edition: Option<text::Edition>, name: &[u8]) {
+    let set = |proc: &mut Proc| {
+        proc.program.set(path, edition);
+        proc.name = [0; NAME_LEN];
+        proc.name[..name.len()].copy_from_slice(name);
+        Ok(())
+    };
+    info::with_live(up().expect("a process"), set).expect("it lives");
+}
+
+/// The program that the process `pid` runs.
+#[cfg(test)]
+pub(crate) fn path_for_test(pid: Pid) -> std::vec::Vec<u8> {
+    info::with_live(pid, |proc| Ok(proc.program.path().to_vec())).expect("it lives")
+}
+
+/// What the file of that program held, as a record of a crash has it.
+#[cfg(test)]
+pub(crate) fn edition_for_test(pid: Pid) -> Option<std::string::String> {
+    let edition = info::with_live(pid, |proc| Ok(proc.program.edition())).expect("it lives");
+    edition.map(|edition| std::string::ToString::to_string(&edition))
 }
 
 /// The segments of the running process.
