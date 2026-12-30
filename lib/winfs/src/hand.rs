@@ -21,6 +21,9 @@
 //!   given to the popup that comes by then, unless that has the number of another press.  It
 //!   is dropped when the time is over, when a question is asked, and when `none` is written to
 //!   `start`.  While that question waits, a popup with the number of the press cannot come.
+//!   The middle one starts none beside all windows, where no text is.
+//!   In a window the right button with the Shift key counts as the middle one, for a mouse that
+//!   has none.  In the scroll bar of the current window no script is started.
 //!
 //! No timer is needed for that: only a request can tell whether the time is over, so it is
 //! enough to look at the clock at each.
@@ -49,9 +52,9 @@ pub(crate) const DOUBLE_MS: u32 = 500;
 /// something.  In a click the hand may tremble.
 const MOVED: u32 = 4;
 
-const LEFT: u32 = 1;
-const MIDDLE: u32 = 2;
-const RIGHT: u32 = 4;
+pub(crate) const LEFT: u32 = 1;
+pub(crate) const MIDDLE: u32 = 2;
+pub(crate) const RIGHT: u32 = 4;
 
 const ERR_INUSE: &str = "file in use";
 const ERR_READING: &str = "a read of the file waits already";
@@ -102,17 +105,17 @@ enum Grip {
     Pick(u32),
 }
 
-/// A press on the title of a window, which nothing else has followed yet.
+/// A press on the title or on the text of a window, which nothing else has followed yet.
 #[derive(Clone, Copy)]
-struct Click {
-    window: u32,
-    at: (i32, i32),
-    ms: u32,
+pub(crate) struct Click {
+    pub window: u32,
+    pub at: (i32, i32),
+    pub ms: u32,
 }
 
 impl Click {
     /// Whether this and `last`, which was before it, are two clicks that are one.
-    fn is_second(&self, last: &Click) -> bool {
+    pub fn is_second(&self, last: &Click) -> bool {
         self.window == last.window
             && self.ms.wrapping_sub(last.ms) < DOUBLE_MS
             && distance(self.at, last.at) < MOVED
@@ -216,6 +219,11 @@ impl Hand {
     /// Leave the mouse to the windows, from when all buttons are up.
     fn let_go(&mut self) {
         self.grip = if self.now.held() == 0 { Grip::Free } else { Grip::Spent };
+    }
+
+    /// Whether there is a mouse, and the windows have it.
+    pub fn is_free(&self) -> bool {
+        self.has_mouse && matches!(self.grip, Grip::Free) && self.asking.is_none()
     }
 
     pub fn start_mouse(&mut self) {
@@ -381,6 +389,13 @@ impl Hand {
             && (self.asking.is_some() || !hit.area.has(x, y))
         {
             return (button == 3).then(|| hold(hit.id, None, (hit.area.left, hit.area.top)));
+        }
+        if desk.has_bar_at(x, y) && !hit.is_some_and(|hit| inputs.has_mouse_open(hit.id)) {
+            return None;
+        }
+        let button = if hit.is_some() && inputs.has_shift() { 2 } else { button };
+        if button == 2 && hit.is_none() {
+            return None;
         }
         if !self.has_starter || hit.is_some_and(|hit| inputs.has_mouse_open(hit.id)) {
             return None;

@@ -10,7 +10,9 @@
 //! Its `cons` and `consctl` are as the kernel's, which `port/src/cons.rs` describes, but that
 //! `notegroup` needs a pid, and what is written to `cons` is the text of the window, which
 //! `lib/wintext` describes.  The text is to be seen while no program has `fb` open to write,
-//! and gets the characters that are typed while none has `kbd` open.
+//! and gets the characters that are typed while none has `kbd` open.  `text` has all of it, and
+//! `snarf`, which is the same file in all windows, what was cut or copied.  `m x y` written to
+//! `mouse` puts the mouse at a place in the window, and is only for the current one.
 //!
 //! [`Server`] answers one request at a time, and waits for nothing else.  Other processes
 //! wait for the display and for input, and tell it in requests, by the files of the tree
@@ -37,12 +39,14 @@ extern crate alloc;
 
 mod area;
 mod consoles;
+mod copies;
 mod cursor;
 mod desk;
 mod edges;
 mod hand;
 mod inputs;
 mod overlay;
+mod select;
 mod server;
 #[cfg(test)]
 mod tests;
@@ -86,8 +90,8 @@ pub trait Pictures {
 /// Serve `server` until its connection ends between two messages, or its last frame has
 /// been taken, and draw the frames on `surface`.  `read` reads up to the length of its
 /// buffer and gives how much, zero at the end, or `None` when it fails.  `write` writes
-/// all of its buffer or gives false.  `clock` gives the time in milliseconds, and waits for
-/// nothing.  Fails when a read or a write does, and on a message whose size is not one the
+/// all of its buffer or gives false.  `clock` gives the time in milliseconds, and `move_mouse` puts
+/// the machine's mouse at a place on the screen.  Neither waits for anything.  Fails when a read or a write does, and on a message whose size is not one the
 /// connection allows.
 pub fn serve<M: Memory>(
     mut server: Server<M>,
@@ -95,6 +99,7 @@ pub fn serve<M: Memory>(
     mut read: impl FnMut(&mut [u8]) -> Option<usize>,
     mut write: impl FnMut(&[u8]) -> bool,
     mut clock: impl FnMut() -> u32,
+    mut move_mouse: impl FnMut(i32, i32),
 ) -> Result<(), &'static str> {
     let mut message = vec![0; MSIZE];
     let mut replies = Vec::new();
@@ -110,6 +115,9 @@ pub fn serve<M: Memory>(
         replies.clear();
         server.set_time(clock());
         server.request(&message[..len], &mut replies)?;
+        if let Some((x, y)) = server.take_mouse_place() {
+            move_mouse(x, y);
+        }
         if server.is_due() {
             server.compose(surface, &mut replies);
         }

@@ -111,8 +111,12 @@ impl<P: Pictures> Window<P> {
     }
 
     /// Whether the text is to be seen.
-    fn shows_text(&self) -> bool {
+    pub fn shows_text(&self) -> bool {
         !self.is_drawn && !self.is_popup
+    }
+
+    pub fn terminal(&self) -> &Terminal {
+        &self.terminal
     }
 
     /// All that the window covers.
@@ -237,6 +241,16 @@ impl<M: Memory> Desk<M> {
     /// The highest window at `x`, `y` of the screen that is not hidden.
     pub fn window_at(&self, x: i32, y: i32) -> Option<&Window<M::Pictures>> {
         self.windows.iter().rfind(|window| !window.is_hidden && window.outside().has(x, y))
+    }
+
+    /// Whether the scroll bar of the current window is at `x`, `y`, and no other is above it.
+    pub fn has_bar_at(&self, x: i32, y: i32) -> bool {
+        self.window_at(x, y).is_some_and(|window| {
+            self.current == Some(window.id)
+                && window.shows_text()
+                && window.area.has(x, y)
+                && window.terminal.has_bar_at(x - window.area.left)
+        })
     }
 
     /// The window that the mouse can hold by its edges at `x`, `y`, and which these are.  A window
@@ -521,7 +535,7 @@ impl<M: Memory> Desk<M> {
     }
 
     /// The terminal of the window `id`, for what changes nothing that is to be seen.
-    pub fn terminal(&mut self, id: u32) -> Result<&mut Terminal, &'static str> {
+    pub fn terminal_mut(&mut self, id: u32) -> Result<&mut Terminal, &'static str> {
         Ok(&mut self.window_mut(id)?.terminal)
     }
 
