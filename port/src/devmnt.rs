@@ -93,7 +93,7 @@ use crate::dev::{
     self, Connection, Dev, ERR_BADARG, ERR_BADPATH, ERR_BADUSE, ERR_INTERRUPTED, ERR_LONGNAME,
     ERR_NOMEM, ERR_SERVER,
 };
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::qlock::QLock;
 use crate::sleep::{Rendez, Wait};
 use crate::syscall::{IOUNIT, ORCLOSE, OTRUNC, bounce_buffer};

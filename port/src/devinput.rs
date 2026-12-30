@@ -114,7 +114,7 @@ use input::{ERR_SMALL, Key, Keyboard, MOUSE_LEN, Mouse};
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED};
 use crate::devcons;
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::qlock::QLock;
 use crate::screen;
 use crate::sleep::Rendez;

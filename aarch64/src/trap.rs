@@ -8,9 +8,9 @@ use crate::reg::esr_el1::{EsrEl1, ExceptionClass};
 use crate::stack::Place;
 use crate::{fatal, gic};
 use port::arch::Owned;
-use port::mach::MAX_CPUS;
 #[cfg(not(test))]
-use port::mcslock::IrqLock;
+use port::lock::IrqLock;
+use port::mach::MAX_CPUS;
 
 /// A stack for the panic of a CPU whose kernel stack has overflowed.
 ///

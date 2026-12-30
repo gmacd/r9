@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 
 use crate::chan::{Chan, Qid};
 use crate::dev::{self, Connection, Dev};
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::proc::note;
 use crate::qlock::QLock;
 use crate::sleep::{Rendez, Wait};

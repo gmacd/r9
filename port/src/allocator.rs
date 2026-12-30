@@ -352,7 +352,7 @@ fn find(map: &[u64], from: usize, is_set: bool) -> Option<usize> {
 #[allow(clippy::large_unopt_stack_frames)]
 pub mod global {
     use super::{Block, QuickFit};
-    use crate::mcslock::IrqLock;
+    use crate::lock::IrqLock;
     use alloc::alloc::{GlobalAlloc, Layout};
     use core::sync::atomic::{AtomicUsize, Ordering};
     use core::{mem, ptr};

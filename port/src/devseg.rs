@@ -24,7 +24,7 @@ use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{
     self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name, Text,
 };
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::shared::Shared;
 use crate::syscall::{ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 

@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use crate::bootfs;
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_NOENT, ERR_NOTDIR};
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::syscall::{OEXEC, OREAD};
 
 /// The root device.

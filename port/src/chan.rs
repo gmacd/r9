@@ -43,7 +43,7 @@ use crate::devcons::RawHold;
 use crate::devenv::EnvGroup;
 use crate::devmnt::Mounted;
 use crate::devusb::Asked;
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::namespace::NUNION;
 use crate::qlock::QLock;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
