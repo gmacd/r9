@@ -9,9 +9,10 @@
 //! is counted from the corner of the window's picture, and that one read of each can wait.
 //! Its `cons` and `consctl` are as the kernel's, which `port/src/cons.rs` describes, but that
 //! `notegroup` needs a pid, and what is written to `cons` is the text of the window, which
-//! `lib/wintext` describes.  The text is to be seen while no program has `fb` open to write,
-//! and gets the characters that are typed while none has `kbd` open.  `text` has all of it, and
-//! `snarf`, which is the same file in all windows, what was cut or copied.  `m x y` written to
+//! `lib/wintext` describes.  The text is to be seen until a program that has `fb` open to write
+//! has drawn something, and again once that is closed.  The next one starts with a black picture.
+//! The text gets the characters that are typed while none has `kbd` open.  `text` has all of it,
+//! and `snarf`, which is the same file in all windows, what was cut or copied.  `m x y` written to
 //! `mouse` puts the mouse at a place in the window, and is only for the current one.
 //!
 //! [`Server`] answers one request at a time, and waits for nothing else.  Other processes

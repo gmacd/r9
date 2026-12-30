@@ -94,3 +94,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-95 | A read or write of 8 KiB spends most of its time zeroing a buffer | done, but for the time on the board |
 | S-100 | A panic inside a note handler can hang, or end without a record | done |
 | S-101 | A command can have only 64 arguments | done |
+| S-102 | A window shows the last program's picture before the next one draws | done |
