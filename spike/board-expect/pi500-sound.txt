@@ -1,3 +1,4 @@
+!!ethernet: can't be stopped
 main9: started
 sound: over HDMI, port 0
 init: starting rc

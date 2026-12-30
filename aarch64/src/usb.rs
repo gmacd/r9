@@ -155,7 +155,7 @@ use port::usb::xhci::{
     USBSTS_NOT_READY, default_speed_name, page_size, port_speed_id, portsc, portsc_with_power,
 };
 
-use crate::deviceutil::{self, Registers, alloc_coherent, complete_accesses};
+use crate::deviceutil::{self, BusErrors, Print, Registers, alloc_coherent, complete_accesses};
 use crate::ecam::{self, Attached, Vectors};
 use crate::io::Mmio;
 use crate::pcie;
@@ -234,9 +234,6 @@ const NO_ANSWER: u32 = !0;
 fn is_connected(portsc: u32) -> bool {
     portsc != NO_ANSWER && portsc & PORTSC_CONNECTED != 0
 }
-
-/// Takes each line that is to be printed.
-type Print<'a> = dyn FnMut(fmt::Arguments<'_>) + 'a;
 
 /// What the device tree asks for, as bits of the core's registers.
 #[derive(Debug, PartialEq, Eq)]
@@ -579,22 +576,6 @@ fn start<R: Registers>(
 /// The USB controllers that RP1 has.
 const MAX_CONTROLLERS: usize = 2;
 
-/// Prints a line when a bus error is first seen.  It stays pending until something
-/// takes it, so a later one can't be told from it.
-struct BusErrors<'a> {
-    is_pending: &'a dyn Fn() -> bool,
-    seen: bool,
-}
-
-impl BusErrors<'_> {
-    fn check(&mut self, when: fmt::Arguments<'_>, print: &mut Print<'_>) {
-        if !self.seen && (self.is_pending)() {
-            self.seen = true;
-            print(format_args!("a bus error (serror) is pending {when}"));
-        }
-    }
-}
-
 /// Wait until the connections have settled, and go on for a while if there are none.
 fn settle<R: Registers>(
     controllers: &[Option<Controller<R>>],
@@ -644,7 +625,7 @@ fn look<R: Registers>(
 ) -> [Option<Controller<R>>; MAX_CONTROLLERS] {
     let mut controllers = [const { None }; MAX_CONTROLLERS];
     let mut all_stopped = true;
-    let mut errors = BusErrors { is_pending: bus_error, seen: false };
+    let mut errors = BusErrors::new(bus_error);
     for (n, (slot, node)) in controllers.iter_mut().zip(find(dt)).enumerate() {
         if n == 0 {
             errors.check(format_args!("before usb is touched"), print);
@@ -1378,7 +1359,7 @@ fn wait_asleep(limit_ns: u64, done: &mut dyn FnMut() -> bool) -> bool {
 /// so does [`rp1::selftest`], which raises their interrupts by hand.
 pub fn start_in_rp1(dt: &DeviceTree, controllers: [Option<Controller>; MAX_CONTROLLERS]) {
     let print = &mut |line: fmt::Arguments<'_>| println!("usb: {line}");
-    let mut errors = BusErrors { is_pending: &deviceutil::serror_is_pending, seen: false };
+    let mut errors = BusErrors::new(&deviceutil::serror_is_pending);
     for (n, (controller, node)) in controllers.into_iter().zip(find(dt)).enumerate() {
         let Some(controller) = controller else {
             continue;
