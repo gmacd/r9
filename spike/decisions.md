@@ -506,7 +506,7 @@ leaves room for only one column loses how the columns shared the width, as each 
 
 Taken on 2026-12-30 so that M17 can start; section 9 of `reference/debugging.md` has the choices. All programs have frame pointers, and a table of names
 in their file, about 11 % more. At most 4 crashed processes are kept. A crash doesn't print its stack by itself. A stop also returns for a process that is asleep in a
-call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody may debug any process, as anybody may kill it. Lines in stacks (T13) are decided after T4.
+call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody may debug any process, as anybody may kill it. Lines in stacks (T13) are decided in 76.
 
 Frame pointers were to be looked at again above 3 %. Measured in M17-T1, in instructions under QEMU: `sed` takes 4.2 % more, the command checks as a whole 0.7 %.
 It was looked at, and all functions keep them, also those that call nothing: a crash in such a function then has a sure caller. With records only in
@@ -572,6 +572,17 @@ that is short of memory. So:
 - So "it is in `/proc`" isn't "it runs" any more. `libr9::has_ended` tells, and `init`, `rc` and `doom` use it. `halt` doesn't wait for a `diskfs` that crashed.
 - 4 are kept, `/proc/broken` takes 0 to 8, and one of more than 64 MiB is not kept. During the kernel's own checks at boot the number is 0.
 - `ps` shows them as `Broken`, and they count as processes: `kill name` prints their line too. `broke` prints the lines for all of them.
+
+## 76. Stacks have the file and line of each call, and of nothing else
+
+2026-12-30, M17-T13, decided by the user. Each program and the kernel gets a table with a place for each return address: about 0.63 MB for all programs, 0.19 MB of it in the boot image, and 0.08 MB for the kernel.
+A place for every instruction would take 2.33 MB (`checkpoints/M17-T13-cost.md`). What is given up is the line of a fault that isn't at a call; the function and the distance into it are still shown.
+
+- The place is the line in r9's own code where the compiler has put a function of Rust's library there. A C program has its own files.
+- Paths are short and from the top of the tree, as `port/src/proc/text.rs:41`, so that a click can find the file (M21).
+- A return address belongs to the call before it, so 4 is taken from it first, as for the names.
+- A program that isn't the one that ran gives no lines, as it gives no names. A panic prints its stack also when the table is damaged.
+- If the tables come out more than a quarter larger than this, the user is asked again.
 
 ## 80. `kill` prints each command in a subshell
 
