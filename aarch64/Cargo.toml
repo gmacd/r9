@@ -9,5 +9,6 @@ default-target = "aarch64-unknown-none"
 [dependencies]
 aarch64-cpu = "11.2"
 bitstruct = "0.1"
+debug = { path = "../lib/debug" }
 port = { path = "../port" }
 num_enum = { version = "0.7", default-features = false }

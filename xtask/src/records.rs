@@ -1,4 +1,4 @@
-//! The check that the stack of a user program can be walked: a function that calls another has
+//! The check that the stack of a program or of the kernel can be walked: a function that calls another has
 //! put a frame record, the caller's x29 and the return address, on its stack first and has
 //! x29 point to it, and no function uses x29 for anything else.
 //!
@@ -15,10 +15,24 @@ use crate::{Result, frames::constant};
 /// The most functions that an error names.
 const NAMED: usize = 10;
 
-/// Fail, naming the functions, when some of the disassembly `text` break the rule.
-pub fn check(text: &str) -> Result<()> {
+/// The functions of the kernel that may break the rule, all written by hand: the start, the entry
+/// of an exception, whose record is in the registers that it saves, the context switch, and the
+/// ways into user mode, which set its x29.
+pub const KERNEL: [&str; 6] = [
+    "first_core",
+    "higher_half",
+    "aarch64::trap::entry::trap_entry",
+    "aarch64::swtch::swtch",
+    "aarch64::trap::enter_user_frame",
+    "arch_enter_user_args",
+];
+
+/// Fail, naming the functions, when some of the disassembly `text` break the rule, or one of
+/// `excepted` isn't there or keeps it.
+pub fn check(text: &str, excepted: &[&str]) -> Result<()> {
     let mut function = None;
     let mut count = 0;
+    let mut found = vec![false; excepted.len()];
     let mut wrong: Vec<String> = Vec::new();
     for line in text.lines() {
         if let Some((_, name)) = line.strip_suffix(">:").and_then(|line| line.split_once('<')) {
@@ -28,13 +42,19 @@ pub fn check(text: &str) -> Result<()> {
             let code = line.split("//").next().unwrap_or("");
             let code = code.split_whitespace().collect::<Vec<_>>().join(" ");
             if let Err(why) = record.follow(&code) {
-                wrong.push(format!("  {name}: `{code}` {why}"));
+                match excepted.iter().position(|except| except == name) {
+                    Some(index) => found[index] = true,
+                    None => wrong.push(format!("  {name}: `{code}` {why}")),
+                }
                 function = None;
             }
         }
     }
     if count == 0 {
         return Err("no functions in the disassembly".into());
+    }
+    if let Some((name, _)) = excepted.iter().zip(&found).find(|(_, found)| !**found) {
+        return Err(format!("{name} breaks no rule and needs no exception").into());
     }
     if wrong.is_empty() {
         return Ok(());
@@ -165,7 +185,7 @@ mod tests {
             "ret",
         ];
         let leaf = ["ldr\tx0, [x0]", "b.eq\t0x10010 <leaf+0x10>", "b\t0x10000 <other>"];
-        check(&(function("whole", &whole) + &function("leaf", &leaf))).unwrap();
+        check(&(function("whole", &whole) + &function("leaf", &leaf)), &[]).unwrap();
     }
 
     #[test]
@@ -176,7 +196,7 @@ mod tests {
             &["stp\tx29, x30, [sp, #-0x10]!", "bl\t0x10000 <other>", "mov\tx29, sp"],
         ] {
             let text = function("whole", &ENTER) + &function("<a::B>::hides", code);
-            let said = check(&text).unwrap_err().to_string();
+            let said = check(&text, &[]).unwrap_err().to_string();
             assert!(said.contains("<a::B>::hides") && !said.contains("whole"), "{said}");
         }
     }
@@ -193,7 +213,7 @@ mod tests {
             &["stp\tx29, x30, [sp, #-0x10]!", "mov\tsp, x9", "mov\tx29, sp"],
             &["stp\tx29, x30, [sp], #0x10", "mov\tx29, sp"],
         ] {
-            assert!(check(&function("odd", &[code, &[CALL]].concat())).is_err(), "{code:?}");
+            assert!(check(&function("odd", &[code, &[CALL]].concat()), &[]).is_err(), "{code:?}");
         }
         for code in [
             &["stp\tx29, x30, [sp]", "mov\tx29, sp"][..],
@@ -206,7 +226,7 @@ mod tests {
                 "add\tx29, sp, #0x10",
             ],
         ] {
-            check(&function("right", &[code, &[CALL]].concat())).unwrap();
+            check(&function("right", &[code, &[CALL]].concat()), &[]).unwrap();
         }
     }
 
@@ -226,17 +246,27 @@ mod tests {
             "madd\tx0, x1, x2, x29",
         ] {
             let text = function("odd", &[&ENTER[..], &[code]].concat());
-            assert!(check(&text).is_err(), "{code}");
+            assert!(check(&text, &[]).is_err(), "{code}");
         }
-        assert!(check(&function("no_record", &["mov\tx29, sp"])).is_err());
+        assert!(check(&function("no_record", &["mov\tx29, sp"]), &[]).is_err());
+    }
+
+    #[test]
+    fn an_exception_is_for_one_that_breaks_the_rule() {
+        let text = function("entry", &["bl\tx"]) + &function("right", &ENTER);
+        check(&text, &["entry"]).unwrap();
+        for excepted in [&["entry", "right"][..], &["entry", "gone"]] {
+            assert!(check(&text, excepted).unwrap_err().to_string().contains(excepted[1]));
+        }
+        assert!(check(&(text + &function("other", &["bl\tx"])), &["entry"]).is_err());
     }
 
     #[test]
     fn many_functions_are_counted_and_none_is_an_error() {
         let text: String = (0..NAMED + 3).map(|i| function(&format!("f{i}"), &["bl\tx"])).collect();
-        let said = check(&text).unwrap_err().to_string();
+        let said = check(&text, &[]).unwrap_err().to_string();
         assert!(said.contains("f9: ") && !said.contains("f10: "), "{said}");
         assert!(said.ends_with("and 3 more"), "{said}");
-        assert!(check("").is_err());
+        assert!(check("", &[]).is_err());
     }
 }

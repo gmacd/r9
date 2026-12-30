@@ -124,7 +124,7 @@ impl Code {
 pub(crate) const CALL_LEN: u64 = 4;
 
 /// Whether the instruction `word` of aarch64 is `bl` or `blr`.
-fn is_call(word: u32) -> bool {
+pub fn is_call(word: u32) -> bool {
     word >> 26 == 0b100101 || word & 0xffff_fc1f == 0xd63f_0000
 }
 

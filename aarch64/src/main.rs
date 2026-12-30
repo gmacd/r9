@@ -40,6 +40,7 @@ mod rp1;
 mod rtc;
 mod sched;
 mod screen;
+mod stack;
 mod swtch;
 mod timer;
 mod trap;

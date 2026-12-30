@@ -28,15 +28,16 @@ struct Allowance {
 ///
 /// - The vector table is sixteen entries of one 304-byte trap frame each, of
 ///   which an exception takes one.
-/// - The page allocator and the PCIe link are each set up once, as the kernel
-///   starts and before any process runs, near the top of its stack.
-const ALLOWED: [Allowance; 3] = [
+/// - The page allocator, the PCIe link and the USB controllers of RP1 are each set up once, as the
+///   kernel starts and before any process runs, near the top of its stack.
+const ALLOWED: [Allowance; 4] = [
     Allowance { name: "aarch64::trap::entry::exception_vectors", limit: 5120 },
     Allowance {
         name: "aarch64::pagealloc::init_page_allocator::<core::array::iter::IntoIter<port::mem::PhysRange, 4>>",
         limit: 2560,
     },
     Allowance { name: "aarch64::pcie::init", limit: 2560 },
+    Allowance { name: "aarch64::usb::run_behind_rp1", limit: 2560 },
 ];
 
 /// The hand-written functions that set the stack pointer in ways of their own,
@@ -54,11 +55,10 @@ const HAND_WRITTEN: [&str; 7] = [
 ];
 
 /// Fail, naming each function and its frame, when a function of the aarch64
-/// kernel at `kernel` takes more than its limit, or no more than [`LIMIT`] when it
+/// kernel, whose disassembly is `text`, takes more than its limit, or no more than [`LIMIT`] when it
 /// has an allowance.
-pub fn check(kernel: &Path, verbose: bool) -> Result<()> {
-    let text = disassembly(kernel, verbose)?;
-    let frames = frames(&text)?;
+pub fn check(text: &str) -> Result<()> {
+    let frames = frames(text)?;
     let known = ALLOWED.iter().map(|allowed| allowed.name).chain(HAND_WRITTEN);
     check_present(&frames, known)?;
     check_needed(&frames)?;

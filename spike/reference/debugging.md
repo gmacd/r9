@@ -280,6 +280,16 @@ a return address up as address - 4: a call that never returns may be the last in
 **In a note handler.** The handler starts with x29 = 0, so the chain ends in it. When one runs at the fault, the record goes on with a line `in note`, and then `pc`, `lr` and `at` lines
 of the context that the note interrupted, which the kernel keeps. Both chains together have at most 32 frames.
 
+**The kernel's own panics**, as built in T12. After the message the kernel prints `stack:` and a line for each function, by the same table and in the same form as `stack` does.
+
+- Only functions that call others have records (decision 92), so the caller of a leaf that faults is `perhaps`.
+- `xtask dist` checks the records, makes the table, and puts it into a section `.r9.names` behind the constants. The linker script keeps at least 384 KiB for it; the table
+  is 245 KB today. A longer one ends the build with an error. The kernel checks its sum before it uses it; without it there are addresses only.
+- A record is read only if it is in a kernel stack, aligned, and its page is mapped, which the kernel asks the MMU with `at s1e1r`. In one stack each must be above the last. At most 32.
+- `trap_entry` points x29 to the x29 and x30 that it saves, so an interrupt is in the chain. A line `in an exception, which interrupted` comes before the pc that it interrupted.
+- The stack is printed after the devices are stopped. A second panic on the way there prints its message, no stack, and stops.
+- Not there: the stacks of the other CPUs, and names before the MMU is on.
+
 ### The files
 
 `devproc` has 3 bits for a file and uses 6 of 7 numbers. It needs 5 bits. New files:

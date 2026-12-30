@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "aarch64-cpu",
  "bitstruct",
+ "debug",
  "num_enum",
  "port",
 ]
