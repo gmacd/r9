@@ -36,6 +36,7 @@ extern crate alloc;
 
 mod commands;
 mod cons;
+mod crashes;
 mod crowd;
 mod disk;
 mod diskfs;
@@ -50,7 +51,9 @@ mod scripts;
 mod segments;
 mod shares;
 mod shell;
+mod stacks;
 mod texts;
+mod times;
 mod usb;
 mod vectors;
 mod windows;
@@ -172,7 +175,7 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 58] = [
+const BOOT_PROGRAMS: [&str; 59] = [
     "acme",
     "basename",
     "bind",
@@ -215,6 +218,7 @@ const BOOT_PROGRAMS: [&str; 58] = [
     "sleep",
     "sort",
     "split",
+    "stack",
     "strings",
     "sum",
     "tail",
@@ -271,6 +275,7 @@ extern "C" fn main() {
             return;
         }
         Some(usb::INPUT) => return usb::check_input(),
+        Some(crashes::CRASH) => crashes::crash_now(),
         Some(crowd::CROWD) => {
             libr9::change_groups(libr9::RFCNAMEG).unwrap_or_else(|err| libr9::fail("rfork", err));
             ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
@@ -363,6 +368,7 @@ fn check_all() {
     check_srv();
     let own = check_proc();
     check_ps_and_kill(own);
+    times::check();
     ramfs::check(own);
     interrupt::check();
     notes::check(own);
@@ -371,6 +377,8 @@ fn check_all() {
     shell::check();
     scripts::check();
     segments::check();
+    crashes::check();
+    stacks::check();
     forks::check();
     texts::check();
     vectors::check();
@@ -2393,7 +2401,7 @@ fn post_and_exit(fd: u64) -> ! {
 }
 
 /// The most bytes a file of a process holds: its arguments.
-const PROC_BUF_LEN: usize = 128;
+const PROC_BUF_LEN: usize = 256;
 
 /// A `cat` that a child execs on the read end of a new pipe, blocked there.
 struct BlockedCat {
@@ -2610,7 +2618,7 @@ fn check_ps_lists(own: u64) {
     let (mut last, mut saw_init, mut saw_ps) = (0, false, false);
     for line in ps.output.lines() {
         let pid = line.get(..8).and_then(|pid| pid.trim_start().parse().ok());
-        let (Some(pid), Some(state), Some(name)) = (pid, line.get(8..20), line.get(20..)) else {
+        let (Some(pid), Some(state), Some(name)) = (pid, line.get(24..36), line.get(36..)) else {
             libr9::exits("selftest: ps printed a wrong line")
         };
         if pid <= last {

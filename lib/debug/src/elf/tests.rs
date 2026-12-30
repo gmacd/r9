@@ -130,3 +130,95 @@ fn the_search_ends_after_the_most_sections() {
     assert_eq!(found, Err(Error::NoNames));
     assert_eq!(reads, 2 + 2 * u32::from(u16::MAX));
 }
+
+/// Where the program header of the code is in [`program`], after one of data.
+const CODE: usize = HEADER_LEN + SEGMENT_LEN;
+
+/// A file by hand of two segments, whose code is these instructions at 0x10000: `bl`, `nop`,
+/// `blr x8`, `br x8`, `b`, `ret`, one that isn't any but has the last byte of a `bl` in its
+/// middle, and `bl`.  A `bl` that isn't part of it follows.
+fn program() -> Vec<u8> {
+    let mut bytes = vec![0; HEADER_LEN + 2 * SEGMENT_LEN];
+    bytes[..6].copy_from_slice(MAGIC);
+    bytes[32] = HEADER_LEN as u8;
+    bytes[54..58].copy_from_slice(&[SEGMENT_LEN as u8, 0, 2, 0]);
+    bytes[HEADER_LEN..HEADER_LEN + 8].copy_from_slice(&[1, 0, 0, 0, 6, 0, 0, 0]);
+    bytes[CODE..CODE + 8].copy_from_slice(&[1, 0, 0, 0, 5, 0, 0, 0]);
+    let start = bytes.len() as u64;
+    bytes[CODE + 8..CODE + 16].copy_from_slice(&start.to_le_bytes());
+    bytes[CODE + 16..CODE + 24].copy_from_slice(&0x10000u64.to_le_bytes());
+    bytes[CODE + 32] = 8 * 4;
+    for word in [
+        0x9400_0001u32,
+        0xd503_201f,
+        0xd63f_0100,
+        0xd61f_0100,
+        0x1400_0001,
+        0xd65f_03c0,
+        0x0000_9400,
+        0x97ff_ffff,
+        0x9400_0001,
+    ] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes
+}
+
+/// Read from `bytes`, or fail past their end.
+fn reader(bytes: &[u8]) -> impl FnMut(u64, &mut [u8]) -> Result<(), Failure> {
+    |at, buf| {
+        let from = usize::try_from(at).ok().and_then(|at| bytes.get(at..)?.get(..buf.len()));
+        buf.copy_from_slice(from.ok_or(Failure::Past)?);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_return_address_follows_a_call() {
+    let bytes = program();
+    let code = Code::find(reader(&bytes)).unwrap();
+    let follow: Vec<u64> = (0..=u64::from(u16::MAX) * 2)
+        .filter(|&address| code.follows_call(address, reader(&bytes)))
+        .collect();
+    assert_eq!(follow, [0x10004, 0x1000c, 0x10020]);
+    assert!(!code.follows_call(u64::MAX, reader(&bytes)));
+    assert!(!code.follows_call(u64::MAX - 3, reader(&bytes)));
+    assert!(!code.follows_call(0x10020, reader(&bytes[..bytes.len() - 5])));
+}
+
+#[test]
+fn a_file_without_code_is_no_program() {
+    let not_elf = Err(Failure::Search(Error::NotElf));
+    let find = |at: usize, new: &[u8]| {
+        let mut bytes = program();
+        bytes[at..at + new.len()].copy_from_slice(new);
+        Code::find(reader(&bytes))
+    };
+    assert!(find(0, &[]).is_ok());
+    assert_eq!(find(0, b"#!"), not_elf);
+    assert_eq!(find(54, &[55]), not_elf);
+    assert_eq!(find(56, &[1]), not_elf);
+    assert_eq!(find(CODE, &[2]), not_elf);
+    assert_eq!(find(CODE + 4, &[4]), not_elf);
+    for at in [32, CODE + 8, CODE + 16, CODE + 32] {
+        assert!(find(at, &(u64::MAX - 9).to_le_bytes()).is_err());
+    }
+    assert_eq!(Code::find(reader(&program()[..CODE])), Err(Failure::Past));
+}
+
+#[test]
+fn a_damaged_program_does_no_harm() {
+    let whole = program();
+    for at in 0..whole.len() {
+        for new in [&[0xff][..], &[0x7f; 8], &[0xff; 8], &[0]] {
+            let mut bytes = whole.clone();
+            for (byte, &new) in bytes[at..].iter_mut().zip(new) {
+                *byte = new;
+            }
+            let Ok(code) = Code::find(reader(&bytes)) else { continue };
+            for address in [0, 4, 0x10000, 0x10008, code.addresses.start, code.addresses.end] {
+                code.follows_call(address, reader(&bytes));
+            }
+        }
+    }
+}

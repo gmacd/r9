@@ -169,6 +169,19 @@ pub unsafe extern "Rust" fn arch_monotonic_ns() -> u64 {
     0
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_counter() -> u64 {
+    counter()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_counter_to_ns(steps: u64) -> u64 {
+    match FREQ.load(Ordering::Relaxed) {
+        0 => 0,
+        freq => counter_to_ns(steps, freq),
+    }
+}
+
 /// Waits until a condition is true, for some nanoseconds at most, and returns
 /// whether it became so.  This is [`wait_for`], or a test's own.
 pub type Wait<'a> = dyn Fn(u64, &mut dyn FnMut() -> bool) -> bool + 'a;

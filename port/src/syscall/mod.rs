@@ -27,10 +27,8 @@ const EXITS_MSG_LEN: usize = 64;
 /// The value a failed call returns: -1 in the caller's x0.
 const ERR: u64 = u64::MAX;
 
-/// The most bytes the `await` wait message `<pid> <message>` carries: the
-/// pid in decimal, a space, and a [`DeathReason`](crate::proc::DeathReason)'s
-/// whole buffer.
-const AWAIT_MSG_LEN: usize = 24 + 1 + crate::proc::DEATH_REASON_LEN;
+/// A wait message has room for a [`DeathReason`](crate::proc::DeathReason) that is all quotes.
+const _: () = assert!(AWAIT_LEN == 4 * 21 + 2 + 2 * crate::proc::DEATH_REASON_LEN);
 
 /// The most bytes a read or a write moves through the kernel: the calls
 /// read and write the device through a heap buffer of the request's length,

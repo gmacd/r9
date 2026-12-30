@@ -491,6 +491,11 @@ pub fn new_instance() -> u64 {
     NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The number of the device in the stat records of the files of `instance`.
+pub fn number_of(instance: u64) -> u32 {
+    instance as u32
+}
+
 /// A new Chan, reached by `name` and not open, for the child `elem` of the
 /// directory `dir`, or an error when the device holds no such child.
 pub fn walk(dir: &Chan, elem: &[u8], name: &[u8]) -> crate::Result<Arc<Chan>> {

@@ -60,6 +60,7 @@ Sleeping locks inside each other:
 |---|---|---|---|
 | `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack |
 | `texts` | the table of shared texts | no | a walk; leaf |
+| `crashes` | the records of the last 8 crashes | no | a copy of all of them, some 5 KB; leaf |
 | `input` | the console's line and its echo | yes | one byte or character; leaf |
 | `cons` | the UART's output | yes | one print, at the speed of the line |
 | `boot` | the slice of the archive | no | a copy of the slice; leaf |
@@ -113,6 +114,7 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 | `is_live` of the SD controller | set once, with release, and read with acquire |
 | the temporary page of each CPU | used with interrupts off |
 | `MACHES`, `LOADED_USER_ROOTS`, `TICKS`, `EMERGENCY_STACKS` | one for each CPU, and used with interrupts off. `preempt_due` is set by others too, under `procs` |
+| `Mach::clock`, the time that the running process has run since its pick | only its CPU reads or writes it, with interrupts off, also for the `status` of a process: of one that another CPU runs, `status` has what the slot had at the last switch. It goes into the slot in the hold that `sched` had already, so the entries to the kernel and the returns take no lock for it |
 | `CONTEXTS` | the CPU that has the process; it goes on through `procs` |
 | `Cons::uart`, `EARLY_UART`, `LOAD_OFFSET` | written before the others start |
 | `STARTUP`, `AFFINITIES`, `CONTROLS` | CPU 0 writes them before it calls the CPU that reads |

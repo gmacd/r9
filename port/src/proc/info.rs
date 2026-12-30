@@ -4,7 +4,9 @@
 //! A process that has ended is not there, whether its parent has collected it
 //! or not.
 
+use super::text::Edition;
 use super::*;
+use crate::dev::PATH_MAX;
 
 /// The most bytes of its arguments a process keeps.
 pub const ARGS_LEN: usize = 127;
@@ -56,6 +58,44 @@ impl Args {
     }
 }
 
+/// The file of the program that a process runs: its path, as its exec found it, and what it held
+/// then.  There is neither for a process that came from no exec.
+#[derive(Clone, Copy)]
+pub struct ProgramFile {
+    bytes: [u8; PATH_MAX],
+    len: usize,
+    edition: Option<Edition>,
+}
+
+impl ProgramFile {
+    /// No file.
+    pub const fn new() -> ProgramFile {
+        ProgramFile { bytes: [0; PATH_MAX], len: 0, edition: None }
+    }
+
+    /// Make this the file at `path`, which is the name of a Chan and so is no longer than
+    /// [`PATH_MAX`].  It held `edition` before the exec read it, if its device can tell.
+    pub fn set(&mut self, path: &[u8], edition: Option<Edition>) {
+        self.edition = edition;
+        self.len = path.len().min(PATH_MAX);
+        self.bytes[..self.len].copy_from_slice(&path[..self.len]);
+    }
+
+    pub fn path(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    pub fn edition(&self) -> Option<Edition> {
+        self.edition
+    }
+}
+
+impl Default for ProgramFile {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The first `max` of `bytes`, or up to three fewer when a character would be there only
 /// in part.  Fewer bytes than that are as they were.
 pub(crate) fn cut(bytes: &[u8], max: usize) -> &[u8] {
@@ -76,6 +116,7 @@ pub struct Info {
     pub pid: Pid,
     pub parent: Pid,
     pub state: State,
+    pub times: Times,
     name: [u8; NAME_LEN],
 }
 
@@ -100,9 +141,24 @@ pub(super) fn with_live<R>(
     })
 }
 
-/// The live process `pid`.
+/// The live process `pid`.  Its times are up to now when it is the caller, and else as of its
+/// last switch, as [`times`] says.
 pub fn info(pid: Pid) -> crate::Result<Info> {
-    with_live(pid, |proc| Ok(Info { pid, parent: proc.parent, state: proc.state, name: proc.name }))
+    with_live(pid, |proc| {
+        let mach = mach();
+        if proc.cpu == Some(mach.cpu) {
+            mach.clock.settle(&mut proc.times);
+        }
+        let mut info = Info {
+            pid,
+            parent: proc.parent,
+            state: proc.state,
+            times: proc.times,
+            name: proc.name,
+        };
+        info.times.own.real = proc.age();
+        Ok(info)
+    })
 }
 
 /// The arguments the live process `pid` was given by its last exec, or by that

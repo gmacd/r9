@@ -350,6 +350,11 @@ fn is_write_to_read_only(esr: &EsrEl1) -> bool {
         && esr.iss() & (ABORT_STATUS | ABORT_WRITE) == PERMISSION_FAULT_LEVEL3 | ABORT_WRITE
 }
 
+/// The number in the instruction, in the ISS of a `brk` (Arm's System Registers for A-profile,
+/// 2026-03, ESR_EL1, "ISS encoding for an exception from execution of a Breakpoint instruction",
+/// the field Comment).
+const BRK_COMMENT: u32 = 0xffff;
+
 /// A fixed buffer that [`core::fmt`] writes into, truncating at the end of
 /// the buffer, so a short string can be formatted without allocating.
 struct ReasonWriter<'a> {
@@ -370,7 +375,8 @@ impl core::fmt::Write for ReasonWriter<'_> {
 /// The short reason the running user process died from the exception in
 /// `frame`: an abort names the faulting address, the instruction that took
 /// it and the fault status code, and any other exception from user mode
-/// gets a short form of what it was.  An `svc` never reaches this: the trap
+/// gets a short form of what it was.  A `brk` is `panic` with the number that says so, and
+/// `breakpoint` with any other.  An `svc` never reaches this: the trap
 /// path runs it through the syscall dispatch first.  The reason is copied
 /// into a [`DeathReason`](port::proc::DeathReason)'s fixed buffer.
 fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
@@ -390,6 +396,10 @@ fn user_death_reason(frame: &TrapFrame) -> port::proc::DeathReason {
                     writer,
                     "fault: instruction abort at {far:#x} pc {pc:#x} status {status:#x}"
                 );
+            }
+            Ok(ExceptionClass::Brk) => {
+                let is_panic = frame.esr_el1.iss() & BRK_COMMENT == port::proc::PANIC_TRAP.into();
+                let _ = writer.write_str(if is_panic { "panic" } else { "breakpoint" });
             }
             Ok(class) => {
                 let _ = write!(writer, "fault: {class:?}");
@@ -425,7 +435,8 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
     }
 }
 
-/// Dispatch one exception taken to EL1 by its vector.  An IRQ stops this CPU if another
+/// Dispatch one exception taken to EL1 by its vector, having counted the time the program ran if
+/// it was in user mode.  An IRQ stops this CPU if another
 /// has panicked, before anything that takes a lock, and else goes to the
 /// GIC handler, an `svc` from EL0 goes to the syscall dispatch with the
 /// number and arguments from the frame and the frame itself as its handle —
@@ -455,6 +466,9 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     const KINDS: [&str; 4] = ["synchronous exception", "IRQ", "FIQ", "SError"];
     let vector = vector as usize;
     let from_el0 = vector / 4 == VECTOR_SOURCE_EL0;
+    if from_el0 {
+        port::proc::enter_kernel();
+    }
 
     if vector == VECTOR_EL1_IRQ || vector == VECTOR_EL0_IRQ {
         fatal::stop_after_panic();
@@ -482,7 +496,7 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
             Owned::NotWritable
         };
         if let Some(reason) = end_after_fault(frame, owned) {
-            port::proc::user_died(reason);
+            port::proc::user_faulted(reason, &raw mut *frame as usize);
         }
         port::proc::note::before_user(Some(&raw mut *frame as usize));
         return;
@@ -846,6 +860,20 @@ pub unsafe extern "Rust" fn arch_user_sp(frame: usize) -> usize {
     unsafe { (*(frame as *const TrapFrame)).sp_el0 as usize }
 }
 
+/// The registers in `context` from which the program's stack is walked.
+///
+/// # Safety
+/// `context` must be readable and hold a trap frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_links(
+    context: *const port::arch::UserContext,
+) -> port::arch::Links {
+    // SAFETY: as the function's safety comment says.
+    let frame = unsafe { &*context.cast::<TrapFrame>() };
+    let [pc, lr, fp] = [frame.elr_el1, frame.x30, frame.x29].map(|word| word as usize);
+    port::arch::Links { pc, lr, fp }
+}
+
 /// Copy `frame` whole to `kept`, and change it so that the exception return enters
 /// `handler` with the stack pointer and first argument `sp` and the second `len`.
 /// SPSR_EL1 is that of [`arch_enter_user_args`]: EL0 with every interrupt unmasked.  The other
@@ -986,6 +1014,36 @@ mod tests {
         assert_eq!(end(Owned::NotWritable).as_deref(), Some(refused));
         let no_memory = "fault: out of memory for a write at 0x5000 pc 0x1000";
         assert_eq!(end(Owned::NoMemory).as_deref(), Some(no_memory));
+    }
+
+    /// A `brk` is a panic with one number only, whatever else the syndrome holds.
+    #[test]
+    fn a_brk_is_a_panic_by_its_number() {
+        // SAFETY: a frame is words, and any value is one of them.
+        let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+        let mut reason = |number: u16| {
+            frame.esr_el1 = EsrEl1(0x3c << 26 | 1 << 25 | u64::from(number));
+            user_death_reason(&frame).to_string()
+        };
+        let ours = port::proc::PANIC_TRAP;
+        assert_eq!(reason(ours), "panic");
+        for other in [0, 1, ours - 1, ours + 1, ours ^ 0x8000, ours & 0xff, u16::MAX] {
+            assert_eq!(reason(other), "breakpoint", "{other:#x}");
+        }
+    }
+
+    /// The stack of a program is walked from its own registers, in a frame and in a kept one.
+    #[test]
+    fn the_links_are_the_programs() {
+        // SAFETY: a frame is words, and any value is one of them.
+        let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+        let is_right = |links: port::arch::Links| {
+            assert_eq!((links.fp, links.lr, links.pc), (129, 130, 134));
+        };
+        is_right(port::arch::user_links(&raw mut frame as usize));
+        let mut kept = UserContext::empty();
+        note_enter(&raw mut frame as usize, &mut kept, 0x1_2340, 0x7_0000, 9);
+        is_right(port::arch::kept_links(&kept));
     }
 
     /// A frame with a different value in each word.

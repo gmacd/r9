@@ -4,17 +4,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{Dir, Error, File, Forked, OREAD, Process, RFNOTEG, RFPROC, last_error, syscall};
+use crate::{
+    Dir, Error, File, Forked, OREAD, Process, RFNOTEG, RFPROC, Waited, last_error, syscall,
+};
 
 /// The error for a process that is not there any more.
 const ERR_GONE: &str = "process does not exist";
 
 /// The most bytes a status line takes, with room to spare.
 const STATUS_LEN: usize = 256;
-
-/// The most bytes a wait message takes: a pid, a space, and a status, which is
-/// longest when it is a note.
-const WAIT_LEN: usize = 20 + 1 + 96;
 
 /// Make a child process, with [`RFPROC`](crate::RFPROC) in `flags`.  A child has no error
 /// reported and no output buffered.
@@ -47,18 +45,23 @@ pub fn own_pid() -> Result<u64, Error> {
     pid.ok_or_else(|| "bad pid".into())
 }
 
-/// A child that has ended, and its status, which is empty for success.
+/// A child that has ended, its status, which is empty for success, and its times, as
+/// [`Waited`](crate::Waited) has them.
 pub struct Ended {
     pub pid: u64,
     pub status: String,
+    pub user: u64,
+    pub system: u64,
+    pub real: u64,
 }
 
 /// Wait for a child to end.  Having none is an error.
 pub fn wait() -> Result<Ended, Error> {
-    let mut message = [0; WAIT_LEN];
-    let message = syscall::await_child(&mut message).ok_or_else(last_error)?;
-    let (pid, status) = message.split_once(' ').ok_or("bad wait message")?;
-    Ok(Ended { pid: pid.parse().map_err(|_| "bad wait message")?, status: status.into() })
+    let mut message = [0; syscall::AWAIT_LEN];
+    let len = syscall::await_message(&mut message).ok_or_else(last_error)?;
+    let waited = Waited::from_message(&mut message[..len]).ok_or("bad wait message")?;
+    let Waited { pid, user, system, real, status } = waited;
+    Ok(Ended { pid, status: syscall::text_of(status).collect(), user, system, real })
 }
 
 /// The process `pid`, or `None` when there is none.

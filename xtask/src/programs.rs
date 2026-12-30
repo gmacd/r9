@@ -56,7 +56,7 @@ fn finish(cmd: &mut Command, out: &Path, functions: &[Function], verbose: bool) 
 mod tests {
     use super::*;
     use crate::{USER_TARGET, testdir::TestDir, workspace};
-    use debug::{Error, Names, names_range};
+    use debug::{Code, Error, Names, names_range};
     use std::ops::Range;
 
     /// A program with functions of generic types, two of one name, and one without a mangled name.
@@ -162,6 +162,19 @@ mod tests {
         for name in ["_start", "made::first::wait", "made::put::<u64>"] {
             assert!(names.functions().any(|function| function.name == name), "{name}");
         }
+
+        let code = Code::find(read).unwrap();
+        let mut objdump = Command::new(llvm_tool("OBJDUMP", "llvm-objdump"));
+        objdump.args(["-d", "--no-show-raw-insn"]).arg(dir.path().join("made"));
+        let mut calls = 0;
+        for line in output_text(&mut objdump, false).unwrap().lines() {
+            let Some((address, instruction)) = line.split_once(": ") else { continue };
+            let Ok(address) = u64::from_str_radix(address.trim(), 16) else { continue };
+            let is_call = matches!(instruction.split_whitespace().next(), Some("bl" | "blr"));
+            assert_eq!(code.follows_call(address + 4, read), is_call, "{line}");
+            calls += usize::from(is_call);
+        }
+        assert!(calls > 0);
         let has_symbols = |file: &[u8]| file.windows(8).any(|text| text == b".symtab\0");
         assert!(has_symbols(&built) && !has_symbols(&shipped));
     }
