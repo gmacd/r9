@@ -392,3 +392,9 @@ sender reads `notes` again, which it does only after its write to `notepg`. Othe
   it is as any other. `wsys` has no timer, so a line that such a reader alone waits for comes with the first request after that second,
   such as a key or a move of the mouse. If a flush takes longer than the second, the line can be lost as before.
 - A read that starts after the note was given and before it is posted is not passed over, and can still get the line.
+
+## 67. Debugging: frame pointers, names in the programs, a few Broken processes
+
+Taken on 2026-12-30 so that M17 can start; section 9 of `reference/debugging.md` has the choices. All programs have frame pointers, and a table of names
+in their file, about 11 % more. At most 4 crashed processes are kept. A crash doesn't print its stack by itself. A stop also returns for a process that is asleep in a
+call, unlike Plan 9's. The debugger is a small one of our own. Until M20 anybody may debug any process, as anybody may kill it. Lines in stacks (T13) are decided after T4.
