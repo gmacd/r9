@@ -17,9 +17,13 @@
 # What is typed in a window made by Zerox is in the other too, Putall saves it once for both, and after
 # Dump, which saves no file, and Exit, `acme -l` shows both windows with the text that wasn't saved.
 # A text that isn't saved when the window is deleted or acme killed comes back with `acme -l` too.
+# Commands have the editor's files: a script makes a window by /mnt/acme/new, writes its tag and body,
+# has its events, does one itself and writes another back; two acmes have each their own, and a read
+# that waits for an event ends with an error when acme ends by Exit or a kill; and without the process
+# that takes the requests acme says so and goes on.
 # With KEEP_SHOT the last screenshot is kept in that file when the check fails.  With KEEP_RUN one of
 # the output of `grep -n` is, with KEEP_EDIT the one after the first Edit, and with KEEP_LOAD the one
-# after `acme -l`.  EDIT_LINES says how many
+# after `acme -l`, and with KEEP_LOST the one without the files.  EDIT_LINES says how many
 # lines the loop has, as "3000 24000", and has the times printed.
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,6 +45,39 @@ mkdir "$dir/files"
 seq -f "line %g of a file that is so long that its lines are many" 32000 >"$dir/files/big"
 head -n 3200 "$dir/files/big" >"$dir/files/middle"
 seq 20 | sed '12s/.*/ needle/; 14s/.*/word/; 17s/.*/word/; 19s/.*/word/' >"$dir/files/c"
+cat >"$dir/files/script" <<'end of script'
+# A window of its own, with a command in its tag that this script does, and all others done as ever.
+x=`{cat /mnt/acme/new/ctl}
+w=/mnt/acme/$x(1)
+echo name /tmp/t/made >$w/ctl
+echo -n Hello >$w/tag
+{ echo line 1; echo line 2; echo line 3 } >$w/body
+echo clean >$w/ctl
+fn next { e=`{sed -n '/^M[xXlL]/{p;q;}'} }
+{
+	echo $x(1) >/tmp/id
+	next
+	while(! ~ $#e 0) {
+		if(~ $e(5) Hello) {
+			echo 2 >$w/addr
+			echo two >$w/data
+			echo again >/dev/cons
+			echo clean >$w/ctl
+			cat /dev/index >/tmp/index
+			cat $w/body >/tmp/seen
+		}
+		if not echo $e(1) $e(2) >$w/event
+		next
+	}
+	echo over >/tmp/over
+} <$w/event
+end of script
+cat >"$dir/files/left" <<'end of script'
+# Wait for an event that never comes, in a note group that acme doesn't know.
+rfork s
+cat /dev/new/event
+echo over >$1
+end of script
 cargo xtask mkfs "$dir/disk" 32M "$dir/files" >/dev/null 2>&1 || { echo "acme-check: no image"; exit 1; }
 args=$(cargo xtask qemu-args --arch aarch64 --machine virt --no-windows --disk "$dir/disk") || exit 1
 set -- $args
@@ -624,5 +661,63 @@ for name in a b; do
     shell "kill acme | rc; echo $name^' was killed'" "$name was killed"
     until_shell gone "a kill leaves a process"
 done
+
+# A script makes a window, has its events, does what the word Hello in its tag is for, and writes all
+# others back, which are done then.  What it says to /dev/cons is in +Errors.
+start a
+command "$clean" "rc /n/disk/script" first
+wait_for "the script makes no window" has_pixels 1000,84,$tag 800,400,$body
+until_shell "{ls /tmp/id >/dev/null >[2]/dev/null}" "the script reads no events"
+# Sweep button 2 over the word $2 in the tag of the second column that says $1.
+sweep_right() {
+    go $((528 + 10 * ${#1} + 2)) 84
+    echo "mouse_button $middle" >&3
+    go $((528 + 10 * (${#1} + ${#2}) + 3)) 84
+    echo "mouse_button 0" >&3
+}
+sweep_right "/tmp/t/made Del Snarf Undo | Look " Hello
+wait_for "an event does nothing" has_output
+until_shell "{grep '^two\$' /tmp/seen >/dev/null >[2]/dev/null}" "the script changes nothing"
+shell "grep '/tmp/t/made .*Hello' /tmp/index >/dev/null && grep '/tmp/t/.Errors' /tmp/index >/dev/null && echo index^' has both'" \
+    "index has both"
+sweep_right "/tmp/t/made " Del
+until_shell "has /tmp/over over" "an event that is written back is not done"
+shell "kill acme | rc; echo script^' was killed'" "script was killed"
+until_shell gone "a kill leaves a process"
+
+# Each of two has its own files.  When one ends, by Exit or a kill, what waits for an event there gets an
+# error, whatever group it is in, and the other goes on.
+shell "echo two >b; rm -f /tmp/left*; echo b^' is there'" "b is there"
+start a
+command "$clean" "rc /n/disk/left /tmp/left1" first
+until_shell "{runs '/bin/cat /dev/new/event'}" "cat doesn't wait"
+shell "for(w in /mnt/[0-9]*) echo hide >\$w/wctl; echo a^' is hidden'" "a is hidden"
+wait_for "the window is still there" has_pixels 500,400,304050
+start b
+command "/tmp/t/b Del Snarf | Look " "cat /dev/index >/tmp/two" first
+until_shell "{grep /tmp/t/b /tmp/two >/dev/null >[2]/dev/null}" "the second has no files"
+shell "! grep /tmp/t/a /tmp/two >/dev/null && ! ls /tmp/left1 >[2]/dev/null && echo apart^' they are'" "apart they are"
+command "/tmp/t/b Del Snarf | Look " "rc /n/disk/left /tmp/left2"
+until_shell "{~ \`{{for(i in /proc/*/args) {cat \$i; echo}} >[2]/dev/null | grep '^/bin/cat /dev/new/event' | wc -l} 2}" \
+    "cat doesn't wait in both"
+run "Newcol Kill Exit" 30 Exit
+until_shell "has /tmp/left2 over" "Exit leaves a read that waits"
+wait_for "the window is still there" has_pixels 500,400,304050
+shell "! ls /tmp/left1 >[2]/dev/null && echo other^' waits'" "other waits"
+shell "kill acme | rc; echo first^' was killed'" "first was killed"
+until_shell "has /tmp/left1 over" "a kill leaves a read that waits"
+until_shell "{gone && ! runs '/bin/cat'}" "a kill leaves a process"
+
+# Without the process that takes requests acme says so, and runs commands all the same.
+start a
+shell "x=\`{ps | grep acme}; kill -x \$x(7); echo reader^' was killed'" "reader was killed"
+sleep 1
+go 200 600
+wait_for "nothing is said of the files" has_pixels 1000,84,$tag 800,400,$body
+command "$clean" "echo so >/tmp/so" first
+until_shell "has /tmp/so so" "a command needs the files"
+[ -n "${KEEP_LOST:-}" ] && cp "$dir/shot.ppm" "$KEEP_LOST"
+shell "kill acme | rc; echo last^' was killed'" "last was killed"
+until_shell gone "a kill leaves a process"
 grep -qi panic "$dir/log" && fail "panic"
 echo "acme-check: ok"

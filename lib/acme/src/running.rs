@@ -709,7 +709,9 @@ fn only_so_many_run_at_once() {
 #[test]
 fn commands_have_only_so_many_pipes() {
     let mut user = User::new("");
-    let ids = [(); 4].map(|()| user.run("|a").id);
+    let ids = [(); 3].map(|()| user.run("|a").id);
+    user.run("b");
+    user.run("b");
     user.sweep(Tag(user.window), "|b", false);
     user.sweep(Tag(user.window), ">b", false);
     assert!(user.started().is_none());

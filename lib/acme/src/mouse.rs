@@ -35,6 +35,9 @@
 //!
 //! A turn of the wheel scrolls the body in the window under the mouse by three rows.
 //!
+//! In a window whose events a program reads, that gets to know what 2 and 3 pointed at, and nothing
+//! is run or looked for: [`events`](crate::events).
+//!
 //! For a mouse with one button, Ctrl held when button 1 is pressed makes that button 2, and Alt
 //! makes it button 3.
 //!
@@ -393,6 +396,15 @@ impl Editor {
             Some(at) => pane.text().name_at(at),
             None => swept,
         };
+        if text.window().is_some_and(|id| self.is_watched(id)) {
+            let is_run = button == Button::Middle;
+            if range.is_empty() && is_run {
+                return Ok(None);
+            }
+            let argument = if has_argument { self.argument()? } else { None };
+            let wanted = self.piece(text, range)?;
+            return Ok(Some(Task::Tell { is_run, wanted, click, argument }));
+        }
         if button == Button::Right {
             return Ok(Some(Task::Look { wanted: self.piece(text, range)?, click }));
         }

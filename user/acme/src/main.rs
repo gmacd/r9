@@ -14,12 +14,12 @@
 //!
 //! [`acme::Editor`] says what is on the screen and what the mouse and the keys do, and
 //! [`acme::Session`] what the commands do with files.  This program has the system calls:
-//! [`processes`] says which processes there are, and what brings the input together, and
-//! [`programs`] how commands are run.
+//! [`processes`] says which processes there are, and what brings the input together,
+//! [`programs`] how commands are run, and [`files`] how they get at the editor's own files.
 //!
 //! All messages that wait are taken before one picture is drawn, and nothing is shown when nothing
-//! has changed.  Then comes what commands have printed, for a moment only, so that one that prints
-//! without end holds nothing up.
+//! has changed.  Then comes what commands have printed and asked for, for a moment only, so that
+//! one that prints without end holds nothing up.
 //!
 //! Files are read and written by the process that has the editor, so nothing is drawn meanwhile,
 //! and a word at the end of the first row says so where it may take long.  What is typed then is
@@ -35,6 +35,7 @@
 extern crate alloc;
 
 mod disk;
+mod files;
 mod processes;
 mod programs;
 
@@ -155,9 +156,12 @@ fn serve(
         }
         programs.carry_out(session);
         programs.look(session);
+        programs.answer(session);
         let end = libr9::nsec() + MOMENT;
         while programs.is_waiting() {
-            programs.hear(session)?;
+            if programs.hear(session, disk)? {
+                return Ok(());
+            }
             if input.is_waiting()? || libr9::nsec() >= end {
                 break;
             }

@@ -8,6 +8,7 @@
 //! - One runs the commands, as [`programs`](crate::programs) says.  It gets to know the end of the
 //!   first, in whatever way that comes, and then ends the others, which may be waiting for input
 //!   that keeps the window there.
+//! - One takes the requests for the editor's files, as [`files`](crate::files) says.
 //!
 //! They are a note group of their own, so that a ^C elsewhere is not for them, nor what ends a
 //! command.  When the window is deleted, the reads of the two fail, they say so, and all end.  If
@@ -31,8 +32,8 @@
 //! - A full pipe can't hang: the readers wait only for the first process to read, and that never
 //!   waits for them, as it writes one byte for each move, and the pipe can't hold so many moves
 //!   as it has room for bytes in the other direction.
-//! - What commands print has a pipe of its own, so that keys and the mouse never wait behind it.
-//!   Here comes one byte for each piece of it.
+//! - What commands print, and what they ask of the editor's files, has a pipe of its own, so that
+//!   keys and the mouse never wait behind it.  Here comes one byte for each piece of it.
 //! - The first process finds out by a stat how many bytes wait, and takes them all before it
 //!   draws.
 //!
@@ -67,7 +68,7 @@ const NFD: u64 = 64;
 pub const DETACHED: u64 = libr9::RFPROC | libr9::RFFDG | libr9::RFNOWAIT;
 
 /// And one that needs no files, with a name space without mounts and an empty environment.
-const BARE: u64 = DETACHED | libr9::RFCNAMEG | libr9::RFCENVG;
+pub const BARE: u64 = DETACHED | libr9::RFCNAMEG | libr9::RFCENVG;
 
 /// The milliseconds after which a move that is held back is looked at again.
 const SOON: u64 = 10;

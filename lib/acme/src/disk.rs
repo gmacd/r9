@@ -3,6 +3,7 @@
 mod dumped;
 mod edited;
 mod looked;
+mod served;
 mod shared;
 
 extern crate std;

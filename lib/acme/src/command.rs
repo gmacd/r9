@@ -22,6 +22,12 @@ use alloc::vec::Vec;
 use crate::editor::{Editor, Error, Piece, Side, Task, TextId};
 use crate::pane::Run;
 
+/// The names of the commands that are done here.
+pub(crate) const OWN: [&[u8]; 11] = [
+    b"Cut", b"Paste", b"Snarf", b"Undo", b"Redo", b"New", b"Newcol", b"Delcol", b"Sort", b"Del",
+    b"Delete",
+];
+
 impl Editor {
     /// Run `command`, or have the program do so.
     pub(crate) fn run(

@@ -310,6 +310,8 @@ struct Seeker<'a> {
     text: &'a mut Text,
     dot: Place,
     mark: Option<Range<usize>>,
+    /// The part of the text that a match is to be in.
+    limit: Range<usize>,
     patterns: &'a mut Patterns,
     /// The work that may still be done.
     work: &'a mut u64,
@@ -331,6 +333,21 @@ impl Text {
         self.find_address_within(address, dot, mark, patterns, &mut work)
     }
 
+    /// Do as [`find_address`](Text::find_address) without a mark, but have every match of an
+    /// expression be in `limit`, and the search go round at the ends of that.  Lines and characters
+    /// are those of all of the text.  From right to left `^` also matches at the start of `limit`.
+    pub fn find_address_in(
+        &mut self,
+        address: &Address,
+        dot: Range<usize>,
+        limit: Range<usize>,
+        patterns: &mut Patterns,
+    ) -> Result<Range<usize>, AddressError> {
+        let mut work = WORK.saturating_add(PASSES.saturating_mul(self.len() as u64));
+        let (dot, limit) = (Place::found(self.whole(dot)), self.whole(limit));
+        Seeker { text: self, dot, mark: None, limit, patterns, work: &mut work }.find(address)
+    }
+
     /// Do as [`find_address`](Text::find_address), but with `work` for the limit, and take from that
     /// what was done.
     pub fn find_address_within(
@@ -343,7 +360,8 @@ impl Text {
     ) -> Result<Range<usize>, AddressError> {
         let dot = Place::found(self.whole(dot));
         let mark = mark.map(|mark| self.whole(mark));
-        Seeker { text: self, dot, mark, patterns, work }.find(address)
+        let limit = 0..self.len();
+        Seeker { text: self, dot, mark, limit, patterns, work }.find(address)
     }
 }
 
@@ -484,17 +502,19 @@ impl Seeker<'_> {
         is_found: bool,
     ) -> Result<Range<usize>, AddressError> {
         let regexp = self.patterns.forward(pattern)?;
+        let Range { start, end } = self.limit;
+        let from = from.clamp(start, end);
         let next = self.text.next(from);
         let text = self.text.bytes(0..self.text.len());
         let mut find = |from| {
-            let found = regexp.find_within(text, from, self.work)?;
+            let found = regexp.find_in(text, from..end, self.work)?;
             Ok::<_, AddressError>(found.map(|found| found.range()))
         };
         let mut found = find(from)?;
         if is_found && found == Some(from..from) {
             found = if next > from { find(next)? } else { None };
         }
-        let found = if found.is_some() { found } else { find(0)? };
+        let found = if found.is_some() { found } else { find(start)? };
         found.ok_or(AddressError::NoMatch)
     }
 
@@ -506,17 +526,20 @@ impl Seeker<'_> {
         is_found: bool,
     ) -> Result<Range<usize>, AddressError> {
         let regexp = self.patterns.backward(pattern)?;
+        let Range { start, end } = self.limit;
+        let to = to.clamp(start, end);
         let previous = self.text.previous(to);
-        let text = self.text.bytes(0..self.text.len());
-        let mut find = |to| {
-            let found = regexp.find_within(text, to, self.work)?;
-            Ok::<_, AddressError>(found.map(|found| found.range()))
+        let text = self.text.bytes(start..self.text.len());
+        let mut find = |to: usize| {
+            let found = regexp.find_within(text, to - start, self.work)?;
+            let moved = |found: Range<usize>| found.start + start..found.end + start;
+            Ok::<_, AddressError>(found.map(|found| moved(found.range())))
         };
         let mut found = find(to)?;
         if is_found && found == Some(to..to) {
-            found = if previous < to { find(previous)? } else { None };
+            found = if start <= previous && previous < to { find(previous)? } else { None };
         }
-        let found = if found.is_some() { found } else { find(text.len())? };
+        let found = if found.is_some() { found } else { find(end)? };
         found.ok_or(AddressError::NoMatch)
     }
 }

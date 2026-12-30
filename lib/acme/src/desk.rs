@@ -44,6 +44,15 @@ pub struct Window {
     pub tag: Sheet,
     pub area: Rect,
     is_marked: bool,
+    /// Whether `Undo`, `Redo` and `Put` are in the tag when they would do something, if a program
+    /// said that.  Otherwise they are for a text that is to be saved.
+    pub has_menu: Option<bool>,
+    /// When it was used last, in uses of any window.
+    pub used: u64,
+    /// The command that makes the window again, instead of what is in it, after a `Load`, and the
+    /// directory for that.
+    pub remake: Vec<u8>,
+    pub remake_dir: Vec<u8>,
 }
 
 pub struct Column {
@@ -102,7 +111,16 @@ impl Window {
     pub fn new(id: WindowId, text: Vec<u8>, fixed: usize) -> Result<Window, NoMemory> {
         let mut tag = new_tag(text)?;
         tag.pane_mut().set_fixed(fixed);
-        Ok(Window { id, tag, area: Rect::default(), is_marked: false })
+        Ok(Window {
+            id,
+            tag,
+            area: Rect::default(),
+            is_marked: false,
+            has_menu: None,
+            used: 0,
+            remake: Vec::new(),
+            remake_dir: Vec::new(),
+        })
     }
 
     /// Give the window another name.
@@ -587,7 +605,8 @@ impl Desk {
             let end = tag::name_end(&window.tag);
             body.is_kept = body.is_kept || tag::is_kept(window.tag.text_mut().bytes(0..end));
             let file = body.is_kept.then_some(body.file());
-            tag::repair(&mut window.tag, body.sheet.text(), file)
+            let has_menu = window.has_menu.unwrap_or(body.is_kept);
+            tag::repair(&mut window.tag, body.sheet.text(), file, has_menu)
         });
         repaired.fold(shared, Result::and)
     }
