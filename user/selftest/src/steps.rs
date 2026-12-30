@@ -103,7 +103,7 @@ fn check_a_program() {
     let commands = "break main\ncont\nstep\nstack\ndelete main\nbreak\ncont\nregs\n";
     let ran = db(&["/boot/bin/test", "a", "=", "a"], commands);
     let started = ["hang: _start+0x0", "break main+0x0", "breakpoint: main+0x0"];
-    let stepped = ["step: main+0x4", "    main+0x4", "    _start+* perhaps", "* ended"];
+    let stepped = ["step: main+0x4", "    main+0x4", "    _start+*", "* ended"];
     expect_lines(&ran, &[&started[..], &stepped].concat());
     let ran = db(&["/boot/bin/test", "a", "=", "b"], "cont\n");
     expect_lines(&ran, &["hang: _start+0x0", "* ended: false"]);

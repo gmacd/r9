@@ -20,7 +20,7 @@ and stops it before its first instruction.
 Then it reads commands from the standard input, one in a line:
 .TP
 .B stack
-Print a line for each function that the program is in, the newest first.
+Print a line for each function that the program is in, the newest first, with the file and the line of its call.
 .TP
 .B regs
 Print the registers.

@@ -92,6 +92,7 @@ const CASES: [Case; 7] = [
             "stack:",
             "    aarch64::swtch::swtch+0x0",
             "    port::proc::",
+            " aarch64/src/main.rs:",
         ],
         resets: true,
     },

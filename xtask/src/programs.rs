@@ -1,14 +1,15 @@
 //! Makes the user programs that r9 carries from those that cargo built, which keep their symbols
 //! for a debugger on the host.
 
+use crate::lines::Call;
 use crate::names::Function;
-use crate::{Result, frames, llvm_tool, names, output_text, records};
+use crate::{Result, frames, lines, llvm_tool, names, output_text, records, workspace};
 use debug::names::SECTION;
 use std::{ffi::OsString, fs, num::NonZero, path::Path, process::Command, thread};
 
 /// Make the programs `names` of the directory `built` into what the boot archive and the card
 /// hold, and return them in that order: each is checked for its frame records, stripped, and given
-/// a table of its functions' names.  They are left in `out/bin` too, and the tables in `out/names`.
+/// a table of its functions' names and its calls' lines.  They are left in `out/bin` too, and the tables in `out/names`.
 pub fn ship(built: &Path, names: &[String], out: &Path, verbose: bool) -> Result<Vec<Vec<u8>>> {
     let (bin, tables) = (out.join("bin"), out.join("names"));
     fs::create_dir_all(&bin)?;
@@ -35,39 +36,52 @@ pub fn ship(built: &Path, names: &[String], out: &Path, verbose: bool) -> Result
 /// and return its bytes.  No segment holds the table, so the kernel doesn't load it.
 fn ship_one(built: &Path, out: &Path, table: &Path, verbose: bool) -> Result<Vec<u8>> {
     records::check(&frames::disassembly(built, verbose)?, &[])?;
-    let functions = names::functions(built, verbose)?;
-    fs::write(table, names::table(&functions)?)?;
+    let (functions, calls) = write_table(built, table, verbose)?;
     let mut section = OsString::from(format!("{SECTION}="));
     section.push(table);
     let mut cmd = Command::new(llvm_tool("OBJCOPY", "llvm-objcopy"));
     cmd.arg("--strip-all").arg("--add-section").arg(section).arg(built).arg(out);
-    finish(&mut cmd, out, &functions, verbose)
+    finish(&mut cmd, out, &functions, &calls, verbose)
 }
 
 /// Make the kernel `built` into `out`, with the names of its functions in the room that it has for
 /// them, and the table in the file `table` on the way.  A table that is too long is an error.
 pub fn name_kernel(built: &Path, out: &Path, table: &Path, verbose: bool) -> Result<()> {
-    let functions = names::functions(built, verbose)?;
-    fs::write(table, names::table(&functions)?)?;
+    let (functions, calls) = write_table(built, table, verbose)?;
     let mut section = OsString::from(format!("{SECTION}="));
     section.push(table);
     let mut cmd = Command::new(llvm_tool("OBJCOPY", "llvm-objcopy"));
     cmd.arg("--update-section").arg(section).arg(built).arg(out);
-    finish(&mut cmd, out, &functions, verbose).map(|_| ())
+    finish(&mut cmd, out, &functions, &calls, verbose).map(|_| ())
 }
 
-/// Have `cmd` make the program `out`, and return its bytes if its table has `functions`.
-fn finish(cmd: &mut Command, out: &Path, functions: &[Function], verbose: bool) -> Result<Vec<u8>> {
+/// Write the table of the program `built` into the file `table`, and return what it has.
+fn write_table(built: &Path, table: &Path, verbose: bool) -> Result<(Vec<Function>, Vec<Call>)> {
+    let functions = names::functions(built, verbose)?;
+    let calls = lines::calls(&fs::read(built)?, &workspace())?;
+    fs::write(table, names::table(&functions, &calls)?)?;
+    Ok((functions, calls))
+}
+
+/// Have `cmd` make the program `out`, and return its bytes if its table has `functions`
+/// and `calls`.
+fn finish(
+    cmd: &mut Command,
+    out: &Path,
+    functions: &[Function],
+    calls: &[Call],
+    verbose: bool,
+) -> Result<Vec<u8>> {
     output_text(cmd, verbose)?;
     let program = fs::read(out)?;
-    names::check(&program, functions)?;
+    names::check(&program, functions, calls)?;
     Ok(program)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{USER_TARGET, testdir::TestDir, workspace};
+    use crate::{USER_TARGET, testdir::TestDir};
     use debug::{Code, Error, Names, names_range};
     use std::ops::Range;
 
@@ -211,7 +225,7 @@ mod tests {
         compile(dir.path(), "made", "yes");
         let made = dir.path().join("made");
         let functions = names::functions(&made, false).unwrap();
-        let said = finish(&mut Command::new("true"), &made, &functions, false).unwrap_err();
+        let said = finish(&mut Command::new("true"), &made, &functions, &[], false).unwrap_err();
         assert_eq!(said.to_string(), Error::NoNames.as_str());
     }
 
