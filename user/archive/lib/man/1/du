@@ -1,0 +1,51 @@
+.TH DU 1
+.SH NAME
+du \- how much space files take
+.SH SYNOPSIS
+.B du
+[
+.B -aefhnqstu
+] [
+.BI -b " size"
+] [
+.BI -p " prefix"
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Du
+prints how many Kbytes are in each file named and in each directory in it.
+Without a name it is the current directory.
+.TP
+.B -a
+Print a line for each file too.
+.TP
+.B -s
+Print only the files named.
+.TP
+.B -b
+Round up to blocks of this size, and not to 1024 bytes.
+.TP
+.B -n
+Print the exact bytes of each file,
+.B -t
+when it was changed,
+.B -u
+when it was read, or
+.B -q
+the number of its qid.
+.TP
+.B -h
+Print small numbers with a prefix, such as
+.LR 1.5M .
+.TP
+.B -p
+Print numbers with this prefix.
+.TP
+.B -e
+Print fractions.
+.TP
+.B -f
+Don't report what can't be read.
+.SH SEE ALSO
+.IR ls (1)

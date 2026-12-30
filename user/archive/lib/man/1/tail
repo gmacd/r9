@@ -1,0 +1,47 @@
+.TH TAIL 1
+.SH NAME
+tail \- print the end of a file
+.SH SYNOPSIS
+.B tail
+[
+.BI +- "number\fR[\fPlbc\fR][\fPrf\fR]\fP"
+] [
+.I file
+]
+.PP
+.B tail
+[
+.B -fr
+] [
+.BI -n " lines"
+] [
+.BI -c " bytes"
+] [
+.I file
+]
+.SH DESCRIPTION
+.I Tail
+prints the last 10 lines of the file, or of its standard input, or as many as the number says.
+After
+.L +
+the number is where to start, counted from the beginning.
+It is in lines, or with
+.B b
+in blocks of 1024 bytes and with
+.B c
+in bytes.
+.TP
+.B -f
+Go on, and print what is added to the file.
+.TP
+.B -r
+Print the last line first; without a number, all lines.
+.SH EXAMPLES
+.TP
+.L "tail -f log"
+.TP
+.L "tail +2 table"
+All but the first line.
+.SH SEE ALSO
+.IR cat (1),
+.IR sed (1)

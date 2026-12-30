@@ -1,0 +1,57 @@
+.TH JOIN 1
+.SH NAME
+join \- put together the lines of two files that have a field in common
+.SH SYNOPSIS
+.B join
+[
+.BI -a " n"
+] [
+.BI -v " n"
+] [
+.BI -e " s"
+] [
+.BI -1 " m"
+] [
+.BI -2 " m"
+] [
+.BI -o " list"
+] [
+.BI -t " c"
+]
+.I file1 file2
+.SH DESCRIPTION
+.I Join
+prints a line for each pair of lines, one of each file, with the same join field: that field, then
+the others of the first and of the second.
+Both files are in the order of that field, as
+.IR sort (1)
+puts them, and one of them can be
+.LR - ,
+the standard input.
+.TP
+.BI -1 " m"
+The join field of the first file is the one with this number, and not the first.
+.TP
+.BI -2 " m"
+The same for the second file.
+.TP
+.BI -a " n"
+Print the lines of file 1 or 2 that have no pair too.
+.TP
+.BI -v " n"
+Print only those.
+.TP
+.BI -o " list"
+Print these fields, as in
+.LR 0,1.2,2.3 :
+the join field, the second of file 1 and the third of file 2.
+.TP
+.BI -e " s"
+Print this for an empty field.
+.TP
+.BI -t " c"
+This character is between fields, and not white space.
+.SH SEE ALSO
+.IR sort (1),
+.IR comm (1),
+.IR awk (1)

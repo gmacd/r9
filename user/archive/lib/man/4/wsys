@@ -1,0 +1,84 @@
+.TH WSYS 4
+.SH NAME
+wsys \- the window system
+.SH SYNOPSIS
+.B wsys
+[
+.BI -i " program"
+]
+.SH DESCRIPTION
+.I Wsys
+takes the screen, the keyboard and the mouse, and gives each window its own.
+.IR Window (1)
+makes one.
+With
+.B -i
+a program of
+.B /bin
+makes the first ones, and nothing is done if
+.I wsys
+runs already.
+.SS Mouse
+A click in a window makes it the current one, which has the keyboard.
+.PP
+The left button moves a window by its title, and changes its size at an edge or a corner.
+Two clicks on the title have it fill the screen, or go back.
+In the text of a window it selects, and in the bar at the left it scrolls, as the wheel does.
+.PP
+The middle button has a menu for the text: to cut, snarf, paste and send it.
+.PP
+The right one has a menu for windows: to make, delete, resize, move and hide them.
+Hidden ones are in it by their titles.
+In a window whose program reads the mouse, these two are the program's.
+.SS Files
+.L "mount /srv/wsys /mnt"
+gives a directory for each window, called by its number, and these files:
+.TF /mnt/n/label
+.TP
+.B /mnt/n/label
+the title, which can be changed
+.TP
+.B /mnt/n/text
+all the text of the window
+.TP
+.B /mnt/n/wctl
+takes
+.IR "move x y" ,
+.IR "resize x y width height" ,
+.BR top ,
+.BR bottom ,
+.BR current ,
+.BR hide ,
+.BR unhide ,
+.BR delete ,
+and for the text
+.BR cut ,
+.BR snarf ,
+.BR paste ,
+.BR send ,
+.B scroll
+.TP
+.B /mnt/sweep
+gives the
+.I "x y width height"
+that is drawn with the right button
+.TP
+.B /mnt/pick
+gives the number of the window that is clicked with it
+.TP
+.B /mnt/drag
+gives that of the window that is moved with it
+.TP
+.B /mnt/hidden
+has a line for each hidden window, with its number and title
+.PD
+.PP
+A program in a window finds its own in
+.BR /dev ,
+with
+.B /dev/snarf
+for the text that was cut.
+.SH SEE ALSO
+.IR window (1),
+.IR menu (1),
+.IR acme (1)

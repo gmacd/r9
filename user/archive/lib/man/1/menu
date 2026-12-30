@@ -1,0 +1,37 @@
+.TH MENU 1
+.SH NAME
+menu, textmenu, winmenu \- let the mouse choose
+.SH SYNOPSIS
+.B menu
+[
+.B -t
+]
+.I item ...
+.SH DESCRIPTION
+.I Menu
+shows the items in a window at the mouse, one below the other, and prints the one that a button is
+let go on.
+It prints nothing if that is beside them.
+.IR Wsys (4)
+must be running.
+.PP
+With
+.B -t
+it prints on descriptor 2 at which times, in milliseconds since the machine started, the button
+was pressed, and the program was started, had its window and had the items on the screen.
+.PP
+.I Textmenu
+and
+.I winmenu
+are the scripts that the window system runs for the middle and the right button.
+A script with one of these names in
+.B $home/bin/rc
+takes its place.
+.SH EXAMPLES
+.TP
+.L "echo `{menu yes no}"
+.SH SEE ALSO
+.IR window (1),
+.IR wsys (4)
+.SH BUGS
+What doesn't fit on the screen is left out, and descriptor 2 is told how many items that is.

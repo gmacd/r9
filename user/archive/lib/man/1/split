@@ -1,0 +1,49 @@
+.TH SPLIT 1
+.SH NAME
+split \- write a file in pieces
+.SH SYNOPSIS
+.B split
+[
+.BI -n " lines"
+] [
+.BI -e " expression"
+] [
+.BI -f " stem"
+] [
+.BI -s " suffix"
+] [
+.B -xi
+] [
+.I file
+]
+.SH DESCRIPTION
+.I Split
+writes the file, or its standard input, to files of 1000 lines called
+.BR xaa ,
+.B xab
+and so on.
+.TP
+.BI -n " lines"
+Have so many lines in each.
+.TP
+.BI -e " expression"
+Start a piece at each line that matches.
+It is called what the first parentheses of the expression match, if there are any, with the suffix.
+.TP
+.BI -f " stem"
+Begin the names with this, and not with
+.BR x .
+.TP
+.BI -s " suffix"
+End those of
+.B -e
+with this.
+.TP
+.B -x
+Leave out the lines that match.
+.TP
+.B -i
+Upper and lower case match each other, and names are in lower case.
+.SH SEE ALSO
+.IR sed (1),
+.IR regexp (6)

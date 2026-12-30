@@ -1,0 +1,136 @@
+.TH SED 1
+.SH NAME
+sed \- edit lines as they go by
+.SH SYNOPSIS
+.B sed
+[
+.B -gn
+] [
+.BI -e " script"
+] [
+.BI -f " file"
+] [
+.I script
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Sed
+does the commands of the
+.I script
+on each line of the files, or of its standard input, and prints what becomes of it.
+.TP
+.B -n
+Print only what commands print.
+.TP
+.B -g
+Every
+.B s
+replaces all matches.
+.PP
+A command is
+.IR "lines function argument" ,
+one on a line or with
+.L ;
+between them.
+The lines are a number,
+.L $
+for the last line,
+.L /re/
+for all that match, or two of these with a comma for all from one to the other.
+A
+.L !
+after them is for all other lines.
+.TF "y/abc/xyz/"
+.TP
+.BI s/ re / text /
+replace the first match;
+.B g
+at the end is for all,
+.B p
+prints the line, and
+.BI w " file"
+writes it.
+In the text
+.L &
+is what matched, and
+.L \e1
+what the first parentheses did
+.TP
+.B y/abc/xyz/
+replace characters
+.TP
+.B p
+print the line;
+.B P
+prints it up to a newline in it
+.TP
+.B d
+delete it;
+.B D
+deletes it up to a newline in it
+.TP
+.B n
+go on to the next line;
+.B N
+adds that to this one
+.TP
+.BI a\e
+.TP
+.BI i\e
+.TP
+.BI c\e
+print the lines that follow, after the line, before it or in its place
+.TP
+.BI r " file"
+print the file after the line
+.TP
+.BI w " file"
+write the line to the file
+.TP
+.B h
+keep the line aside;
+.B H
+adds it to what is there
+.TP
+.B g
+bring back what was kept;
+.B G
+adds it to the line
+.TP
+.B x
+exchange both
+.TP
+.BI : " label"
+a place in the script
+.TP
+.BI b " label"
+go on there, or at the end
+.TP
+.BI t " label"
+do so if something was replaced
+.TP
+.B =
+print the line's number
+.TP
+.B q
+print the line and end
+.TP
+.B {
+commands up to
+.B }
+are for these lines
+.PD
+.SH EXAMPLES
+.TP
+.L "sed 10q file"
+The first ten lines.
+.TP
+.L "sed -n '/^BEGIN/,/^END/p' file"
+.TP
+.L "sed 's/(.*), (.*)/\e2 \e1/' names"
+.SH SEE ALSO
+.IR ed (1),
+.IR grep (1),
+.IR awk (1),
+.IR regexp (6)

@@ -1,0 +1,41 @@
+.TH CP 1
+.SH NAME
+cp, mv \- copy and move files
+.SH SYNOPSIS
+.B cp
+[
+.B -x
+]
+.I file ... target
+.PP
+.B mv
+.I file ... target
+.SH DESCRIPTION
+The
+.I target
+is a directory, which gets the files under their own names, or else a file, for a single one.
+What is there with that name is replaced.
+A file that can't be copied or moved is reported, and the others are done.
+.PP
+.I Cp
+copies plain files.
+A new file has the permissions of the one it is copied from, and one that was there keeps its own.
+With
+.B -x
+that has those of the first too.
+.PP
+.I Mv
+within a directory only changes the name, also of a directory.
+To another one it copies a plain file and removes the first, and refuses a directory.
+.SH SEE ALSO
+.IR cat (1),
+.IR rm (1)
+.SH DIAGNOSTICS
+.L "cannot copy a file onto itself"
+is also said of two files that can't be told apart, because their server is mounted twice.
+If they are two, remove the target first.
+.SH BUGS
+.I Cp
+doesn't copy directories, and
+.B -x
+not the time of the last change.

@@ -1,0 +1,18 @@
+.TH TONE 1
+.SH NAME
+tone \- play a tone
+.SH SYNOPSIS
+.B tone
+[
+.I frequency
+[
+.I seconds
+] ]
+.SH DESCRIPTION
+.I Tone
+plays a tone of 440 Hz for one second, or of the frequency and for the time given.
+.SH EXAMPLES
+.TP
+.L "tone 880 0.2"
+.SH SEE ALSO
+.IR sleep (1)

@@ -1,0 +1,62 @@
+.TH XD 1
+.SH NAME
+xd \- print the bytes of a file
+.SH SYNOPSIS
+.B xd
+[
+.B -rsu
+] [
+.B -a{odx}
+] [
+.B -c
+|
+.B -R
+|
+.B -{1248bwlv}{odx}
+] ... [
+.I file ...
+]
+.SH DESCRIPTION
+.I Xd
+prints 16 bytes on a line after their place in the file, once for each format given.
+Without one it is as with
+.BR -4x .
+.TP
+.B -c
+As characters, or with
+.B -R
+as runes.
+.TP
+.B -1x
+As numbers of 1, 2, 4 or 8 bytes, or
+.BR b ,
+.BR w ,
+.B l
+and
+.BR v ,
+in octal with
+.BR o ,
+decimal with
+.B d
+or hexadecimal with
+.BR x .
+.TP
+.B -ax
+Print the places in this form.
+.TP
+.B -r
+Print a
+.L *
+for lines that repeat the one before.
+.TP
+.B -s
+Turn the bytes round in each group of 4.
+.TP
+.B -u
+Write each line at once.
+.SH EXAMPLES
+.TP
+.L "xd -c -1x file"
+.SH SEE ALSO
+.IR strings (1),
+.IR dd (1)

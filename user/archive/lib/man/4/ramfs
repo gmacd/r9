@@ -1,0 +1,29 @@
+.TH RAMFS 4
+.SH NAME
+ramfs \- files in memory
+.SH SYNOPSIS
+.B ramfs
+[
+.BI -m " megabytes"
+] [
+.BI -s " name"
+] [
+.I directory
+]
+.SH DESCRIPTION
+.I Ramfs
+serves files that are kept in memory, none at first, and mounts them on the directory, or on
+.BR /tmp .
+It ends when that is done, while a process goes on serving until nobody has the files mounted.
+Then they are gone.
+.TP
+.BI -m " megabytes"
+Let them take so much memory, and not 64.
+.TP
+.BI -s " name"
+Post the connection as that name in
+.B /srv
+and mount nothing.
+.SH SEE ALSO
+.IR bind (1),
+.IR diskfs (4)

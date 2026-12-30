@@ -1,0 +1,15 @@
+.TH PS 1
+.SH NAME
+ps \- list processes
+.SH SYNOPSIS
+.B ps
+.SH DESCRIPTION
+.I Ps
+prints a line for each process.
+It starts with the process's number and ends with what the process does or waits for, and the name
+of its program.
+.SH FILES
+.B /proc/*/status
+.SH SEE ALSO
+.IR kill (1),
+.IR time (1)

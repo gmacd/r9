@@ -1,0 +1,30 @@
+.TH CAL 1
+.SH NAME
+cal \- print a calendar
+.SH SYNOPSIS
+.B cal
+[
+.B -s
+.I 1..7
+] [
+.I month
+] [
+.I year
+]
+.SH DESCRIPTION
+.I Cal
+prints the calendar of a month, or of a year if a number above 12 is all that is given.
+Without operands it is this month.
+A month is a number, its name, or the first three letters of that.
+.TP
+.BI -s " day"
+The day that a week starts with, from 1 for Monday to 7 for Sunday, which it otherwise is.
+.SH EXAMPLES
+.TP
+.L "cal sep 1752"
+The month that lost eleven days.
+.SH SEE ALSO
+.IR date (1)
+.SH BUGS
+.L "cal 26"
+is not this century.

@@ -1,0 +1,53 @@
+.TH WINDOW 1
+.SH NAME
+window, winstart \- run a command in a window
+.SH SYNOPSIS
+.B window
+[
+.B -mw
+] [
+.B -r
+.I x y width height
+] [
+.BI -l " label"
+] [
+.I command
+[
+.I arg ...
+] ]
+.SH DESCRIPTION
+.I Window
+makes a window, runs the command in it, and ends.
+Without a command it is a shell.
+The window has a screen, a console, a keyboard and a mouse of its own in
+.BR /dev ,
+and closes when the command and all that it started have ended.
+.IR Wsys (4)
+must be running, and its page says what the mouse does.
+.TP
+.B -r
+Put the window there, in pixels.
+.TP
+.B -l
+Give it this title.
+.TP
+.B -w
+Wait for the command, and end with its status.
+.TP
+.B -m
+Make a window for a menu: without a border, at the mouse, above all others.
+.PP
+.I Winstart
+is a script that makes the first windows when the machine has started.
+One of this name in
+.B $home/bin/rc
+takes its place.
+.SH EXAMPLES
+.TP
+.L "window -r 40 60 900 600"
+.TP
+.L "window acme notes"
+.SH SEE ALSO
+.IR menu (1),
+.IR rc (1),
+.IR wsys (4)

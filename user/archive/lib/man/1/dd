@@ -1,0 +1,95 @@
+.TH DD 1
+.SH NAME
+dd \- copy and convert a file by blocks
+.SH SYNOPSIS
+.B dd
+[
+.BI - "option value"
+] ...
+.SH DESCRIPTION
+.I Dd
+copies its standard input to its standard output, and prints how many whole blocks and parts of
+blocks it read and wrote.
+A number can be followed by
+.B k
+for 1024,
+.B b
+for 512 or
+.B m
+for 1048576, and be a product, as in
+.LR 4x1k .
+.TF oseekb
+.TP
+.B if
+the file to read
+.TP
+.B of
+the file to write
+.TP
+.B bs
+the size of blocks, which is otherwise 512
+.TP
+.B ibs
+the size of blocks that are read
+.TP
+.B obs
+the size of blocks that are written
+.TP
+.B count
+the most blocks to copy
+.TP
+.B skip
+blocks to read and drop first
+.TP
+.B iseek
+blocks of the input to pass over
+.TP
+.B oseek
+blocks of the output to pass over
+.TP
+.B iseekb
+.TP
+.B oseekb
+the same in bytes
+.TP
+.B files
+how many times the input ends, for one that goes on after its end
+.TP
+.B trunc
+.B 0
+to keep what the output has behind the copy
+.TP
+.B quiet
+.B 1
+to print no counts
+.TP
+.B cbs
+the length of lines for
+.B block
+and
+.B unblock
+.TP
+.B conv
+one of these, or several with commas between them:
+.B block
+makes blocks of lines,
+.B unblock
+lines of blocks,
+.B lcase
+and
+.B ucase
+change letters,
+.B swab
+each two bytes,
+.B noerror
+goes on after an error and
+.B sync
+fills up short blocks
+.PD
+.SH EXAMPLES
+.TP
+.L "dd -if /dev/sd0/data -of start -count 1"
+The first sector of a disk.
+.SH SEE ALSO
+.IR cp (1),
+.IR xd (1)

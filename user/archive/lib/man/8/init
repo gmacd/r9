@@ -1,0 +1,69 @@
+.TH INIT 8
+.SH NAME
+init, halt \- start and stop the machine
+.SH SYNOPSIS
+.B halt
+.SH DESCRIPTION
+The kernel starts
+.IR init ,
+which makes the machine ready and then keeps a shell running on the console.
+It
+.TP
+-
+puts the programs in memory on
+.B /bin
+and starts
+.IR usbd (4)
+and a
+.IR ramfs (4)
+on
+.BR /tmp ;
+.TP
+-
+mounts the first disk with a file system on
+.BR /n/disk ,
+and repairs it first if the machine stopped in the middle of a change;
+.TP
+-
+adds the disk's
+.B bin
+and
+.B lib
+to
+.B /bin
+and
+.BR /lib ;
+.TP
+-
+makes the user's home
+.BR /n/disk/usr/none ,
+or
+.B /tmp
+if there is no disk that can be written.
+.PP
+The shell reads
+.B /rc/lib/profile
+and
+.BR $home/lib/profile ,
+and the first of them starts the windows.
+If shells keep ending at once, the next reads neither.
+.PP
+.I Halt
+is a function of the shell.
+It ends every process, and the servers of disks last, so that the machine can be switched off.
+.SH FILES
+.TP
+.B /boot
+the files that the machine started with, in memory
+.TP
+.B /rc/lib/profile
+.TP
+.B $home/lib/profile
+one's own commands for each login
+.SH SEE ALSO
+.IR rc (1),
+.IR diskfs (4),
+.IR wsys (4)
+.SH DIAGNOSTICS
+.I Init
+says so if there is no disk with the other programs, and then only those in memory are there.

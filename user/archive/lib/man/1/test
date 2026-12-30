@@ -1,0 +1,96 @@
+.TH TEST 1
+.SH NAME
+test \- find out about files, texts and numbers
+.SH SYNOPSIS
+.B test
+.I expression
+.SH DESCRIPTION
+.I Test
+ends with an empty status if the expression is true, and with
+.L false
+if it isn't.
+It is for the conditions of
+.IR rc (1).
+.TF "a -older time"
+.TP
+.BI -e " file"
+the file is there
+.TP
+.BI -f " file"
+and is no directory
+.TP
+.BI -d " file"
+and is a directory
+.TP
+.BI -s " file"
+and isn't empty
+.TP
+.BI -r " file"
+can be read;
+.B -w
+and
+.B -x
+for written and executed
+.TP
+.BI -A " file"
+is only added to;
+.B -L
+for used by one at a time, and
+.B -T
+for not kept
+.TP
+.BI -t " fd"
+the descriptor, or 1, is the console
+.TP
+.IB a " -nt " b
+file
+.I a
+was changed after
+.IR b ;
+.B -ot
+for before
+.TP
+.IB a " -older " time
+it was changed before that many seconds, or before a time such as
+.L 1d12h
+ago
+.TP
+.BI -n " text"
+the text isn't empty;
+.B -z
+that it is
+.TP
+.IB a " = " b
+the texts are the same;
+.B !=
+that they aren't
+.TP
+.IB a " -eq " b
+the numbers are equal; also
+.BR -ne ,
+.BR -lt ,
+.BR -le ,
+.BR -gt ,
+.BR -ge .
+.BI -l " text"
+is the length of the text as a number
+.TP
+.BI ! " e"
+it isn't true
+.TP
+.IB e " -a " f
+both are;
+.B -o
+one of them
+.TP
+.BI ( " e " )
+to put them together, in quotes for the shell
+.PD
+.SH EXAMPLES
+.TP
+.L "if(test -d /n/disk/usr) cd /n/disk/usr"
+.SH SEE ALSO
+.IR rc (1),
+.IR ls (1)
+.SH BUGS
+What can be done with a file is what everybody can do with it.

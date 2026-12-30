@@ -14,6 +14,7 @@ pub fn check() {
     check_chmod();
     check_diff();
     check_awk();
+    check_man();
 }
 
 /// Expect the program `name`, run on `args` and `input`, to print `output` and nothing else.
@@ -380,4 +381,30 @@ fn check_awk() {
     capture("/boot/bin/rc", &["-c", script], b"").expect_ok(expected);
     leave("/tmp/awk");
     libr9::println!("awk: ok");
+}
+
+/// `man` of a page in a file, of pages by their names and by a name in them, and of none.
+fn check_man() {
+    enter("/tmp/man");
+    let page = b".TH PAGE 1\n.SH NAME\npage \\- one page\n.SH FILES\n.TP\n.B x\nhas\n.BR y (2)\n";
+    make_file("page", page, 0o644);
+    let head = format!("PAGE(1){0}r9{0}PAGE(1)\n", " ".repeat(27));
+    let set = format!("{head}\nNAME\n     page - one page\n\nFILES\n     x    has y(2)\n");
+    prints("man", &["./page"], &set);
+    prints("man", &["./page", "./page"], &format!("{set}\n{set}"));
+    misused("man", "[-Snw] [section ...] title ...", &[&[], &["-x"]]);
+
+    let manual = |command: &str| {
+        let script = format!("rfork n; /boot/bin/bind /boot/lib /lib; /boot/bin/man {command}");
+        capture("/boot/bin/rc", &["-c", &script], b"")
+    };
+    manual("-w LS unmount 1 intro").expect_error(
+        "/lib/man/1/ls\n/lib/man/1/bind\n/lib/man/1/0intro\n",
+        "man: 1: no manual page\n",
+        "no man",
+    );
+    manual("-w 1 4 man ramfs").expect_ok("/lib/man/1/man\n/lib/man/4/ramfs\n");
+    manual("-Sw unmount").expect_error("", "man: unmount: no manual page\n", "no man");
+    expect(manual("cat").output.starts_with("CAT(1) "), "man printed another page");
+    libr9::println!("man: ok");
 }

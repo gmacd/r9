@@ -1,0 +1,71 @@
+.TH GREP 1
+.SH NAME
+grep \- print lines that match a pattern
+.SH SYNOPSIS
+.B grep
+[
+.B -bchiLlnsv
+] [
+.BI -e " pattern"
+] [
+.BI -f " file"
+] [
+.I pattern
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Grep
+prints the lines of the files, or of its standard input, that the
+.I pattern
+matches, which is as in
+.IR regexp (6).
+Each line of a pattern is one of its own, and any of them may match.
+One that starts with
+.L *
+is the text after that, without special characters.
+.TP
+.B -v
+Print the lines that don't match.
+.TP
+.B -i
+Upper and lower case are the same.
+.TP
+.B -n
+Print the number of each line.
+.TP
+.B -h
+Don't print the names of files, as is done if there are several.
+.TP
+.B -c
+Print only how many lines there are.
+.TP
+.B -l
+Print only the names of files with such a line, or with
+.B -L
+of those without.
+.TP
+.B -s
+Print nothing: only the status is wanted.
+.TP
+.B -b
+Write each line at once.
+.TP
+.BI -e " pattern"
+This is a pattern, for one that starts with
+.L -
+or for several.
+.TP
+.BI -f " file"
+Each line of the file is a pattern.
+.SH EXAMPLES
+.TP
+.L "grep -n '^fn' *.rc"
+.SH SEE ALSO
+.IR sed (1),
+.IR awk (1),
+.IR regexp (6)
+.SH DIAGNOSTICS
+The status is
+.L "no matches"
+if there was no such line.

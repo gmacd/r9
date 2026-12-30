@@ -1,0 +1,80 @@
+.TH LS 1
+.SH NAME
+ls, lc \- list what is in directories
+.SH SYNOPSIS
+.B ls
+[
+.B -dlmnpqrstuFQT
+] [
+.I name ...
+]
+.PP
+.B lc
+[
+.I name ...
+]
+.SH DESCRIPTION
+.I Ls
+prints the names in each directory given, and the name of any other file.
+Without operands it is the current directory.
+.I Lc
+prints them in columns.
+.TP
+.B -l
+Print the mode, the type and number of the device, the owner, the group, the size in bytes and the
+time of the last change before the name.
+.TP
+.B -d
+Print a directory by its name, and not what is in it.
+.TP
+.B -p
+Print only the last part of each path.
+.TP
+.B -t
+The file that was changed last comes first.
+.TP
+.B -n
+Leave the order as the server has it.
+.TP
+.B -r
+Turn the order round.
+.TP
+.B -s
+Print the size in Kbytes.
+.TP
+.B -q
+Print the qid, which is the file's number and version on its server.
+.TP
+.B -F
+Put a
+.L /
+behind directories and a
+.L *
+behind files that can be executed.
+.PP
+.BR m ,
+.BR u ,
+.B T
+and
+.B Q
+do nothing yet.
+.PP
+A mode is
+.L d
+for a directory,
+.L a
+for a file that is only added to or
+.LR - ,
+then
+.L l
+for one that one process at a time can use or
+.LR - ,
+then
+.L rwx
+for the owner, the group and others.
+.SH SEE ALSO
+.IR chmod (1),
+.IR du (1),
+.IR mc (1)
+.SH BUGS
+A time is printed without its year.

@@ -1,0 +1,27 @@
+.TH WC 1
+.SH NAME
+wc \- count lines, words and characters
+.SH SYNOPSIS
+.B wc
+[
+.B -lwrbc
+] [
+.I file ...
+]
+.SH DESCRIPTION
+.I Wc
+prints how many lines, words and bytes are in each file, or in its standard input, and the sums if
+there are several.
+With flags it prints only what they ask for:
+.B l
+lines,
+.B w
+words,
+.B r
+characters,
+.B b
+codes that are no characters, and
+.B c
+bytes, in this order.
+.SH SEE ALSO
+.IR ls (1)
