@@ -7,6 +7,7 @@ use core::sync::atomic::AtomicUsize;
 pub(crate) mod broken;
 pub(crate) mod load;
 mod smp;
+mod space;
 mod text;
 mod times;
 mod write;
@@ -744,14 +745,14 @@ fn an_rfork_without_memory_changes_nothing() {
     };
 
     for (flags, needs) in [
-        (0, 1),
-        (RFFDG, 2),
-        (RFCFDG, 2),
-        (RFNAMEG, 2),
-        (RFCNAMEG, 39),
-        (RFENVG, 4),
-        (RFCENVG, 2),
-        (RFFDG | RFNAMEG | RFENVG, 6),
+        (0, 2),
+        (RFFDG, 3),
+        (RFCFDG, 3),
+        (RFNAMEG, 3),
+        (RFCNAMEG, 40),
+        (RFENVG, 5),
+        (RFCENVG, 3),
+        (RFFDG | RFNAMEG | RFENVG, 7),
     ] {
         let before = held();
         for allocations in 0..needs {
@@ -805,12 +806,9 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
     };
     let exec = |name: &[u8], args: &[&[u8]]| {
         let args = Args::join(args);
-        let segments = Segments::new();
         let loaded = Loaded {
-            aspace: aspace(),
-            text: None,
+            space: new_space_for_test(),
             file: None,
-            segments,
             entry: 0,
             sp: 0,
             argc: 0,
@@ -879,13 +877,9 @@ fn an_exec_lets_go_of_shared_memory() {
     set_segments_for_test(segments);
     attach(crate::shared::Shared::new(8192).expect("memory"), true).expect("it is attached");
 
-    let aspace = crate::arch::aspace_make().expect("a space");
-    let segments = Segments::new();
     let loaded = Loaded {
-        aspace,
-        text: None,
+        space: new_space_for_test(),
         file: None,
-        segments,
         entry: 0,
         sp: 0,
         argc: 0,
@@ -1260,4 +1254,14 @@ fn the_first_busy_process_does_not_go_ahead() {
     assert_eq!([pick_next(), pick_next()], [new, busy].map(Some));
     crate::arch::set_test_monotonic_ns(0);
     reset_for_test();
+}
+
+/// Read the memory that the process `pid` has now.
+fn read_now(pid: Pid, addr: usize, buf: &mut [u8]) -> crate::Result<usize> {
+    read_memory(pid, space_of(pid)?, addr, buf)
+}
+
+/// Write to the memory that the process `pid` has now.
+fn write_now(pid: Pid, addr: usize, bytes: &[u8]) -> crate::Result<usize> {
+    write_memory(pid, space_of(pid)?, addr, bytes)
 }

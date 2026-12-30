@@ -15,7 +15,7 @@
 
 use super::sched::{Ending, take_remains};
 use super::*;
-use crate::arch::{IntrStatus, Owned, aspace_switch};
+use crate::arch::{IntrStatus, Owned};
 use crate::dev::{ERR_BADARG, ERR_NOMEM};
 
 /// How many are kept when nobody has said otherwise.
@@ -30,7 +30,8 @@ const MOST_MEMORY: usize = 64 << 20;
 /// Whether the running process is kept when it ends by a fault now.
 pub(super) fn is_kept(table: &Table, idx: usize) -> bool {
     let proc = &table.procs[idx];
-    let size: usize = proc.segments.iter().map(|segment| segment.top - segment.base).sum();
+    let size: usize = proc
+        .with_layout(|layout| layout.own().iter().map(|segment| segment.top - segment.base).sum());
     table.broken_limit > 0 && !proc.dying && size <= MOST_MEMORY
 }
 
@@ -66,9 +67,7 @@ pub(super) fn end(table: &mut Table, idx: usize) -> Option<Ending> {
 /// that.
 pub(super) fn free(ending: Ending) {
     ending.finish();
-    if let Some(own) = current_aspace() {
-        aspace_switch(own);
-    }
+    space::load_own();
 }
 
 /// End the oldest while there are more than `limit`, up to the first that the caller has to give

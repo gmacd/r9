@@ -33,6 +33,7 @@ The rules:
 | `session` | `fid` |
 | `srv` | `chan` |
 | `fd`, `ns` | the same lock of a new copy, which nobody else has yet |
+| `procs` | `layout`, for a look at where the segments are, or one change of them |
 | `procs` | in the read or write of another process's memory: `as_roots`; in the write also `page_alloc` |
 | `as_roots` | `page_alloc` |
 | `kernel_pagetable` | `page_alloc` |
@@ -46,6 +47,7 @@ Sleeping locks inside each other:
 
 | First | Then |
 |---|---|
+| `changing` of a space | nothing |
 | `writing` of a disk | `turn` of its driver |
 | `vars` of an environment | `vars` of its new copy |
 | `starting` of a session | the pipe's `readers` and `writers` |
@@ -60,6 +62,7 @@ Sleeping locks inside each other:
 | Lock | Guards | IRQ | Longest hold |
 |---|---|---|---|
 | `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack; a copy of 4 KiB out of another space, with two changes of the root table; a write of 4 KiB into another space, with the copy of a page and its cache work besides |
+| `layout` | where the segments of a space are, what is attached, and its text | no | a walk of the 40 that can be attached; leaf |
 | `texts` | the table of shared texts | no | a walk; leaf |
 | `crashes` | the records of the last 8 crashes | no | a copy of all of them, some 5 KB; leaf |
 | `input` | the console's line and its echo | yes | one byte or character; leaf |
@@ -171,9 +174,19 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 - The frame of the last entry from user mode is at the top of the kernel stack, since every way to user mode leaves the stack pointer there: the trap's return, which an exec takes too, and the first run of a process.
   `has_registers` says that there is one. It is set in the hold of `before_user`, and cleared in the hold of an exec that changes the program. After the first the process is either Stopped, with the frame that it is about to
   return through, or can't sleep before it was in user mode.
-- The space: only its own process changes the entries, and that sleeps outside of any change. So nobody else writes the tables or frees a page of it during the copy.
+- The space: its process keeps a reference until it is off its CPU, so it is there in the hold. Only its own process changes the entries, and that sleeps outside of any change. So nobody else writes the tables or frees a page of it during the copy.
   An `attach` lists the segment before it maps it, and one that ends unmaps what is still listed, so an address in a segment may have no page. The walk finds that out, and the read fails.
 - The reader's own space is loaded again before interrupts come on, so the scheduler finds loaded what it left. Each of the two changes flushes this CPU's TLB, as at a switch.
+
+## The user memory of a process
+
+`proc/space.rs`: a process has its `Space` by reference. Nobody but tests gives one to two processes yet (M18-T4 does).
+
+- **When it is freed.** A process gives its reference back in three places: `leave` of the scheduler, after the CPU has unloaded the root; the end of one that is kept after a fault, which no CPU has; and an exec, which unloads the root itself first. A reference that is taken for a call goes
+  before the call ends, while the process still has its own. So whoever drops the last one, and `Arc::into_inner` says who, frees an address space that no CPU has loaded. It holds no lock then.
+- **What is mapped there from others.** The last member unmaps it before it gives back its reference. The free of the address space leaves out pages of text, and the text goes after it.
+- **Order.** `changing` is a sleeping lock and is taken with nothing held. `layout` is a leaf, and may be taken inside `procs`. Under `changing` a call may end the processes that are kept after a fault, which needs no space of a process that runs.
+- **TLB.** Nothing is new: the one member is on one CPU, and what it unmaps is flushed as before.
 
 ## Writes to another process
 
@@ -233,7 +246,9 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 | `segment` of `/proc`: the segments, then the holders of the text | the first hold gives a hold on the text. The number is of a moment later |
 | `text` of `/proc`: a reference to the file, then the read | the reference keeps it open. If the process ends meanwhile, the reader closes it, with no lock held |
 | `#s`, `#g`: made in one hold, filled in the next | the number is not used again, and the second looks for it |
-| segments of a process | only the process itself changes them |
+| segments of a space: a look, then the pages, then the list | `changing` is held from the look to the end, by `brk`, attach, detach and fork |
+| the last member of a space: it leaves, then unmaps what is there | leaving and the question whether others are members are one hold of `procs`, and a process joins in one hold |
+| `mem` of `/proc`: the space at the open, then each page | the number of a space is not used again, and each hold looks whether the process still has that one |
 | a write at the Chan's own offset: the range is taken, then given back if the write is short | **wrong**, and older than M8: another may have written the next range, and the write after that goes over it. S-24 |
 | a text is looked for, read, then offered | `offer` looks again |
 | a 9P session is made, then put in the table | the one that is there already wins, and the new one is dropped |

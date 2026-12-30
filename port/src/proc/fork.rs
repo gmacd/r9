@@ -1,5 +1,4 @@
 use super::sched::start_context;
-use super::text::Hold;
 use super::*;
 use crate::arch::{
     Forked, aspace_fork_pages, aspace_kernel, aspace_make, aspace_switch, fork_state,
@@ -41,8 +40,8 @@ pub fn kproc(name: &str, entry: fn(usize), arg: usize) -> Pid {
         proc.sleep_point = None;
         proc.qnext = 0;
         proc.stack = Some(stack);
-        proc.segments = Segments::new();
-        proc.aspace = None;
+        proc.space = None;
+        proc.has_left = false;
         proc.fdg = None;
         proc.cwd = None;
         proc.ns = None;
@@ -108,9 +107,8 @@ pub fn uproc_loaded(name: &str, loaded: Loaded, fdg: Option<Arc<FdGroup>>) -> Pi
         proc.sleep_point = None;
         proc.qnext = 0;
         proc.stack = Some(stack);
-        proc.segments = loaded.segments;
-        proc.aspace = Some(loaded.aspace);
-        proc.text = loaded.text;
+        proc.space = Some(loaded.space);
+        proc.has_left = false;
         proc.file = loaded.file;
         proc.fdg = fdg;
         proc.cwd = Some(cwd);
@@ -200,23 +198,40 @@ pub fn regroup(flags: u64) -> crate::Result<()> {
     Ok(())
 }
 
-/// Make a new address space with the pages of `from`, the running process's, each of
-/// which is copied when one of them first writes it, and with its text `text`, or give `None`
-/// with nothing left of it when the machine has no space or page for it.  The machine takes a
-/// few pages at a time and interrupts come in between, so a large program holds off nobody.
-/// Neither space changes meanwhile: the process is in this call, and nobody else knows the new one.
-fn fork_aspace(from: AddrSpace, text: Option<&Hold>) -> Option<AddrSpace> {
-    let to = aspace_make()?;
+/// Make a copy of `own`, the space of the running process, with its text and what is attached, at
+/// the same addresses.  Each page is copied when one of the two first writes it.  On failure
+/// nothing is left of it.  The machine takes a few pages at a time and interrupts come in between,
+/// so a large program holds off nobody.  Nobody maps or unmaps anything in `own` meanwhile.
+fn copy_space(own: &Space) -> crate::Result<Arc<Space>> {
+    own.change(|| {
+        let (segments, text) =
+            own.layout.with_leaf(|contents| (contents.segments, contents.text.clone()));
+        let child = Space::new(aspace_make().ok_or(ERR_NOCOPY)?, segments, None)?;
+        let copied = copy_pages(own.aspace(), child.aspace())
+            .and_then(|()| match text {
+                Some(text) if !text.map(child.aspace()) => Err(ERR_NOCOPY),
+                text => {
+                    child.layout.with_leaf(|contents| contents.text = text);
+                    Ok(())
+                }
+            })
+            .and_then(|()| attach::share(own, &child));
+        if let Err(err) = copied {
+            space::discard(child);
+            return Err(err);
+        }
+        aspace_switch(own.aspace());
+        Ok(child)
+    })
+}
+
+/// Give the space `to` the pages of `from`, for both to have until one writes them.
+fn copy_pages(from: AddrSpace, to: AddrSpace) -> crate::Result<()> {
     let mut forked = Forked::To(0);
     while let Forked::To(at) = forked {
         forked = aspace_fork_pages(from, to, at);
     }
-    if forked == Forked::Failed || !text.is_none_or(|text| text.map(to)) {
-        discard_aspace(to);
-        return None;
-    }
-    aspace_switch(from);
-    Some(to)
+    if forked == Forked::Failed { Err(ERR_NOCOPY) } else { Ok(()) }
 }
 
 /// Make a child of the running process that is a copy of it: a copy of
@@ -253,25 +268,24 @@ pub fn rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
 #[inline(never)]
 fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
     let me = up().expect("rfork: no process to fork from");
-    let (parent_aspace, parent_segments, mut child_text, mut child_files) = with_table(|table| {
+    let (own, mut child_files) = with_table(|table| {
         let proc = &table.procs[table.slot_of(me).expect("rfork: process has no slot")];
-        let files = (proc.file.clone(), proc.cwd.clone());
-        (proc.aspace, proc.segments, proc.text.clone(), files)
+        (proc.space.clone(), (proc.file.clone(), proc.cwd.clone()))
     });
-    let Some(parent_aspace) = parent_aspace else {
+    let Some(own) = own else {
         return Err("rfork: the caller has no address space");
     };
     let mut groups = Groups::new(flags)?;
     let mut child_notes = Some(note::Notes::new()?);
-    let child_aspace = fork_aspace(parent_aspace, child_text.as_ref()).ok_or(ERR_NOCOPY)?;
-    let mut child_attached = attach::share(parent_aspace, child_aspace)?;
+    let child_space = copy_space(&own)?;
     let child_state = match fork_state(frame) {
         Some(state) => state,
         None => {
-            attach::discard_child(child_attached, child_aspace);
+            space::discard(child_space);
             return Err(ERR_NOSTATE);
         }
     };
+    let mut child_space = Some(child_space);
     let child = TABLE.with(|table| {
         if table.procs[table.slot_of(me).expect("rfork: process has no slot")].must_wake() {
             return Err(crate::dev::ERR_INTERRUPTED);
@@ -318,10 +332,8 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         proc.sleep_point = None;
         proc.qnext = 0;
         proc.stack = Some(stack);
-        proc.segments = parent_segments;
-        proc.aspace = Some(child_aspace);
-        proc.text = child_text.take();
-        proc.attached = core::mem::take(&mut child_attached);
+        proc.space = child_space.take();
+        proc.has_left = false;
         (proc.file, proc.cwd) = core::mem::take(&mut child_files);
         groups.swap(proc);
         proc.errstr = ErrStr::new();
@@ -335,8 +347,9 @@ fn try_rfork(flags: u64, frame: usize) -> crate::Result<Pid> {
         Err(err) => {
             drop((groups, child_files, child_notes));
             fork_state_free(child_state);
-            attach::discard_child(child_attached, child_aspace);
-            drop(child_text);
+            if let Some(space) = child_space {
+                space::discard(space);
+            }
             Err(err)
         }
     }

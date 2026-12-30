@@ -66,8 +66,10 @@
 //! `broken` reads as how many processes are kept at most after a fault, in decimal, and a newline,
 //! and takes another number, up to 8.  The oldest end when there are more.
 //!
-//! The device keeps no state.  A qid holds the pid, and every call looks the
-//! process up again, so a file outlives its process but then only fails.  A
+//! A qid holds the pid, and every call looks the
+//! process up again, so a file outlives its process but then only fails.  An open `mem` is of the
+//! memory that the process had at the open, and fails once an exec has given it another.  The
+//! device keeps no other state.  A
 //! process that has ended is not there, collected or not.  Pids count up in 64
 //! bits and are never reused; if they came to wrap, a file left open would
 //! show the later process with its pid, and a qid has room for 59 bits of it.
@@ -84,14 +86,14 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::arch::{FpState, UserRegisters};
-use crate::chan::{Chan, Node, Place, QTDIR, Qid};
+use crate::chan::{Chan, Node, Place, Private, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Lines, Name, Text};
 use crate::devmnt;
 use crate::devsrv;
 use crate::namespace::Order;
 use crate::proc::crash;
 use crate::proc::note::{self, Note};
-use crate::proc::{self, Pid, Reason, State};
+use crate::proc::{self, Pid, Reason, SpaceId, State};
 use crate::segment::{Kind, Segment};
 use crate::syscall::{IOUNIT, ORDWR, OREAD, OTRUNC, OWRITE};
 
@@ -338,6 +340,14 @@ fn write_fp_registers(pid: Pid, offset: u64, buf: &[u8]) -> crate::Result<()> {
 }
 
 /// The address that `offset` in `mem` is.
+/// The memory that the open file `chan` is of.
+fn space_of(chan: &Chan) -> Option<SpaceId> {
+    match chan.private() {
+        Private::Memory(space) => space,
+        _ => None,
+    }
+}
+
 fn address(offset: u64) -> crate::Result<usize> {
     usize::try_from(offset).map_err(|_| dev::ERR_BADADDR)
 }
@@ -538,7 +548,13 @@ impl Dev for Processes {
                 ORDWR => is_read && is_written,
                 _ => false,
             };
-            return if is_open { Ok(chan) } else { Err(ERR_BADARG) };
+            if !is_open {
+                return Err(ERR_BADARG);
+            }
+            if file == File::Memory {
+                chan.set_private(Private::Memory(proc::space_of(pid)?));
+            }
+            return Ok(chan);
         }
         if mode == OREAD { Ok(chan) } else { Err(ERR_BADARG) }
     }
@@ -576,7 +592,7 @@ impl Dev for Processes {
             }
             File::Registers => read_registers(pid, offset, buf),
             File::FpRegisters => read_fp_registers(pid, offset, buf),
-            File::Memory => proc::read_memory(pid, address(offset)?, buf),
+            File::Memory => proc::read_memory(pid, space_of(chan), address(offset)?, buf),
             File::Segments => read_segments(pid, offset, buf),
             File::Descriptors => read_files(pid, offset, buf),
             File::Space => read_space(pid, offset, buf),
@@ -609,7 +625,7 @@ impl Dev for Processes {
             File::NoteGroup => note::post_group(pid, &Note::new(buf)?)?,
             File::Registers => write_registers(pid, offset, buf)?,
             File::FpRegisters => write_fp_registers(pid, offset, buf)?,
-            File::Memory => return proc::write_memory(pid, address(offset)?, buf),
+            File::Memory => return proc::write_memory(pid, space_of(chan), address(offset)?, buf),
             _ => match buf.trim_ascii() {
                 b"kill" => proc::kill(pid)?,
                 b"stop" => proc::stop(pid)?,
@@ -640,8 +656,9 @@ mod tests {
     use crate::arch::preempt_after;
     use crate::dev::ERR_PERM;
     use crate::proc::{
-        ERR_GONE, ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_NOT_STOPPED, ERR_RUNNING, NPROC, end_for_test,
-        is_killed_for_test, kproc, lock_for_test, reset_for_test, run_for_test, up, with_table,
+        ERR_GONE, ERR_NO_REGISTERS, ERR_NO_TEXT, ERR_NOT_STOPPED, ERR_REPLACED, ERR_RUNNING, NPROC,
+        end_for_test, is_killed_for_test, kproc, lock_for_test, reset_for_test, run_for_test, up,
+        with_table,
     };
     use crate::segment::{Perms, USTACK_SIZE, USTKTOP};
     use crate::syscall::{OEXEC, ORCLOSE};
@@ -1036,10 +1053,8 @@ mod tests {
         assert_eq!(regs(maker), Ok(8));
         crate::proc::free_replaced(crate::proc::replace_image(
             crate::proc::Loaded {
-                aspace: crate::arch::aspace_make().expect("a space"),
-                text: None,
+                space: crate::proc::new_space_for_test(),
                 file: None,
-                segments: crate::segment::Segments::new(),
                 entry: 0,
                 sp: 0,
                 argc: 0,
@@ -1062,6 +1077,39 @@ mod tests {
         assert_eq!(slot(next), old);
         set_state(next, State::Sleeping);
         assert_eq!(regs(next), Err(ERR_NO_REGISTERS));
+    }
+
+    /// An open `mem` is of the memory at its open.  After an exec it fails, for a write too, and a
+    /// new one has the new memory.  One of a process that has ended fails as all its files do.
+    #[test]
+    fn an_open_memory_does_not_go_on_to_the_next_program() {
+        let (_guard, maker) = setup();
+        let pid = sleeper();
+        let open = || open(&format!("{pid}/mem"), ORDWR).expect("it opens");
+        let read = |mem: &Chan| dev::read(mem, DATA as u64, &mut [0; 8]);
+        let mem = open();
+        assert_eq!(read(&mem), Ok(8));
+
+        crate::proc::tests::set_running(pid);
+        let new = crate::proc::Loaded {
+            space: crate::proc::new_space_for_test(),
+            file: None,
+            entry: 0,
+            sp: 0,
+            argc: 0,
+            argv: 0,
+            args: proc::Args::join(&[]),
+        };
+        crate::proc::free_replaced(crate::proc::replace_image(new, b"new", b"/bin/new", None));
+        crate::proc::tests::set_running(maker);
+        set_state(pid, State::Sleeping);
+        assert_eq!(read(&mem), Err(ERR_REPLACED));
+        assert_eq!(read(&open()), Err(dev::ERR_BADADDR));
+        set_state(pid, State::Stopped);
+        assert_eq!(dev::write(&mem, DATA as u64, b"x"), Err(ERR_REPLACED));
+
+        end_for_test(pid);
+        assert_eq!(read(&mem), Err(ERR_GONE));
     }
 
     /// A process that goes on or ends wherever a read of its memory can be cut into leaves the

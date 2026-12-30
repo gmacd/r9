@@ -1,7 +1,8 @@
 use super::exit::check_interrupted;
+use super::space::load_own;
 use super::text::{Edition, Hold, is_text};
 use super::*;
-use crate::arch::{aspace_copy_in, aspace_free, aspace_make, aspace_map, aspace_switch};
+use crate::arch::{aspace_copy_in, aspace_make, aspace_map};
 use crate::dev::ERR_BADADDR;
 use crate::elf::{Executable, HEADER_LEN, Header, Load, MACHINE};
 use crate::mem::PAGE_SIZE_4K;
@@ -99,17 +100,14 @@ impl Argument<'_> {
     }
 }
 
-/// A user image loaded into a fresh address space: the space itself, the hold on
-/// the text it maps, the file it came from when that is an open one, the segments it holds, the
-/// address the program enters at, the stack
+/// A user image loaded into a fresh space: the space itself, the file it came from when that is an
+/// open one, the address the program enters at, the stack
 /// pointer it enters with, and the argument count and argument array
 /// address its entry takes in x0 and x1, and the arguments as the process
 /// keeps them.
 pub struct Loaded {
-    pub aspace: AddrSpace,
-    pub text: Option<Hold>,
+    pub space: Arc<Space>,
     pub file: Option<Arc<Chan>>,
-    pub segments: Segments,
     pub entry: usize,
     pub sp: usize,
     pub argc: usize,
@@ -118,11 +116,11 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    /// Free the image, which nobody will run, as [`discard_aspace`] does, and then let go of
-    /// its text and its file.
+    /// Free the image, which nobody will run, as [`space::discard`] does, and then let go of
+    /// its file.
     pub fn discard(self) {
-        discard_aspace(self.aspace);
-        drop((self.text, self.file));
+        space::discard(self.space);
+        drop(self.file);
     }
 }
 
@@ -226,9 +224,9 @@ pub fn load_program(
                 return Err(err);
             }
         };
-    let (text, entry) = (Some(text), exec.entry());
-    let argc = args.len();
-    Ok(Loaded { aspace, text, file: None, segments, entry, sp, argc, argv, args: kept })
+    let space = Space::new(aspace, segments, Some(text))?;
+    let (entry, argc) = (exec.entry(), args.len());
+    Ok(Loaded { space, file: None, entry, sp, argc, argv, args: kept })
 }
 
 /// Do as [`load_program`] does for a program that the kernel itself starts with `args`.
@@ -271,16 +269,6 @@ fn fill(
         }
     }
     if text.map(aspace) { Ok((text, placed)) } else { Err(ERR_NOPAGES) }
-}
-
-/// Free `aspace`, a space built for a call that has failed, and load the
-/// running process's own space again.  The free leaves the machine with no
-/// user space loaded, and the failed call goes back to user mode without
-/// passing through the scheduler, which would load it.  A kernel process has
-/// no space to load, so for one this only frees.
-pub fn discard_aspace(aspace: AddrSpace) {
-    aspace_free(aspace);
-    load_own();
 }
 
 /// The bytes of one (pointer, length) pair of the argument array.
@@ -381,22 +369,13 @@ fn copy_to(aspace: AddrSpace, at: usize, bytes: &[u8]) -> crate::Result<()> {
     if is_copied { Ok(()) } else { Err("load: cannot copy the arguments") }
 }
 
-/// Load the running process's own space, for a copy from it or the way back to it.  A kernel
-/// process has none, so for one this does nothing.
-fn load_own() {
-    if let Some(own) = current_aspace() {
-        aspace_switch(own);
-    }
-}
-
 /// Give the running process a new image, as an exec does: the process keeps its
-/// identity, its descriptors and its parent, but takes `loaded`'s address space,
-/// text, file, segments and arguments, the name `name` and the program `path`, whose file held
-/// `edition` before it was read, and has no note handler and no registers yet.  The address
-/// space the process ran before comes back, with its text, its file and what is attached there, for
-/// [`free_replaced`], and the caller must
-/// switch the machine to `loaded.aspace` before it enters the new image, since until
-/// then the machine still translates user addresses through the space the process ran
+/// identity, its descriptors and its parent, but takes `loaded`'s space,
+/// file and arguments, the name `name` and the program `path`, whose file held
+/// `edition` before it was read, and has no note handler and no registers yet.  What the process
+/// had before comes back, for [`free_replaced`], and the caller must
+/// switch the machine to the new space before it enters the new image, since until
+/// then the machine still translates user addresses through the one the process had
 /// before.  Panics when no process runs.
 pub fn replace_image(
     loaded: Loaded,
@@ -407,12 +386,9 @@ pub fn replace_image(
     let me = up().expect("replace_image: no process to replace");
     with_table(|table| {
         let idx = table.slot_of(me).expect("replace_image: process has no slot");
+        let was_alone = table.is_alone(idx);
         let proc = &mut table.procs[idx];
-        let old = proc
-            .aspace
-            .replace(loaded.aspace)
-            .expect("replace_image: process has no address space");
-        proc.segments = loaded.segments;
+        let old = proc.space.replace(loaded.space).expect("replace_image: process has no space");
         proc.has_registers = false;
         let len = name.len().min(NAME_LEN);
         proc.name = [0; NAME_LEN];
@@ -422,9 +398,8 @@ pub fn replace_image(
         if let Some(notes) = &mut proc.notes {
             notes.forget_handler();
         }
-        let text = core::mem::replace(&mut proc.text, loaded.text);
         let file = core::mem::replace(&mut proc.file, loaded.file);
-        Replaced::new(old, core::mem::take(&mut proc.attached), text, file)
+        Replaced { space: old, was_alone, file }
     })
 }
 

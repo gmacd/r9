@@ -39,8 +39,19 @@ fn change<R>(pid: Pid, f: impl FnOnce(&mut Proc) -> R) -> R {
     info::with_live(pid, |proc| Ok(f(proc))).expect("it lives")
 }
 
+fn space(pid: Pid) -> Arc<Space> {
+    change(pid, |proc| proc.space.clone()).expect("a space")
+}
+
+/// Add `segment` to those of the process `pid`.
+fn add_segment(pid: Pid, segment: Segment) {
+    let space = space(pid);
+    let added = space.layout.with_leaf(|contents| contents.segments.push(segment));
+    added.expect("there is room");
+}
+
 fn space_of(pid: Pid) -> usize {
-    test_aspace_number(change(pid, |proc| proc.aspace).expect("a space"))
+    test_aspace_number(space(pid).aspace())
 }
 
 /// A child that the process `pid` forks, stopped too.
@@ -54,7 +65,7 @@ fn fork_of(pid: Pid) -> Pid {
 
 fn read(pid: Pid, addr: usize, len: usize) -> Vec<u8> {
     let mut buf = std::vec![0; len];
-    assert_eq!(read_memory(pid, addr, &mut buf), Ok(len));
+    assert_eq!(read_now(pid, addr, &mut buf), Ok(len));
     buf
 }
 
@@ -66,7 +77,7 @@ fn only_a_stopped_process_is_written() {
         [
             set_registers(target, &[7; 34]),
             set_fp_registers(target, &FpState::new()),
-            write_memory(target, DATA, b"x").map(|_| ()),
+            write_now(target, DATA, b"x").map(|_| ()),
         ]
     };
     for state in [State::Ready, State::Running, State::Sleeping, State::Broken] {
@@ -101,33 +112,30 @@ fn registers_are_written_whole() {
 #[test]
 fn memory_is_written_up_to_the_end_of_a_segment() {
     let (_guard, target) = setup();
-    let top = change(target, |proc| proc.segments.find(DATA).expect("a segment").top);
+    let top = space(target).with_layout(|layout| layout.find(DATA).expect("a segment").top);
     let new: Vec<u8> = (0..top - DATA + 100).map(|i| (i % 249) as u8 ^ 0x55).collect();
     let at = DATA + 10;
-    assert_eq!(write_memory(target, at, &new), Ok(top - at));
+    assert_eq!(write_now(target, at, &new), Ok(top - at));
     assert_eq!(read(target, at, top - at), new[..top - at]);
-    assert_eq!(write_memory(target, 0, &new), Err(ERR_BADADDR));
-    assert_eq!(write_memory(target, usize::MAX, &new), Err(ERR_BADADDR));
+    assert_eq!(write_now(target, 0, &new), Err(ERR_BADADDR));
+    assert_eq!(write_now(target, usize::MAX, &new), Err(ERR_BADADDR));
 
     let (base, len) = (0x4000_0000, 100);
     let segment = Segment::new(Kind::Bss, base, base + len, Perms::of(Kind::Bss));
-    let aspace = change(target, |proc| {
-        proc.segments.push(segment).expect("there is room");
-        proc.aspace.expect("a space")
-    });
-    assert!(crate::arch::aspace_map(aspace, base, PAGE, segment.perms));
-    assert_eq!(write_memory(target, base, &new), Ok(len));
+    add_segment(target, segment);
+    assert!(crate::arch::aspace_map(space(target).aspace(), base, PAGE, segment.perms));
+    assert_eq!(write_now(target, base, &new), Ok(len));
 
     let base = 0x5000_0000;
     let add = |at, write| {
         let perms = Perms { write, exec: false };
         let segment = Segment::new(Kind::Data, at, at + PAGE, perms);
-        change(target, |proc| proc.segments.push(segment)).expect("there is room");
+        add_segment(target, segment);
     };
     add(base, true);
     add(base + PAGE, false);
-    assert_eq!(write_memory(target, base, &new), Err(ERR_BADADDR));
-    assert_eq!(write_memory(target, base + PAGE, &new), Err(ERR_PERM));
+    assert_eq!(write_now(target, base, &new), Err(ERR_BADADDR));
+    assert_eq!(write_now(target, base + PAGE, &new), Err(ERR_PERM));
 }
 
 /// The first write to a page of text gives the process a copy of that page alone, which still
@@ -141,7 +149,7 @@ fn text_is_written_for_one_process() {
     let (spaces, owned) = (usage(), shared_pages());
     let at = UZERO + PAGE - 2;
     for (new, copies) in [(&b"ab"[..], 1), (b"cd", 1), (b"efgh", 2)] {
-        assert_eq!(write_memory(target, at, new), Ok(new.len()));
+        assert_eq!(write_now(target, at, new), Ok(new.len()));
         assert_eq!(read(target, at, new.len()), new);
         let own = |space: usize| {
             let text = pages(space).into_iter().filter(|(_, page)| page.perms.exec);
@@ -167,9 +175,9 @@ fn a_page_of_a_fork_is_copied_and_shared_memory_is_not() {
     let (_guard, target) = setup();
     let child = fork_of(target);
     let before = read(target, DATA, 8);
-    assert_eq!(write_memory(child, DATA, b"12345678"), Ok(8));
+    assert_eq!(write_now(child, DATA, b"12345678"), Ok(8));
     assert_eq!((read(target, DATA, 8), read(child, DATA, 8)), (before, b"12345678".to_vec()));
-    assert_eq!(write_memory(target, DATA, b"87654321"), Ok(8));
+    assert_eq!(write_now(target, DATA, b"87654321"), Ok(8));
     assert_eq!(
         (read(target, DATA, 8), read(child, DATA, 8)),
         (b"87654321".to_vec(), b"12345678".to_vec())
@@ -183,9 +191,9 @@ fn a_page_of_a_fork_is_copied_and_shared_memory_is_not() {
         at
     };
     let (at, only_read) = (attached(target, true), attached(child, false));
-    assert_eq!(write_memory(target, at, b"both"), Ok(4));
+    assert_eq!(write_now(target, at, b"both"), Ok(4));
     assert_eq!(read(child, only_read, 4), b"both");
-    assert_eq!(write_memory(child, only_read, b"none"), Err(ERR_PERM));
+    assert_eq!(write_now(child, only_read, b"none"), Err(ERR_PERM));
 }
 
 /// When no page is left for a copy, those that are kept after a fault are ended, and then the write
@@ -195,11 +203,11 @@ fn a_write_without_memory_ends_the_broken() {
     let (_guard, target) = setup();
     let before = read(target, UZERO, 4);
     with_free_pages(0, || {
-        assert_eq!(write_memory(target, UZERO, b"brk!"), Err(ERR_NOMEM));
+        assert_eq!(write_now(target, UZERO, b"brk!"), Err(ERR_NOMEM));
     });
     assert_eq!(read(target, UZERO, 4), before);
     let kept = keep_one();
-    with_free_pages(0, || assert_eq!(write_memory(target, UZERO, b"brk!"), Ok(4)));
+    with_free_pages(0, || assert_eq!(write_now(target, UZERO, b"brk!"), Ok(4)));
     assert_eq!(registers(kept).err(), Some(ERR_GONE));
     assert_eq!(read(target, UZERO, 4), b"brk!");
 }

@@ -123,11 +123,16 @@ impl Image for Slow<'_> {
 /// What a test compares of a loaded image, whose space it frees.  Which pages it got does
 /// not matter.
 fn taken(loaded: Loaded) -> (Vec<Segment>, usize, usize, usize, Space) {
-    let mut pages = testspace::pages(test_aspace_number(loaded.aspace));
+    let mut pages = testspace::pages(test_aspace_number(loaded.space.aspace()));
     for page in pages.values_mut() {
         (page.number, page.shared) = (0, page.shared.map(|_| 0));
     }
-    let what = (loaded.segments.iter().copied().collect(), loaded.entry, loaded.sp, loaded.argc);
+    let what = (
+        loaded.space.with_layout(|layout| layout.own().iter().copied().collect()),
+        loaded.entry,
+        loaded.sp,
+        loaded.argc,
+    );
     loaded.discard();
     (what.0, what.1, what.2, what.3, pages)
 }
@@ -135,7 +140,7 @@ fn taken(loaded: Loaded) -> (Vec<Segment>, usize, usize, usize, Space) {
 /// Check that `loaded` holds the bytes of `parts`, each with zeros after it to
 /// the end of its last page.
 pub(super) fn check_parts(loaded: &Loaded, parts: &[Part]) {
-    let aspace = test_aspace_number(loaded.aspace);
+    let aspace = test_aspace_number(loaded.space.aspace());
     for (i, &(_, vaddr, file_size, mem_size)) in parts.iter().enumerate() {
         let mut bytes = part_bytes(i, file_size);
         bytes.resize(mem_size.next_multiple_of(PAGE), 0);
@@ -231,9 +236,9 @@ fn many_arguments_need_no_more_of_the_heap() {
         let long_and_more = [&long[..], b"x"];
         let cases = [&many[..most], &[&long[1..], b"x"], &many[..1]];
         for args in if cfg!(miri) { &cases[1..2] } else { &cases[..] } {
-            let loaded = without_allocation(4, || load_image(&image, None, args));
-            let loaded = loaded.expect("the same four allocations");
-            let aspace = test_aspace_number(loaded.aspace);
+            let loaded = without_allocation(5, || load_image(&image, None, args));
+            let loaded = loaded.expect("the same five allocations");
+            let aspace = test_aspace_number(loaded.space.aspace());
             assert_eq!((loaded.argc, loaded.sp % 16), (args.len(), 0));
             assert!(loaded.sp >= USTKTOP - ARGS_MAX);
             for (i, arg) in args.iter().enumerate().rev().take(3) {
@@ -267,11 +272,12 @@ fn a_load_without_memory_leaves_nothing() {
         let file = program(UZERO, 0, &PARTS);
         let image = Slow::new(&file, usize::MAX);
         with_free_spaces(0, || refused(&image, "load: cannot make the address space"));
-        for failing in 0..4 {
+        for failing in 0..5 {
             without_allocation(failing, || refused(&image, ERR_NOMEM));
         }
-        let loaded = without_allocation(4, || load_image(&image, None, &[]));
-        let needed = taken(loaded.expect("a buffer, a text, a list of pages that grows")).4.len();
+        let loaded = without_allocation(5, || load_image(&image, None, &[]));
+        let needed =
+            taken(loaded.expect("a buffer, a text, a list of pages that grows, a space")).4.len();
         assert_eq!(needed, 5 + 1 + 6 + USTACK_SIZE / PAGE);
         for n in (0..14).chain([needed - 1, needed]) {
             with_free_pages(n, || refused(&image, if n < 5 { ERR_NOMEM } else { NO_PAGES }));

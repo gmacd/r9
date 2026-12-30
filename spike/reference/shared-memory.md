@@ -319,9 +319,10 @@ proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
   drop could come in any hold. A `Space` that is dropped without it is an error that the test build reports.
 - **Three locks and not two.** `changing` as above. `layout` is for the lists alone: it is held shortly, takes nothing inside and **may be taken inside `procs`**, as a debugger looks at the lists there. The lock for the **entries** comes with
   T3. It is held while a page is copied, and is never taken inside `procs`. Order: `changing`, `procs`, `layout`; and `changing`, entries, `page_alloc`.
-- **An open `mem` keeps no memory.** It keeps the `SpaceId` of the open, which is never used again. A read or write looks for the process and fails with `process is gone` if it has another space by then, or has ended. So
+- **An open `mem` keeps no memory.** It keeps the `SpaceId` of the open, which is never used again. A read or write fails with `process runs another program now` if the process has another space by then, and as before if it has ended. So
   nothing opened on one program ever reaches the next one, which is what M20 wants, and nobody can hold the memory of ended processes, so no limit is needed. What is lost: the memory of a process that has ended can't be read any
   more through a file that is still open. Nothing in r9 does that; a debugger has the Broken one.
+- Read by r9-spike1-da against `users.md`: it does for M20. A change of user without an exec keeps the space and its number, so M20 refuses a `mem` from before by the user.
 - Until T3 a read of another's memory stays as it is, in one hold of `procs` with the process still. With T3 it takes a reference for each piece and the lock of the entries.
 
 Copies to and from user memory are made by a routine that may fault: unprivileged loads and stores (`ldtr`, `sttr`), so that
