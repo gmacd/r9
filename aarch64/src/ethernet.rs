@@ -3,7 +3,8 @@
 //! The firmware may leave it receiving, and the reset of the PCIe link doesn't reset what
 //! is in RP1.  With RP1 a bus master, the MAC would then write each packet that comes to
 //! wherever its old buffers were.  So [`stop`] turns it off before that, on every boot, and
-//! prints what the firmware left.  RP1 is kept from memory if the MAC can't be stopped.
+//! prints what the firmware left.  RP1 is kept from memory if the MAC can't be stopped, but
+//! not if none answers, as it is most likely off then.
 //!
 //! The PHY, the clocks, and what RP1 has around the MAC stay as they are.  With the clock
 //! for sending off the MAC may still receive, because the PHY brings the clock for that.
@@ -62,6 +63,9 @@ const IDENTITY: usize = 0x0fc;
 const IDENTITY_KIND_SHIFT: u32 = 16;
 const IDENTITY_KIND: u32 = 0xfff;
 const LEAST_KIND: u32 = 2;
+
+/// What the identity reads as when no MAC answers.
+const NO_MAC: [u32; 2] = [0, !0];
 
 /// Bit 23 is 1 if reading an interrupt status clears it, and 0 if a 1 does.
 const BUILD_1: usize = 0x280;
@@ -179,9 +183,9 @@ impl fmt::Display for Left {
     }
 }
 
-/// Whether the identity is that of a MAC of this family.
+/// Whether the identity of a MAC that answers is of this family.
 fn is_known(identity: u32) -> bool {
-    identity != !0 && identity >> IDENTITY_KIND_SHIFT & IDENTITY_KIND >= LEAST_KIND
+    identity >> IDENTITY_KIND_SHIFT & IDENTITY_KIND >= LEAST_KIND
 }
 
 /// Stop the MAC, mask its interrupts, and clear what is pending.  An error says why it may
@@ -245,6 +249,9 @@ fn print_around<R: Registers>(rp1: &pcie::Rp1<R>, mac: u64, print: &mut Print<'_
 
 /// Print how the firmware left the MAC whose registers are at `range` by the tree, and stop
 /// it.  An error says why it may still run.
+///
+/// One that doesn't answer is left alone, and is no error: it is most likely off, and without
+/// memory for RP1 there is no USB.
 fn look_and_stop<R: Registers>(
     range: PhysRange,
     rp1: &pcie::Rp1<R>,
@@ -264,9 +271,13 @@ fn look_and_stop<R: Registers>(
 
     let identity = regs.read32(IDENTITY);
     errors.check(format_args!("after the mac's first read"), print);
+    if NO_MAC.contains(&identity) {
+        print(format_args!("id {identity:#010x}: no mac answers, left alone"));
+        return Ok(());
+    }
     if !is_known(identity) {
         print(format_args!("id {identity:#010x}"));
-        return Err("no mac answers");
+        return Err("it is no known mac");
     }
     let left = Left::read(&regs, identity, wait);
     print(format_args!("firmware left {left}"));
@@ -340,7 +351,9 @@ mod tests {
         dma: u32,
         send_status: u32,
         receive_status: u32,
-        high: u32,
+
+        /// The high words of the rings of receiving and of sending.
+        high: [u32; 2],
         queues: u32,
         read_clears: bool,
         pending: [u32; 8],
@@ -372,7 +385,7 @@ mod tests {
                 dma: 0x4018_0f10,
                 send_status: 0x29,
                 receive_status: 0x2,
-                high: 0x10,
+                high: [0x10, 0x11],
                 queues: 0x2,
                 read_clears: true,
                 pending: [0x82, 0x2, 0, 0, 0, 0, 0, 0],
@@ -457,7 +470,8 @@ mod tests {
                 0x030 => !0,
                 0x280 => u32::from(mac.read_clears) << 23 | 0x0270_1111,
                 0x294 => mac.queues | 0x0080_0000,
-                0x4c8 | 0x4d4 => mac.high,
+                0x4d4 => mac.high[0],
+                0x4c8 => mac.high[1],
                 _ => panic!("a read of the mac at {reg:#x}"),
             }
         }
@@ -465,7 +479,7 @@ mod tests {
         fn write(&mut self, now: u64, offset: u64, value: u32) {
             let mac = &mut *self.borrow_mut();
             let reg = offset - OFFSET;
-            assert!(is_known(mac.identity), "a write to what is no mac");
+            assert_eq!(mac.identity, 0x0007_0109, "a write to what is no mac");
             if mac.vanishes || reg == 0x000 && mac.ignores_control {
                 return;
             }
@@ -556,7 +570,7 @@ mod tests {
                 AROUND_LINE.to_string(),
                 format!(
                     "firmware left id 0x00070109, control 0x8061c (receiving and sending), \
-                     rx at {:#x} moving, tx at 0x103b418040, 64-bit, \
+                     rx at {:#x} moving, tx at 0x113b418040, 64-bit, \
                      no bus error (rx 0x2, tx 0x29), queues 0x3, irq 0x82 cleared by read",
                     at(start as u32)
                 ),
@@ -628,10 +642,15 @@ mod tests {
 
     #[test]
     fn what_is_no_mac_is_not_written_to() {
-        for identity in [0, !0, 0x0001_0109, 0xf000_0109] {
+        for (identity, expected, line) in [
+            (0, Ok(()), "id 0x00000000: no mac answers, left alone"),
+            (!0, Ok(()), "id 0xffffffff: no mac answers, left alone"),
+            (0x0001_0109, Err("it is no known mac"), "id 0x00010109"),
+            (0xf000_0109, Err("it is no known mac"), "id 0xf0000109"),
+        ] {
             let (result, lines, _, writes) = stop(Mac { identity, ..Mac::running() });
-            assert_eq!(result, Err("no mac answers"));
-            assert_eq!(lines, [AROUND_LINE.to_string(), format!("id {identity:#010x}")]);
+            assert_eq!(result, expected);
+            assert_eq!(lines, [AROUND_LINE, line]);
             assert_eq!(writes, []);
         }
     }
@@ -706,14 +725,37 @@ mod tests {
         let (lines, kept, mac) = stop_by(PI500_DTB, Mac::running());
         assert!(!kept && lines.len() == 2 && mac.is_quiet(), "{lines:?}");
 
-        for mac in
-            [Mac { runs_on_ns: u64::MAX, ..Mac::running() }, Mac { identity: 0, ..Mac::running() }]
-        {
+        for mac in [
+            Mac { runs_on_ns: u64::MAX, ..Mac::running() },
+            Mac { identity: 0x0001_0109, ..Mac::running() },
+        ] {
             let (lines, kept, _) = stop_by(PI500_DTB, mac);
             assert!(kept);
             let last = lines.last().unwrap();
             assert!(last.starts_with("can't be stopped, so rp1 is kept from memory: "), "{last}");
         }
+
+        for identity in [0, !0] {
+            let (lines, kept, _) = stop_by(PI500_DTB, Mac { identity, ..Mac::running() });
+            assert!(!kept && lines.len() == 2, "{lines:?}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reading a whole device tree takes too long")]
+    fn a_mac_that_the_tree_has_disabled_is_stopped() {
+        let find = |from: usize, text: &[u8]| {
+            from + PI500_DTB[from..].windows(text.len()).position(|at| at == text).unwrap()
+        };
+        let status = find(find(0, COMPATIBLE.as_bytes()), b"okay\0");
+        let mut dtb = PI500_DTB.to_vec();
+        dtb[status..status + 5].copy_from_slice(b"fail\0");
+        let dt = DeviceTree::new(&dtb).unwrap();
+        let node = dt.find_compatible(COMPATIBLE).next().unwrap();
+        assert!(!dt.node_is_enabled(&node));
+
+        let (lines, kept, mac) = stop_by(&dtb, Mac::running());
+        assert!(!kept && lines.len() == 2 && mac.is_quiet(), "{lines:?}");
     }
 
     #[test]
