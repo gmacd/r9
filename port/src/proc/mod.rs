@@ -54,7 +54,7 @@
 //! from the parent's saved register state with the call's return value
 //! zeroed.  An exception from user mode that is not an interrupt ends the
 //! process with a short [`DeathReason`] the machine formats from the trap
-//! frame.
+//! frame, and leaves a record in [`crash`].
 //!
 //! Every process records the pid of its maker, its parent, and a process
 //! that dies leaves its slot in the table as a zombie holding its reason
@@ -97,6 +97,7 @@ use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
 
 mod attach;
+pub mod crash;
 mod exec;
 mod exit;
 mod fork;
@@ -109,10 +110,10 @@ pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, Replaced, attach, detach, f
 pub use exec::{
     ERR_CHANGED, ERR_CUT_SHORT, Image, Loaded, MAX_ARGS, discard_aspace, load_image, replace_image,
 };
-pub use exit::{check_interrupted, kill, user_died, wait};
+pub use exit::{check_interrupted, kill, user_died, user_faulted, wait};
 pub use fork::{kproc, regroup, rfork, uproc_loaded};
 pub(crate) use info::cut;
-pub use info::{ARGS_LEN, Args, ERR_GONE, Info, args, info, pids};
+pub use info::{ARGS_LEN, Args, ERR_GONE, Info, ProgramPath, args, info, pids};
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 
 include!("../../../lib/syscalls.rs");
@@ -269,6 +270,8 @@ pub(crate) struct Proc {
     name: [u8; NAME_LEN],
     /// The arguments of that exec.
     args: Args,
+    /// The file of the program that exec loaded, which for a script is its interpreter.
+    path: ProgramPath,
     pub(crate) state: State,
     /// The CPU that is on its stack, or still has its context to save or its address space
     /// loaded.  The scheduler sets this as it picks the process and clears it after the
@@ -379,6 +382,7 @@ impl Proc {
             pid: 0,
             name: [0; NAME_LEN],
             args: Args::new(),
+            path: ProgramPath::new(),
             state: State::Free,
             cpu: None,
             place: sched::Place::Fresh,
@@ -746,6 +750,22 @@ pub(crate) fn uproc(
     let args = Args::new();
     let loaded = Loaded { aspace, text: None, segments, entry, sp, argc: 0, argv: 0, args };
     uproc_loaded(name, loaded, fdg)
+}
+
+/// Have the running process run the program `path`.
+#[cfg(test)]
+pub(crate) fn set_path_for_test(path: &[u8]) {
+    let set = |proc: &mut Proc| {
+        proc.path.set(path);
+        Ok(())
+    };
+    info::with_live(up().expect("a process"), set).expect("it lives");
+}
+
+/// The program that the process `pid` runs.
+#[cfg(test)]
+pub(crate) fn path_for_test(pid: Pid) -> std::vec::Vec<u8> {
+    info::with_live(pid, |proc| Ok(proc.path.as_bytes().to_vec())).expect("it lives")
 }
 
 /// The segments of the running process.

@@ -144,7 +144,7 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
         Err(ERR_CHANGED) => load(false),
         loaded => loaded,
     };
-    let (loaded, chan) = match loaded {
+    let (loaded, chan, program) = match loaded {
         Ok(loaded) => loaded,
         Err(err) => return failed(err),
     };
@@ -158,8 +158,8 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
     };
     fdg.close_on_exec();
     drop(fdg);
-    let old = crate::proc::replace_image(loaded, name);
-    drop(chan);
+    let old = crate::proc::replace_image(loaded, name, program.name());
+    drop((chan, program));
     crate::proc::free_replaced(old);
     crate::arch::aspace_switch(aspace);
     crate::arch::splhi();
@@ -172,8 +172,8 @@ pub(super) fn exec(path: u64, len: u64, argv: u64, argc: u64) -> u64 {
 }
 
 /// Load the file the path at `path`, a pointer, and `len` its byte length names, or
-/// its interpreter, and give the Chan of the file with what was loaded.  Its text is shared
-/// with others only when `shares` says so: a load that took one and fails with
+/// its interpreter, and give the Chans of the file and of the program with what was loaded.
+/// Its text is shared with others only when `shares` says so: a load that took one and fails with
 /// [`ERR_CHANGED`] is made again without.
 #[inline(never)]
 fn load_path(
@@ -182,22 +182,26 @@ fn load_path(
     argv: u64,
     argc: usize,
     shares: bool,
-) -> crate::Result<(crate::proc::Loaded, Arc<Chan>)> {
+) -> crate::Result<(crate::proc::Loaded, Arc<Chan>, Arc<Chan>)> {
     let mut raw = [0u8; PATH_MAX];
     let path = copy_path(path, len, &mut raw)?;
     let file = Program::open(path)?;
-    let loaded = match file.interpreter()? {
-        None => load_exec(&file, core::iter::empty(), argv, argc, shares)?,
+    let (loaded, program) = match file.interpreter()? {
+        None => {
+            let none = core::iter::empty();
+            (load_exec(&file, none, argv, argc, shares)?, Arc::clone(&file.chan))
+        }
         Some((name, arg)) => {
             let interpreter = Program::open(name)?;
             if interpreter.start().starts_with(SCRIPT_MARK) {
                 return Err(ERR_BADHEADER);
             }
             let first = [Some(name), arg, Some(path)].into_iter().flatten();
-            load_exec(&interpreter, first, argv, argc, shares)?
+            let loaded = load_exec(&interpreter, first, argv, argc, shares)?;
+            (loaded, Arc::clone(&interpreter.chan))
         }
     };
-    Ok((loaded, Arc::clone(&file.chan)))
+    Ok((loaded, Arc::clone(&file.chan), program))
 }
 
 /// Build a new address space from `file` and the arguments: `first`, in place of the

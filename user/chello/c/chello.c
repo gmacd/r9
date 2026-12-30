@@ -1,8 +1,9 @@
 /* Prints its arguments and some numbers, for a check that knows what they are.
-   The status is the number of arguments. */
+   The status is the number of arguments.  With the one argument "abort" it aborts. */
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "check.h"
 
@@ -25,6 +26,8 @@ int chello_main(int argc, char **argv)
 	double sum = 0;
 	int all = 0;
 
+	if (argc == 2 && strcmp(argv[1], "abort") == 0)
+		abort();
 	for (int i = 0; i < 5; i++)
 		all += numbers[i];
 	for (int i = 0; i < 1000; i++)

@@ -36,6 +36,7 @@ extern crate alloc;
 
 mod commands;
 mod cons;
+mod crashes;
 mod crowd;
 mod disk;
 mod diskfs;
@@ -356,6 +357,7 @@ fn check_all() {
     shell::check();
     scripts::check();
     segments::check();
+    crashes::check();
     forks::check();
     texts::check();
     vectors::check();

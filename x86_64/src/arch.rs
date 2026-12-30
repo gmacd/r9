@@ -227,6 +227,14 @@ pub unsafe extern "Rust" fn arch_user_sp(_frame: usize) -> usize {
     panic!("x86_64: notes are not implemented");
 }
 
+/// Where the program with the registers in `context` is.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_links(
+    _context: *const port::arch::UserContext,
+) -> port::arch::Links {
+    panic!("x86_64: user mode is not implemented");
+}
+
 /// Keep the user context in `frame` and have the return enter a note handler.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_note_enter(

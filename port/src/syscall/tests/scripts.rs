@@ -99,6 +99,7 @@ fn a_script_runs_its_interpreter() {
             assert_eq!(live(conn), open);
             let info = crate::proc::info(up().expect("it runs")).expect("it runs");
             assert_eq!(info.name(27), "f1");
+            assert_eq!(crate::proc::path_for_test(info.pid), b"/bin/f2");
         });
     }
 }

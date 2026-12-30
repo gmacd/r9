@@ -63,7 +63,7 @@
 extern crate alloc;
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod allocator;
 mod copy;
@@ -140,6 +140,14 @@ extern "C" fn _start(argc: usize, argv: usize) -> ! {
 /// as the process.  Bytes that are not text end the process with a
 /// message: there is nowhere else for the error to go.
 pub fn args() -> impl Iterator<Item = &'static str> {
+    raw_args().map(|bytes| match core::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => exits("args: not text"),
+    })
+}
+
+/// The bytes of the [`args`].
+fn raw_args() -> impl Iterator<Item = &'static [u8]> {
     let argc = ARGC.load(Ordering::Relaxed);
     let argv = ARGV.load(Ordering::Relaxed);
     (0..argc).map(move |i| {
@@ -152,12 +160,7 @@ pub fn args() -> impl Iterator<Item = &'static str> {
         // SAFETY: the pair names `len` bytes the kernel wrote at the top
         // of the process's stack, in the segment the process runs in, so
         // the slice is whole and readable for as long as the process runs.
-        let bytes: &'static [u8] =
-            unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) };
-        match core::str::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(_) => exits("args: not text"),
-        }
+        unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) }
     })
 }
 
@@ -166,11 +169,32 @@ pub fn flags() -> Flags<'static, impl Iterator<Item = &'static str>> {
     Flags::new(args().skip(1))
 }
 
-/// The panic handler: a panic ends the process with `panic` as the reason
-/// its parent collects.
+/// Whether the program is ending in [`abort`].
+static IS_ABORTING: AtomicBool = AtomicBool::new(false);
+
+/// The panic handler: it ends the program by [`abort`], with the place of the panic and its
+/// message.
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    exits("panic")
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    match info.location() {
+        Some(at) => abort(format_args!("panicked at {at}: {}", info.message())),
+        None => abort(format_args!("panicked: {}", info.message())),
+    }
+}
+
+/// End the program as one that went wrong by its own fault: print `program: why` to
+/// descriptor 2, write what is buffered as far as that goes, and end with the status
+/// `panic`.  The kernel records the stack in `/proc/crash`.  When the program gets here again
+/// meanwhile, by a panic in the printing of `why`, it ends at once.  A note handler may call
+/// this.
+pub fn abort(why: core::fmt::Arguments) -> ! {
+    if !IS_ABORTING.swap(true, Ordering::Relaxed) {
+        let name = raw_args().next().and_then(|name| core::str::from_utf8(name).ok());
+        let name = path::base_name(name.unwrap_or("?"));
+        let _ = print_now(2, format_args!("{name}: {why}\n"));
+        output::flush_if_able();
+    }
+    syscall::trap_panic()
 }
 
 /// The most bytes the print buffer holds at once.

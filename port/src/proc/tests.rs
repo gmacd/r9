@@ -812,7 +812,8 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
             argv: 0,
             args,
         };
-        free_replaced(replace_image(loaded, name));
+        let path = [b"/bin/", name].concat();
+        free_replaced(replace_image(loaded, name, &path));
     };
     is(parent, "parent", b"");
     exec(b"cat", &[b"/bin/cat", b"", b"a b"]);
@@ -823,8 +824,13 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
     exec(b"ls", &[]);
     is(parent, "ls", b"");
     is(child, "cat", b"/bin/cat  a b");
+    assert_eq!(
+        (path_for_test(parent), path_for_test(child)),
+        (b"/bin/ls".into(), b"/bin/cat".into())
+    );
     assert_eq!(kproc("kernel", noop, 0), child + 1);
     is(child + 1, "kernel", b"");
+    assert_eq!(path_for_test(child + 1), b"");
     reset_for_test();
 }
 
@@ -856,7 +862,7 @@ fn an_exec_lets_go_of_shared_memory() {
         argv: 0,
         args: Args::join(&[]),
     };
-    free_replaced(replace_image(loaded, b"new"));
+    free_replaced(replace_image(loaded, b"new", b""));
     assert_eq!(shared_pages(), 0);
     reset_for_test();
 }

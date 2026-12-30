@@ -5,6 +5,7 @@
 //! or not.
 
 use super::*;
+use crate::dev::PATH_MAX;
 
 /// The most bytes of its arguments a process keeps.
 pub const ARGS_LEN: usize = 127;
@@ -53,6 +54,37 @@ impl Args {
     /// UTF-8.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+}
+
+/// The path of the program that a process runs, as its exec found it, or nothing for a process
+/// that came from no exec.
+#[derive(Clone, Copy)]
+pub struct ProgramPath {
+    bytes: [u8; PATH_MAX],
+    len: usize,
+}
+
+impl ProgramPath {
+    /// No path.
+    pub const fn new() -> ProgramPath {
+        ProgramPath { bytes: [0; PATH_MAX], len: 0 }
+    }
+
+    /// Make this `path`, which is the name of a Chan and so is no longer than [`PATH_MAX`].
+    pub fn set(&mut self, path: &[u8]) {
+        self.len = path.len().min(PATH_MAX);
+        self.bytes[..self.len].copy_from_slice(&path[..self.len]);
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl Default for ProgramPath {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

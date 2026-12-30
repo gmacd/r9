@@ -310,6 +310,10 @@ at 0x1b010
 at 0x10a40
 ```
 
+As built in T3: the oldest crash comes first. `text` is the path that the exec used, in the name space of the process that crashed. A process that no exec
+started, such as init, has no `text` line. For a script the first line has the script's name and `text` its interpreter. C's `abort` ends with the status
+`panic` too, where it had `abort` before.
+
 ### The messages of `ctl`
 
 | Message | In state | Does |

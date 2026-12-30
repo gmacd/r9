@@ -1,5 +1,5 @@
 //! The device of processes `#p`: Plan 9's `proc(3)`, a directory for each
-//! process, named by its pid in decimal, with six files.
+//! process, named by its pid in decimal, with six files, and the file `crash`.
 //!
 //! `status` reads as one line of fixed-width fields with a space between: the
 //! name, 27 bytes, and the state, 11, both filled up with spaces, and then, 11
@@ -27,6 +27,11 @@
 //! after it.  Of Plan 9's files, the read of `note` and the write of `noteid` are left
 //! out.
 //!
+//! `crash` reads as the last programs that a fault ended, the oldest first, each as
+//! [`Crash`](crate::proc::crash::Crash) says.  Writing `clear` to it, with space around it
+//! or not, forgets them.  An open that truncates does not.  One read is of one moment, but in a
+//! file read in pieces a crash that comes meanwhile can push the oldest out and shift the rest.
+//!
 //! The device keeps no state.  A qid holds the pid, and every call looks the
 //! process up again, so a file outlives its process but then only fails.  A
 //! process that has ended is not there, collected or not.  Pids count up in 64
@@ -46,9 +51,10 @@ use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{self, Dev, ERR_BADARG, ERR_NOENT, ERR_UNSUPPORTED, Name};
+use crate::proc::crash;
 use crate::proc::note::{self, Note};
 use crate::proc::{self, Pid, State};
-use crate::syscall::{OREAD, OTRUNC, OWRITE};
+use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The device of processes.
 pub struct Processes;
@@ -65,7 +71,11 @@ const LINE_MAX: usize = NAME_WIDTH + 1 + 12 + 2 * 21 + 3 * 12;
 /// The bits of a qid path below the pid, which hold the [`File`].
 const FILE_BITS: u32 = 3;
 
-/// What there is for each process, by the low bits of its qid path.
+/// The name of the file of the crashes, in the root.
+const CRASH_NAME: &str = "crash";
+
+/// What there is for each process, by the low bits of its qid path, and the file of the
+/// crashes, which only the root has.
 #[derive(Clone, Copy, PartialEq)]
 enum File {
     Dir = 0,
@@ -75,6 +85,7 @@ enum File {
     Note = 4,
     NoteGroup = 5,
     NoteId = 6,
+    Crash = 7,
 }
 
 impl File {
@@ -94,7 +105,7 @@ const FILES: [(File, &str); 6] = [
     (File::NoteId, "noteid"),
 ];
 
-const _: () = assert!(FILES.len() < 1 << FILE_BITS, "a qid path has no room for another file");
+const _: () = assert!(FILES.len() + 1 < 1 << FILE_BITS, "a qid path has no room for another file");
 
 /// The qid of `file` of the process `pid`.
 fn qid_of(pid: Pid, file: File) -> Qid {
@@ -113,6 +124,7 @@ fn file_at(qid: Qid) -> (Pid, File) {
     let path = qid.path;
     let file = match path & ((1 << FILE_BITS) - 1) {
         0 => File::Dir,
+        number if number == File::Crash as u64 => File::Crash,
         number => {
             let found = FILES.iter().find(|(file, _)| *file as u64 == number);
             found.expect("file_at: no file has the number").0
@@ -125,6 +137,11 @@ fn file_at(qid: Qid) -> (Pid, File) {
 /// path no process has.
 pub fn root_qid() -> Qid {
     qid_of(0, File::Dir)
+}
+
+/// The qid of the file of the crashes.
+fn crash_qid() -> Qid {
+    qid_of(0, File::Crash)
 }
 
 /// Whether `chan` names the root.
@@ -160,6 +177,35 @@ impl<const N: usize> Write for Text<N> {
         self.len += len;
         Ok(())
     }
+}
+
+impl<const N: usize> AsRef<str> for Text<N> {
+    fn as_ref(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+}
+
+/// What is left of a buffer for text of which the first `skip` bytes are not wanted.
+struct Window<'a> {
+    skip: u64,
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl Write for Window<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.len += read_at(s.as_bytes(), self.skip, &mut self.buf[self.len..]);
+        self.skip = self.skip.saturating_sub(s.len() as u64);
+        if self.len == self.buf.len() { Err(core::fmt::Error) } else { Ok(()) }
+    }
+}
+
+/// Read the crashes from `offset` on into `buf`, and return how much.
+#[inline(never)]
+fn read_crashes(offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    let mut window = Window { skip: offset, buf, len: 0 };
+    let _ = crash::all()?.iter().try_for_each(|crash| write!(window, "{crash}"));
+    Ok(window.len)
 }
 
 /// The name of the directory of the process `pid`.
@@ -217,6 +263,9 @@ impl Dev for Processes {
 
     fn walk(&self, dir: &Chan, elem: &[u8]) -> crate::Result<Node> {
         if is_root(dir) {
+            if elem == CRASH_NAME.as_bytes() {
+                return Ok(crash_qid().into());
+            }
             let pid = pid_of(elem).ok_or(ERR_NOENT)?;
             proc::info(pid)?;
             return Ok(qid_of(pid, File::Dir).into());
@@ -233,26 +282,34 @@ impl Dev for Processes {
             return dev::record_of(dev::PROC, chan.qid(), name.map_err(|_| ERR_NOENT)?).encode(buf);
         }
         let (pid, file) = file_of(chan);
+        if file == File::Crash {
+            return dev::record_of(dev::PROC, chan.qid(), CRASH_NAME).encode(buf);
+        }
         proc::info(pid)?;
         let dir = dir_name(pid)?;
         let name = FILES.iter().find(|(other, _)| *other == file).map_or(dir.as_str(), |f| f.1);
         dev::record_of(dev::PROC, chan.qid(), name).encode(buf)
     }
 
-    /// Each file goes one way.
+    /// Each file goes one way, but for that of the crashes.
     fn perm(&self, qid: Qid) -> u32 {
         match file_at(qid).1 {
             File::Dir => 0o555,
+            File::Crash => 0o666,
             file if file.is_written() => 0o222,
             _ => 0o444,
         }
     }
 
-    /// Open each file the one way it goes.  A create of one that is written
-    /// comes here with [`OTRUNC`], and there is nothing to truncate.
+    /// Open each file the one way it goes, and that of the crashes both ways.  A create of
+    /// one that is written comes here with [`OTRUNC`], and there is nothing to truncate.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         if !is_root(&chan) {
             let (pid, file) = file_of(&chan);
+            if file == File::Crash {
+                let is_right = mode == OREAD || matches!(mode & !OTRUNC, OWRITE | ORDWR);
+                return if is_right { Ok(chan) } else { Err(ERR_BADARG) };
+            }
             proc::info(pid)?;
             if file.is_written() {
                 return if mode & !OTRUNC == OWRITE { Ok(chan) } else { Err(ERR_BADARG) };
@@ -264,9 +321,14 @@ impl Dev for Processes {
     fn read(&self, chan: &Chan, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
         if is_root(chan) {
             let pids = proc::pids().into_iter().filter(|&pid| pid != 0);
-            let dirs =
-                pids.filter_map(|pid| Some((qid_of(pid, File::Dir), dir_name(pid).ok()?, 0)));
-            return dev::read_records_with_len(dev::PROC, offset, buf, dirs);
+            let entries = core::iter::once(None).chain(pids.map(Some)).map(|pid| {
+                let name = |args| Text::<20>::new(args);
+                match pid {
+                    None => (crash_qid(), name(format_args!("{CRASH_NAME}")), 0),
+                    Some(pid) => (qid_of(pid, File::Dir), name(format_args!("{pid}")), 0),
+                }
+            });
+            return dev::read_records_with_len(dev::PROC, offset, buf, entries);
         }
         let (pid, file) = file_of(chan);
         match file {
@@ -275,6 +337,7 @@ impl Dev for Processes {
                 let files = FILES.map(|(file, name)| (qid_of(pid, file), name));
                 dev::read_records(dev::PROC, offset, buf, &files)
             }
+            File::Crash => read_crashes(offset, buf),
             File::Status => Ok(read_at(status_line(&proc::info(pid)?).as_bytes(), offset, buf)),
             File::Args => Ok(read_at(proc::args(pid)?.as_bytes(), offset, buf)),
             File::NoteId => {
@@ -289,6 +352,13 @@ impl Dev for Processes {
     /// is looked up again in the hold that does it.
     fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
         let (pid, file) = file_of(chan);
+        if file == File::Crash {
+            if buf.trim_ascii() != b"clear" {
+                return Err(ERR_BADCTL);
+            }
+            crash::clear();
+            return Ok(buf.len());
+        }
         proc::info(pid)?;
         match file {
             File::Note => note::post(pid, &Note::new(buf)?)?,
@@ -450,17 +520,17 @@ mod tests {
     fn the_root_lists_the_live_processes() {
         let (_guard, _maker) = setup();
         let pids = [child("a"), child("dead"), kproc("kernel", |_| {}, 0)];
-        assert_eq!(listing(""), ["1", "2", "3", "4"]);
+        assert_eq!(listing(""), ["crash", "1", "2", "3", "4"]);
         end_for_test(pids[1]);
         assert!(with_table(|table| table.slot_of(pids[1]).is_some()));
-        assert_eq!(listing(""), ["1", "2", "4"]);
-        for pid in listing("") {
-            assert_eq!(listing(&pid), FILES.map(|(_, name)| name));
+        assert_eq!(listing(""), ["crash", "1", "2", "4"]);
+        for pid in &listing("")[1..] {
+            assert_eq!(listing(pid), FILES.map(|(_, name)| name));
         }
         for _ in 3..NPROC - 1 {
             child("filler");
         }
-        assert_eq!(listing("").len(), NPROC - 1);
+        assert_eq!(listing("").len(), NPROC);
     }
 
     /// The root reads in pieces, a whole record at a time and each once.
@@ -472,10 +542,10 @@ mod tests {
         }
         let root = open("", OREAD).expect("it opens");
         let mut buf = [0u8; 80];
-        for want in 1..=12 {
+        for want in ["crash".to_string()].into_iter().chain((1..=12).map(|pid| pid.to_string())) {
             let n = root.read_next(&mut buf).expect("it reads");
             let stat = ninep::Stat::decode(&buf[..n]).expect("one record");
-            assert_eq!(stat.name, want.to_string());
+            assert_eq!(stat.name, want);
         }
         assert_eq!(root.read_next(&mut buf), Ok(0));
         assert_eq!(root.read_at(0, &mut [0u8; 8]), Err(ninep::ERR_SHORT));
