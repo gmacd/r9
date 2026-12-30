@@ -86,7 +86,7 @@ Proposed: `diskfs` writes it only if the one that is there is older than the las
 
 For the choice after the board has shown step 1. No code yet.
 
-**Where the time of a request goes.** The board read 8 MiB past the file system in 1.31 s, which is 0.64 ms for each request of 4096 bytes. On four lines at 25 MHz the data with its checksums takes 0.33 ms of that. The other 0.31 ms are the command, the card's own delay, the copying through the controller's port, the interrupts and the system call. That split is computed, not measured, and part of the 0.31 ms grows with the length, so the figures below are the best case:
+**Where the time of a request goes.** The board read 8 MiB past the file system in 1.31 s, which is 0.64 ms for each request of 4096 bytes. On four lines at 25 MHz the data with its checksums takes 0.33 ms of that. The other 0.31 ms are the command, the card's own delay, the copying through the controller's port, the interrupts and the system call. That split is computed, not measured, and part of the 0.31 ms grows with the length, so the figures below are the best case. The column for 50 MHz takes it that the 0.31 ms stay as they are, which only the board can show:
 
 | bytes in a request | at 25 MHz | at 50 MHz |
 |---|---|---|
@@ -113,7 +113,7 @@ At 25 MHz the bus itself ends at 12.3 MB/s. So 16 KB gets most of what larger re
 
 1. *8192 bytes, within the limits of a call.* `PIECE` for the SD driver and the read of two blocks in `diskfs`. Small. For a file up to 8.4 MB/s in place of 6.4, a third more.
 2. *16 KB or more, with read-ahead in `diskfs`.* Also `IOUNIT` for disks. `diskfs` must see that a file is read from one end to the other, or it reads for nothing; with one process, a client waits while it does. Up to 10 MB/s, half more than now.
-3. *50 MHz.* By itself up to 8.7 MB/s, with step 2 up to 16.8. The card is asked with CMD6 whether it can, and is told to switch, and the controller is set for high speed. `reference/sd.md` doesn't cover this yet, so it comes first. It must fall back to 25 MHz for a card that can't, and needs the board, as QEMU has no timing that could go wrong.
+3. *50 MHz.* By itself up to 8.7 MB/s, with step 2 up to 16.8. The card is asked with CMD6 whether it can, and is told to switch, and the controller is set for high speed. What it needs is in `reference/sd-high-speed.md`: no tuning, delay or drive strength in the standard's registers on either board, but two registers of the Pi 5 outside the standard, which must be read on the board first. It must stay at 25 MHz for a card that can't, and go back to it for one that says it can and then gives errors, by a new start of the card. That is decided at boot, by reading the same blocks at both speeds. QEMU can show the order of the steps, and only the board whether it works.
 
 **Writes gain nothing from the first two.** `diskfs` writes one block at a time so that a loss of power leaves the old or the new, and a save writes blocks that aren't neighbours. The card's time to program, about 4 ms, is what counts there; steps 2 and 3 of this plan are what lowers their number.
 
