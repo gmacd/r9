@@ -585,7 +585,7 @@ as on the Pi, one waits for one turn of each other at most, as before. One compa
 | all four want one lock all the time, for each turn | 0.18 to 0.51 us | 0.80 to 0.82 us | 0.38 to 0.50 us |
 | what 99.9 % of those waits are under | 4 to 16 us | 16 us | 8 to 66 us |
 
-`selftest cost` shows no difference beyond its noise. The price is the third line: all that wait look at the same word. That is for a lock that is never free, which r9 has nowhere.
+`selftest cost` shows no difference beyond its noise, and with eight busy programs a typed key comes back as fast as before. Sound isn't measured, as QEMU has none for r9. The price is the third line: all that wait look at the same word. That is for a lock that is never free, which r9 has nowhere.
 "Whoever is first" is simpler still, but has no bound on the Pi. The user is free to choose it, or the queue; the Pi's numbers are not known (`lock:` in the boot's output gives them).
 
 Missed ticks count as one, and the next is always ahead of now. S-9 had them taken one after another, so that none was lost. But a tick whose handler takes longer than a period then

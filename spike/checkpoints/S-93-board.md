@@ -10,7 +10,14 @@ It shows whether the lock of decision 93 is as good on the Pi as the one before,
 
     selftest cost
 
+Then sound, with eight programs that compute beside it. QEMU has no sound for r9, so only the Pi can show this:
+
+    for(i in 1 2 3 4 5 6 7 8) { while(~ a a) x=a & }
+    cat /dev/audiostat
+    tone 440 20
+    cat /dev/audiostat
+
 Then Ctrl-], and keep `target/netboot-uart.log` of each under its own name.
 
-- **See:** a line `lock: 4 cpus take it 80000 times in ... us` at the start, and three lines `cost:`.
-- **What it decides:** the longest wait and `cost:` should be about the same for both. If the new lock's longest wait is several times that of the old, tell so: decision 93 is then open again.
+- **See:** a line `lock: 4 cpus take it 80000 times in ... us` at the start, and three lines `cost:`. The number after `gaps` before and after the tone.
+- **What it decides:** the longest wait and `cost:` should be about the same for both, and the new lock should have no more gaps than the old. If the new lock's longest wait is several times that of the old, tell so: decision 93 is then open again.
