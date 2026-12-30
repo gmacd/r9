@@ -12,7 +12,6 @@ cd "$(dirname "$0")/.." || exit 1
 cargo xtask dist --arch aarch64 --doom "$wad" || exit 1
 args=$(cargo xtask qemu-args --arch aarch64 --machine "$machine" --no-windows) || exit 1
 log=$(mktemp)
-# In a directory of its own, so that a grep over /tmp/* does not read the keys.
 fifo=$(mktemp -d)/keys
 mkfifo "$fifo" || exit 1
 pid=

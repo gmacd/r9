@@ -93,7 +93,8 @@ and review the file server; then M7-T5 to T7.
 
 The Pi 500+, its serial probe and the netboot server stay with the
 laptop. Last run on the board: the build before the shell passed
-`netboot --expect spike/boot-expect/virt.txt`. The shell's typed boot
+`netboot --expect spike/boot-expect/virt.txt` (for the board it is
+`raspi4b.txt` now). The shell's typed boot
 check has not run on hardware. The board's live device tree is kept
 out of git: it holds a serial number and addresses.
 

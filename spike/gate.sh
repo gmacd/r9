@@ -16,7 +16,10 @@ nowarn cargo xtask dist --arch riscv64
 nowarn cargo xtask clippy --arch x86-64
 nowarn cargo xtask clippy --arch riscv64
 nowarn cargo xtask test
-run spike/boot-check.sh raspi4b raspi4b-sd virt virt-8g
+# One after another: side by side three of ten rounds failed on a busy host.
+for m in $(ls spike/boot-expect | sed -n 's/^virt-[st].*/virt/; s/\.txt$//; p' | grep -v '\.in$' | sort -u); do
+    run spike/boot-check.sh "$m"
+done
 run spike/reset-check.sh
 run spike/disk-check.sh virt
 run spike/disk-check.sh virt fs

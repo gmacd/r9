@@ -63,7 +63,6 @@ if [ $# -gt 1 ] || [ "$machine" = virt ]; then
     exit
 fi
 expect="$root/spike/boot-expect/$machine.txt"
-log=$(mktemp)
 # raspi4b takes twice as long as virt, and longer on a busy host.
 case "$machine" in
 raspi4b*) limit=${BOOT_TIMEOUT:-240} ;;
@@ -118,6 +117,7 @@ make_disk() {
 }
 
 # virt-8g is the machine without a screen and USB, and with disks.
+log=
 disk=
 files=
 tree=
@@ -126,6 +126,7 @@ pid=
 followers=
 trap 'kill -9 $pid $followers 2>/dev/null; rm -rf "$log" "$disk" "$files" "$tree" "${fifo%/*}"' EXIT
 trap 'exit 1' HUP INT TERM
+log=$(mktemp)
 if [ "$machine" = virt-8g ]; then
     disk=$(mktemp)
     files=$(mktemp)
@@ -160,7 +161,6 @@ fi
 input="$root/spike/boot-expect/$machine.in"
 # How often to look, five times a second, before keys are typed again.
 AGAIN=100
-# In a directory of its own, so that a grep over /tmp/* does not read the keys.
 fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
 monitor=none
@@ -212,7 +212,11 @@ last=$(tail -n 1 "$expect")
 again=
 typed=0
 i=0
+# QEMU can end while keys are typed.
+trap '' PIPE
+ended=
 while [ $i -lt $((limit * 5)) ]; do
+    kill -0 $pid 2>/dev/null || { ended=yes; break; }
     if grep -q -e "panic" -e "selftest: failed" "$log" || grep -qF -e "$last" "$log"; then break; fi
     wanted=${next%%|*}
     if [ -n "$next" ] && grep -qF -e "${wanted#[~+]}$cr" "$log"; then
@@ -253,6 +257,9 @@ fi
 rm -r "${fifo%/*}"
 
 status=0
+if [ -n "$ended" ]; then
+    echo "boot-check $machine: QEMU ended by itself"; status=1
+fi
 if grep -q -i "panic" "$log"; then
     echo "boot-check $machine: panic"; status=1
 fi
