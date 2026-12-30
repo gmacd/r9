@@ -4,6 +4,7 @@ use super::*;
 use crate::mach::MAX_CPUS;
 use core::sync::atomic::AtomicUsize;
 
+pub(crate) mod broken;
 pub(crate) mod load;
 mod smp;
 mod text;
@@ -807,6 +808,7 @@ fn an_exec_names_the_process_and_a_fork_copies_the_name() {
         let loaded = Loaded {
             aspace: aspace(),
             text: None,
+            file: None,
             segments,
             entry: 0,
             sp: 0,
@@ -881,6 +883,7 @@ fn an_exec_lets_go_of_shared_memory() {
     let loaded = Loaded {
         aspace,
         text: None,
+        file: None,
         segments,
         entry: 0,
         sp: 0,

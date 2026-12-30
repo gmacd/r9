@@ -72,6 +72,16 @@ impl<'a> Names<'a> {
         Self::checked(bytes).ok_or(Error::BadNames)
     }
 
+    /// The table at the start of `bytes`, whatever follows it.
+    pub fn parse_first(bytes: &'a [u8]) -> Result<Self, Error> {
+        let len = |at| u32_at(bytes, at).and_then(|len| usize::try_from(len).ok());
+        let entries = len(16).and_then(|count| count.checked_mul(ENTRY_LEN));
+        let end = entries
+            .zip(len(20))
+            .and_then(|(entries, names)| HEADER_LEN.checked_add(entries)?.checked_add(names));
+        Self::parse(end.and_then(|end| bytes.get(..end)).ok_or(Error::BadNames)?)
+    }
+
     /// The table, unless it breaks a rule of the format.
     fn checked(bytes: &'a [u8]) -> Option<Self> {
         if bytes.len() > LEN_MAX

@@ -21,7 +21,8 @@
 //! It refuses a file that has one already, which `-F` replaces.
 //!
 //! The server is a child, which answers one request at a time.  It ends when nothing is
-//! mounted from it and it is not posted.  Every change is on the disk before its reply is
+//! mounted from it, it is not posted, and nobody has a file of it open, as a program that was
+//! started from it has its own for as long as it runs.  Every change is on the disk before its reply is
 //! sent, so a server that is killed leaves at worst what `-r` repairs.  When the disk
 //! fails to write, or to read in the middle of a change, all changes are refused from then on,
 //! and files can still be read.

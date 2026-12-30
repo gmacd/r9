@@ -14,6 +14,10 @@ pub struct Function {
     name: String,
 }
 
+/// The section of the kernel's first steps, which are labels in assembly and call nothing that
+/// returns once there are stacks to walk.
+const BOOT_CODE: &str = ".text.boot";
+
 /// The functions of the ELF file `elf`, in the order of their addresses.
 pub fn functions(elf: &Path, verbose: bool) -> Result<Vec<Function>> {
     let mut cmd = Command::new(llvm_tool("NM", "llvm-nm"));
@@ -29,7 +33,7 @@ fn parse(text: &str) -> Result<Vec<Function>> {
     let mut functions = Vec::new();
     for line in text.lines() {
         let mut fields = line.rsplitn(7, '|').map(str::trim);
-        let (Some(_), Some(_), Some(len), Some(kind), Some(class), Some(start), Some(name)) = (
+        let (Some(section), Some(_), Some(len), Some(kind), Some(class), Some(start), Some(name)) = (
             fields.next(),
             fields.next(),
             fields.next(),
@@ -40,6 +44,9 @@ fn parse(text: &str) -> Result<Vec<Function>> {
         ) else {
             continue;
         };
+        if section == BOOT_CODE {
+            continue;
+        }
         if kind != "FUNC" {
             if matches!(class, "t" | "T" | "w" | "W") && !name.starts_with('$') {
                 return Err(format!("{name}: in the text, and has no .type and .size").into());

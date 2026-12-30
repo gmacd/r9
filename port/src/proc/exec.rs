@@ -23,8 +23,11 @@ pub const ERR_CUT_SHORT: &str = "load: the file ends early";
 /// another process had read before.
 pub const ERR_CHANGED: &str = "load: the file changed";
 
+/// The error string for a machine that has no address space left, or no page to start one with.
+pub(super) const ERR_NOSPACE: &str = "load: cannot make the address space";
+
 /// The error string for a load that finds no page.
-const ERR_NOPAGES: &str = "load: out of memory for pages";
+pub(super) const ERR_NOPAGES: &str = "load: out of memory for pages";
 
 /// The most bytes a load maps in one call, which zeroes them with interrupts
 /// masked: 64 pages.
@@ -97,13 +100,15 @@ impl Argument<'_> {
 }
 
 /// A user image loaded into a fresh address space: the space itself, the hold on
-/// the text it maps, the segments it holds, the address the program enters at, the stack
+/// the text it maps, the file it came from when that is an open one, the segments it holds, the
+/// address the program enters at, the stack
 /// pointer it enters with, and the argument count and argument array
 /// address its entry takes in x0 and x1, and the arguments as the process
 /// keeps them.
 pub struct Loaded {
     pub aspace: AddrSpace,
     pub text: Option<Hold>,
+    pub file: Option<Arc<Chan>>,
     pub segments: Segments,
     pub entry: usize,
     pub sp: usize,
@@ -114,10 +119,10 @@ pub struct Loaded {
 
 impl Loaded {
     /// Free the image, which nobody will run, as [`discard_aspace`] does, and then let go of
-    /// its text.
+    /// its text and its file.
     pub fn discard(self) {
         discard_aspace(self.aspace);
-        drop(self.text);
+        drop((self.text, self.file));
     }
 }
 
@@ -185,7 +190,8 @@ fn read_full(image: &dyn Image, offset: u64, buf: &mut [u8]) -> crate::Result<()
 /// and the free pages.  No address space is made until the headers have been
 /// read and the segments found to fit, and a page is mapped only when the bytes
 /// for it have come.  On any failure the space built so far is discarded with
-/// [`discard_aspace`] and the error returned.
+/// [`discard_aspace`] and the error returned.  Whoever has the file open adds that to what is
+/// loaded.
 ///
 /// `edition` is what the file held before the first read of it, whoever made that.  With one,
 /// the text is shared, as [`text`](super::text) says: that of a process that runs the same is
@@ -211,7 +217,7 @@ pub fn load_program(
     let exec = parsed.as_ref().map_err(|err| *err)?;
     let mut segments = Segments::new();
     lay_out(exec, &mut segments)?;
-    let aspace = aspace_make().ok_or("load: cannot make the address space")?;
+    let aspace = aspace_make().ok_or(ERR_NOSPACE)?;
     let (text, Placed { sp, argv, args: kept }) =
         match fill(aspace, exec.loads(), image, edition, args, &mut buf) {
             Ok(filled) => filled,
@@ -221,7 +227,8 @@ pub fn load_program(
             }
         };
     let (text, entry) = (Some(text), exec.entry());
-    Ok(Loaded { aspace, text, segments, entry, sp, argc: args.len(), argv, args: kept })
+    let argc = args.len();
+    Ok(Loaded { aspace, text, file: None, segments, entry, sp, argc, argv, args: kept })
 }
 
 /// Do as [`load_program`] does for a program that the kernel itself starts with `args`.
@@ -384,9 +391,9 @@ fn load_own() {
 
 /// Give the running process a new image, as an exec does: the process keeps its
 /// identity, its descriptors and its parent, but takes `loaded`'s address space,
-/// text, segments and arguments, the name `name` and the program `path`, whose file held `edition` before
-/// it was read, and has no note handler.  The address
-/// space the process ran before comes back, with its text and what is attached there, for
+/// text, file, segments and arguments, the name `name` and the program `path`, whose file held
+/// `edition` before it was read, and has no note handler and no registers yet.  The address
+/// space the process ran before comes back, with its text, its file and what is attached there, for
 /// [`free_replaced`], and the caller must
 /// switch the machine to `loaded.aspace` before it enters the new image, since until
 /// then the machine still translates user addresses through the space the process ran
@@ -406,6 +413,7 @@ pub fn replace_image(
             .replace(loaded.aspace)
             .expect("replace_image: process has no address space");
         proc.segments = loaded.segments;
+        proc.has_registers = false;
         let len = name.len().min(NAME_LEN);
         proc.name = [0; NAME_LEN];
         proc.name[..len].copy_from_slice(&name[..len]);
@@ -415,7 +423,8 @@ pub fn replace_image(
             notes.forget_handler();
         }
         let text = core::mem::replace(&mut proc.text, loaded.text);
-        Replaced::new(old, core::mem::take(&mut proc.attached), text)
+        let file = core::mem::replace(&mut proc.file, loaded.file);
+        Replaced::new(old, core::mem::take(&mut proc.attached), text, file)
     })
 }
 

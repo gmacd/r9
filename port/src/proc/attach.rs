@@ -28,6 +28,13 @@ pub(super) struct Attached {
     memory: Arc<Shared>,
 }
 
+impl Attached {
+    /// Where it is mapped, and how many hold the memory.
+    pub(super) fn with_holders(&self) -> (Segment, usize) {
+        (self.segment, Arc::strong_count(&self.memory))
+    }
+}
+
 /// All that is in the user memory of a process: its own segments and what it has
 /// attached.
 pub struct Layout<'a> {
@@ -47,6 +54,13 @@ impl<'a> Layout<'a> {
     /// The segment that holds `addr`, or `None` when none does.
     pub fn find(&self, addr: usize) -> Option<&'a Segment> {
         self.iter().find(|seg| seg.contains(addr))
+    }
+
+    /// The segment that holds `addr`, or `None` when none does or it is the memory of a device.
+    pub(super) fn readable(&self, addr: usize) -> Option<&'a Segment> {
+        let holds = |held: &&Attached| held.segment.contains(addr) && !held.memory.is_device();
+        let attached = || self.attached.iter().find(holds).map(|held| &held.segment);
+        self.own.find(addr).or_else(attached)
     }
 
     /// The segment of the stack, or `None` for a process without one.
@@ -130,19 +144,29 @@ pub fn detach(addr: usize) -> crate::Result<()> {
     Ok(())
 }
 
+/// Run `f` with the process `pid`, under the table's lock.
+fn with_ending<R>(pid: Pid, f: impl FnOnce(&mut Proc) -> R) -> R {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("attach: an ending process has no slot");
+        f(&mut table.procs[idx])
+    })
+}
+
 /// Unmap all shared memory from the process `pid`, which is ending and so runs its program
-/// no more, and the text of that program, and let go of them.
+/// no more, and let go of it.
 pub(super) fn detach_all(pid: Pid) {
-    let (attached, text, aspace) = with_table(|table| {
-        let idx = table.slot_of(pid).expect("detach_all: process has no slot");
-        let proc = &mut table.procs[idx];
-        (core::mem::take(&mut proc.attached), proc.text.take(), proc.aspace)
-    });
+    let (attached, aspace) =
+        with_ending(pid, |proc| (core::mem::take(&mut proc.attached), proc.aspace));
     if let Some(aspace) = aspace {
         unmap_all(attached, aspace);
-        if let Some(text) = text {
-            text.unmap(aspace);
-        }
+    }
+}
+
+/// Unmap the text of its program from the process `pid`, which is ending, and let go of it.
+pub(super) fn drop_text(pid: Pid) {
+    let (text, aspace) = with_ending(pid, |proc| (proc.text.take(), proc.aspace));
+    if let (Some(text), Some(aspace)) = (text, aspace) {
+        text.unmap(aspace);
     }
 }
 
@@ -159,20 +183,26 @@ pub struct Replaced {
     aspace: AddrSpace,
     attached: Vec<Attached>,
     text: Option<Hold>,
+    file: Option<Arc<Chan>>,
 }
 
 impl Replaced {
-    pub(super) fn new(aspace: AddrSpace, attached: Vec<Attached>, text: Option<Hold>) -> Replaced {
-        Replaced { aspace, attached, text }
+    pub(super) fn new(
+        aspace: AddrSpace,
+        attached: Vec<Attached>,
+        text: Option<Hold>,
+        file: Option<Arc<Chan>>,
+    ) -> Replaced {
+        Replaced { aspace, attached, text, file }
     }
 }
 
 /// Free the address space `old`, once what was attached there is unmapped, and then let go of
-/// its text.
+/// its text and close its file, which may sleep.
 pub fn free_replaced(old: Replaced) {
     unmap_all(old.attached, old.aspace);
     aspace_free(old.aspace);
-    drop(old.text);
+    drop((old.text, old.file));
 }
 
 /// Free `child`, the space of a fork that has failed, where [`share`] mapped `attached`.  The

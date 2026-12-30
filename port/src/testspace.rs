@@ -410,6 +410,15 @@ pub(crate) fn fill(aspace: usize, addr: usize, src: &[u8]) -> bool {
     aside(|| with_space(aspace, fill)).unwrap_or(false)
 }
 
+/// Copy what `aspace` has at `addr` into `dst`, or give `false` when a page of it is not mapped.
+pub(crate) fn read(aspace: usize, addr: usize, dst: &mut [u8]) -> bool {
+    let pages = pages(aspace);
+    dst.iter_mut().zip(addr..).all(|(byte, at)| {
+        let page = pages.get(&(at - at % PAGE_SIZE_4K));
+        page.map(|page| *byte = page.bytes.get(at % PAGE_SIZE_4K).copied().unwrap_or(0)).is_some()
+    })
+}
+
 /// The `len` bytes at `addr` in `aspace`, which must be mapped.
 pub(crate) fn bytes(aspace: usize, addr: usize, len: usize) -> Vec<u8> {
     let read = |space: &mut Space| {

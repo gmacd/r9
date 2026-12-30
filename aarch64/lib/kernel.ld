@@ -32,10 +32,17 @@ SECTIONS {
 	. = ALIGN(2097152);
 	.rodata : ALIGN(2097152) {
 		*(.rodata* .gnu.linkonce.r.*)
-		. = ALIGN(2097152);
 	}
 	PROVIDE(rodata_pa = LOADADDR(.rodata));
-	PROVIDE(erodata_pa = LOADADDR(.rodata) + SIZEOF(.rodata));
+
+	/* Room for the names of the functions, which xtask puts here once they are known */
+	.r9.names : ALIGN(4096) {
+		BYTE(0)
+		. += 393216;
+		. = ALIGN(2097152);
+	}
+	PROVIDE(names_pa = LOADADDR(.r9.names));
+	PROVIDE(erodata_pa = LOADADDR(.r9.names) + SIZEOF(.r9.names));
 
 
 	/* Group data and bss */

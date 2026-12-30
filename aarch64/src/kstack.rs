@@ -14,7 +14,7 @@ use port::{
 };
 
 /// A slot is 32 KiB: the 16 KiB guard below, then the 16 KiB stack.
-const SLOT_SIZE: usize = 32 * 1024;
+pub const SLOT_SIZE: usize = 32 * 1024;
 
 /// The stack half of a slot, and so the size of a stack.
 const STACK_SIZE: usize = 16 * 1024;
@@ -234,6 +234,19 @@ pub fn slot_top_at(sp: usize) -> usize {
     (sp & !(SLOT_SIZE - 1)) + SLOT_SIZE
 }
 
+/// Whether `address` is in the stack half of a slot, be it one of the region, that of the stack the
+/// boot starts on, or one for a panic.  The page need not be mapped.
+#[cfg(not(test))]
+pub fn is_in_stack(address: usize) -> bool {
+    unsafe extern "C" {
+        static boot_stack: [u8; SLOT_SIZE];
+    }
+    let boot = (&raw const boot_stack).addr();
+    let slots =
+        [slot_va(0)..slot_va(NUM_SLOTS), boot..boot + SLOT_SIZE, crate::trap::emergency_stacks()];
+    address & STACK_SIZE != 0 && slots.iter().any(|slots| slots.contains(&address))
+}
+
 /// Set SP to `stack_top` and call `f`, which never returns, with `arg` in
 /// x0.  The old stack is left behind and `stack_top` belongs to `f` for as
 /// long as it runs.  The arguments arrive in the ABI registers: x0
@@ -305,8 +318,8 @@ mod tests {
     }
 
     /// Every address of a slot's stack half has that slot's top as the tile
-    /// boundary above it, which is what the exec entry resets the kernel
-    /// stack to.
+    /// boundary above it, which is what the first entry to a program resets
+    /// the kernel stack to.
     #[test]
     fn slot_top_at_finds_the_slot_top() {
         for idx in 0..NUM_SLOTS {

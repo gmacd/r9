@@ -280,6 +280,16 @@ a return address up as address - 4: a call that never returns may be the last in
 **In a note handler.** The handler starts with x29 = 0, so the chain ends in it. When one runs at the fault, the record goes on with a line `in note`, and then `pc`, `lr` and `at` lines
 of the context that the note interrupted, which the kernel keeps. Both chains together have at most 32 frames.
 
+**The kernel's own panics**, as built in T12. After the message the kernel prints `stack:` and a line for each function, by the same table and in the same form as `stack` does.
+
+- Only functions that call others have records (decision 92), so the caller of a leaf that faults is `perhaps`.
+- `xtask dist` checks the records, makes the table, and puts it into a section `.r9.names` behind the constants. The linker script keeps at least 384 KiB for it; the table
+  is 245 KB today. A longer one ends the build with an error. The kernel checks its sum before it uses it; without it there are addresses only.
+- A record is read only if it is in a kernel stack, aligned, and its page is mapped, which the kernel asks the MMU with `at s1e1r`. In one stack each must be above the last. At most 32.
+- `trap_entry` points x29 to the x29 and x30 that it saves, so an interrupt is in the chain. A line `in an exception, which interrupted` comes before the pc that it interrupted.
+- The stack is printed after the devices are stopped. A second panic on the way there prints its message, no stack, and stops.
+- Not there: the stacks of the other CPUs, and names before the MMU is on.
+
 ### The files
 
 `devproc` has 3 bits for a file and uses 6 of 7 numbers. It needs 5 bits. New files:
@@ -293,9 +303,24 @@ of the context that the note interrupted, which the kernel keeps. Both chains to
 | `fd` | the current directory, then Plan 9's line for each descriptor | |
 | `text` | the file that was executed, opened to read | |
 | `syscall` | the call the process is in or was stopped at, as text | |
-| `ctl` | the pid, then why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `note <text>`, `fault: ...` | the messages below |
+| `ctl` | the pid, then why it is stopped, on one line: `stop`, `hang`, `breakpoint`, `step`, `syscall`, `note <text>`, `broken <why>` | the messages below |
 | `/proc/crash` (in the root) | the last 8 crashes | `clear` |
 | `/proc/broken` (in the root) | how many Broken processes are kept at most | a number, 0 to 8 |
+
+What the table leaves open, settled for T5 (proc(3) and dup(3) in the manuals, and our own code):
+
+- **Offsets.** `mem` takes the offset as the address. A read ends early at the end of the segment, and at a page that can't be read any more because the process went on; when that is so at
+  the first byte it fails. An address in no segment gives `bad address`, and so does the memory of a device, whose reads may change it and are slow. The other files are made
+  anew at each read, and give what is at the offset. So a line may be cut in two when the process changes between two reads; one read with room for all has one state, but for `mem`.
+- **`segment`.** The type (`Text`, `Data`, `Bss`, `Stack`, `Shared`), 6 wide; `R` or a blank; start and end, 16 hex digits each; the count, 4 wide; a space between
+  each and the next. The program's own come first and then the attached. Text and shared memory have a count of the holders: for text the processes that run it and loads
+  under way, for shared memory the processes and the open files that keep it. All else is the process's own and has 1, also when pages are still to be copied after a fork. An empty `Bss` is listed.
+- **`fd`.** The name of the current directory; then for each descriptor its number, `r`, `w` or `rw`, the letter of the device, the number of the tree in it, the qid as `(path version type)` with path and type in hex, the
+  I/O unit, the offset and the name. The I/O unit is 8192 for all, as no call of ours moves more. A process that is ending, or one of the kernel, has an empty file.
+- **`text`.** The file that the last exec opened, kept open for as long as a process runs it. For a script that is the interpreter, whose names go with the memory. A file that was
+  removed or replaced meanwhile is still the one that runs; one that was written in place shows the new bytes. It costs no message at an exec, but one descriptor of its server for each program that runs. It is closed
+  where the current directory is, after the descriptors. The programs that the kernel starts at boot come from its archive and have none: `process has no text`.
+- **`regs`.** pstate is SPSR_EL1 of the frame, sp is SP_EL0. The registers are as at the entry to the kernel: in a call x0 to x5 and x8 are its arguments and number.
 
 The read of `ctl` is ours. 9front gives the pid there, so ours begins with it, and a program that wants the number still finds it. Plan 9's debugger learns the
 reason from `note` instead, and must take the note away; with ours a breakpoint is no note, and nothing need be taken. A record of `/proc/crash`, with a blank line after each:
@@ -344,6 +369,21 @@ stop, a note stops the process before it is delivered, as Plan 9's manual has it
 stops it, except under `startsyscall`. One process at a time can wait for a target; a second gets `in use`. An interrupted wait leaves the stop pending. If the debugger dies, the process stays
 Stopped, and a `start` from the shell frees it.
 
+What that leaves open, settled for T6:
+
+- **`start` while another waits.** It ends the other's wait with `process not stopped`, whether the stop was pending or had just come. Else the other would wait for a stop that is over.
+  A waiter is told what became of its wait when that happens, and doesn't look at the target later.
+- **`stop` for one that is Stopped** returns at once, and leaves no mark. `stop`, `waitstop` and `startstop` that fail with `in use` have done nothing.
+- **A note under a wait.** After `start` or `startstop` that one note is delivered, though somebody waits. The next note stops the process again. A note that the handler caused itself, and a kill, end the process without a stop.
+- **`stop` to oneself** is taken: the call returns, and the process is Stopped on its way back to the program. `waitstop` to oneself waits until a note.
+- **`hang`.** The registers must be there at the stop, but an exec used to enter its program with no frame. It now writes the program's first registers over the frame of its own call, and goes back through that.
+  So any stop that is pending at an exec comes before the first instruction, too.
+- **A process that has not run yet** (a fork's child, a program of the boot) has no frame, so it can't stop before its first instruction. It enters its program and stops at its next interrupt or call.
+- **The read of `ctl`** gives the pid, then a blank and the reason when there is one, and a newline. A stop that is pending shows as `pending`, so that `stack` can tell whether somebody else asked. Of a note, the text up to the first newline.
+- **`status`** says `Stopped`. **Kernel processes** refuse all these messages, as `kill`: `permission denied`.
+- **Who may write.** Anybody, as with `kill`; `ctl` opens to read, to write, or both.
+- **A stopped file server** holds its clients, and a kill of a client doesn't end that. `start` or `kill` the server. A debugger must not use files of the server it has stopped.
+
 ### States
 
 - **Stopped**: the process stops itself in `note::before_user`, the one place that every way to user mode goes through. So it holds no lock and is
@@ -352,10 +392,11 @@ Stopped, and a `start` from the shell frees it.
   thing to look at, so `stop` and `waitstop` also return when the process is asleep with the mark set. Such a process is *still*: it runs
   no instruction of its own before it stops. Here we leave Plan 9, where they wait until the call ends. Plan 9 allows reads in any state and so doesn't need this; our reads need
   a process that is still.
-- **Broken**: after a fault, the process closes its files, gives its status to its parent, and then sleeps in the kernel with its memory, text and
-  registers kept. Only a fault leaves one, never a kill or a note. Only `kill` wakes it, and it ends by the usual way. Its pid stays in `/proc`, and `fd` is empty. When there are too many, the oldest is
-  killed. **When there is no page or no process slot left, all are killed**, and a request that may sleep waits for their end and is tried once more; one that may not fails as today. `stop` and `waitstop` return at once for it, notes to it are refused, and its children are those of a
-  process that has ended. The parent's `await` takes the status without freeing the slot.
+- **Broken**: after a fault, the process closes its files, gives its status to its parent, and stays with its memory, text and
+  registers. Only a fault leaves one, never a kill or a note. Its pid stays in `/proc`, and `fd` is empty. When there are too many, the oldest is
+  ended. **When there is no page or no process slot left, all are ended**, and the request is tried once more. `stop` and `waitstop` return at once for it, notes to it are refused, and its children are those of a
+  process that has ended. The parent's `await` takes the status without freeing the slot. **As built** (T7, decision 75): it never runs again, and whoever ends it frees it at once. It also closes the file of its program and lets go of attached memory, so
+  `text` fails and its end waits for nobody. The read of `ctl` gives `broken` and the reason.
 
 ### Locks, when the process is on another CPU
 
@@ -363,7 +404,8 @@ Stopped, and a `start` from the shell frees it.
 
 1. **Registers and memory are read only from a process that is Stopped, Broken or Sleeping, and that no CPU has** (`cpu` is `None`). Else
    the read fails with `process is running`. Its frame is then at the top of its kernel stack, and no CPU has its space loaded.
-   A process that has never been in user mode has no frame, and fails too.
+   A process that has never been in user mode has no frame, and fails too, with `process has no registers`. **Corrected** (T5): for the child
+   of a fork the frame was not at the top, since its way to user mode left the kernel stack as deep as it was. It now starts at the top, as after an exec.
 2. **Each page is copied in one hold of `procs`**, into or from a buffer of the kernel, at most 4 KiB. The copy to the caller comes after the
    hold. So the process can neither run, nor end and lose its pages, during a copy. There is no count to give back, and no pin. The
    order `procs`, `as_roots`, `page_alloc` goes from left to right, but `as_roots` inside `procs` is new, and belongs in the audit.

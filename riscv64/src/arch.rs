@@ -163,6 +163,17 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
     panic!("riscv64: address spaces are not implemented");
 }
 
+/// Copy `len` bytes at the address space's user address `addr` to the kernel's `dst`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_aspace_copy_out(
+    _aspace: usize,
+    _addr: usize,
+    _dst: *mut u8,
+    _len: usize,
+) -> bool {
+    panic!("riscv64: address spaces are not implemented");
+}
+
 /// Map the next pages of one address space, from an address up, in another too.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_fork_pages(
@@ -210,6 +221,18 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
     panic!("riscv64: user mode is not implemented");
 }
 
+/// Have the return from the system call with the trap frame `frame` start a program.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_start(
+    _frame: usize,
+    _entry: usize,
+    _sp: usize,
+    _argc: usize,
+    _argv: usize,
+) {
+    panic!("riscv64: user mode is not implemented");
+}
+
 /// Make the saved user state a child of a fork starts from: the machine's
 /// copy of the trap frame the handle `frame` — the machine's opaque handle
 /// to the current system call's trap frame — names, with the call's
@@ -236,6 +259,15 @@ pub unsafe extern "Rust" fn arch_enter_user_state(_handle: usize) {
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_user_sp(_frame: usize) -> usize {
     panic!("riscv64: notes are not implemented");
+}
+
+/// The user registers at the top of the kernel stack `stack`.
+#[unsafe(no_mangle)]
+pub unsafe extern "Rust" fn arch_user_registers(
+    _stack: usize,
+    _registers: *mut port::arch::UserRegisters,
+) {
+    panic!("riscv64: user mode is not implemented");
 }
 
 /// Where the program with the registers in `context` is.

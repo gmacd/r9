@@ -470,7 +470,7 @@ fn check_message() {
     check_stuck_pipes();
 
     let record = crash(PANIC, || {
-        expect(libr9::on_note(|_| panic!("in a handler")), "no room for a handler");
+        libr9::notify(Some(panic_at_length));
         expect(libr9::close(2), "a close");
         let own = libr9::own_pid().unwrap_or(0);
         send(own, "note", "crash");
@@ -498,6 +498,38 @@ fn check_stuck_pipes() {
     };
     stuck(false, 1);
     stuck(true, MORE_THAN_A_PIPE);
+    check_stuck_handler(false);
+    check_stuck_handler(true);
+}
+
+/// A note handler that panics with a long message.
+extern "C" fn panic_at_length(_: *const u8, _: usize) -> ! {
+    panic!("{:1$}", black_box(1), MORE_THAN_A_PIPE)
+}
+
+/// So does one that panics in a note handler.  What it says is written after its end, as far as
+/// somebody reads it.
+fn check_stuck_handler(is_read: bool) {
+    let made = libr9::pipe().unwrap_or_else(|| libr9::exits("selftest: a pipe was not made"));
+    let (r, w) = made;
+    if !is_read {
+        expect(libr9::close(r), "a close");
+    }
+    let record = crash(PANIC, || {
+        libr9::notify(Some(panic_at_length));
+        expect(libr9::dup(w, 2) == Some(2) && libr9::close(w), "a dup");
+        send(libr9::own_pid().unwrap_or(0), "note", "crash");
+        libr9::exits("no note came")
+    });
+    expect(record.interrupted.is_some(), "a stuck panic in a handler");
+    expect(libr9::close(w), "a close");
+    if is_read {
+        let (mut len, mut piece) = (0, [0; 512]);
+        while let Some(n) = libr9::read(r, &mut piece).filter(|&n| n > 0) {
+            len += n;
+        }
+        expect(len > MORE_THAN_A_PIPE && libr9::close(r), "the message of a panic in a handler");
+    }
 }
 
 /// C's `abort` ends a program as a panic does.

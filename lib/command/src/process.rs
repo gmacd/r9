@@ -21,6 +21,11 @@ pub struct Process {
 }
 
 impl Process {
+    /// Whether a fault ended it, and the kernel keeps what is left of it for a debugger.
+    pub fn is_broken(&self) -> bool {
+        self.state == "Broken"
+    }
+
     /// The process a `status` line describes, or `None` when it is not one.  The
     /// name fills 27 bytes and the state 11, each followed by a space, and then
     /// come numbers: the pid, the parent's and the times.

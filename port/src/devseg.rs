@@ -246,7 +246,7 @@ impl Dev for Segments {
         if size > MAX_SIZE {
             return Err(ERR_BIG);
         }
-        let memory = Shared::new(size)?;
+        let memory = crate::proc::with_room(|| Shared::new(size))?;
         with_segment(number, |seg| {
             if seg.memory.is_some() {
                 return Err(ERR_SIZED);
@@ -396,7 +396,8 @@ mod tests {
             let written = with_allocations(free, || dev::write(&ctl, 0, b"size 16384"));
             assert_eq!((written, shared_pages()), (Err(ERR_NOMEM), 0));
         }
-        assert_eq!(control("one", "size 16384"), Ok(10));
+        crate::proc::tests::broken::keep_one();
+        assert_eq!(with_free_pages(3, || control("one", "size 16384")), Ok(10));
         clear();
     }
 

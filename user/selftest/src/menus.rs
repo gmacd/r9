@@ -37,6 +37,8 @@ wsyspress=1000000
 ///
 /// A click is kept for a menu for a while only, so on a slow machine it takes more than one.
 /// The menu of a script that is late comes where the mouse is, so one of two clicks is beside it.
+/// It is not refused either, and as its window goes only some time after it, the next click may be
+/// lost.
 ///
 /// The checks of name spaces have left something else on `/env`.  A buffer of the screen may
 /// have an old frame, so the cross for each question is waited for where none was yet.
@@ -98,8 +100,7 @@ pub fn check(screen: &Shown) {
 
     let is_over = || {
         point(&[(200, 300, 1), (200, 300, 0), (260, 300, 1), (260, 300, 0)]);
-        let all = libr9::processes().unwrap_or_default();
-        !all.iter().any(|process| process.name == "winmenu") && processes().len() == PROCESSES
+        !has_script() && processes().len() == PROCESSES
     };
     let is_kept = || {
         expect(wait_until(is_over), "a script goes on");
@@ -131,16 +132,21 @@ pub fn check(screen: &Shown) {
     expect(libr9::path_remove(SAID).is_ok(), "the script said nothing");
     write_file(SCRIPT, REFUSED);
     let is_refused = || {
+        expect(wait_until(is_over), "a script goes on");
         let _ = libr9::path_remove(SAID);
         point(&[(300, 260, 4), (300, 260, 0)]);
-        let has_ended = || {
-            point(&[(200, 300, 1), (200, 300, 0)]);
-            said().ends_with("ended \n")
-        };
+        let end = libr9::nsec() + CLICK_MS * 1_000_000;
+        while !has_script() && libr9::path_stat(SAID).is_err() {
+            if libr9::nsec() > end {
+                return false;
+            }
+            libr9::sleep(20);
+        }
+        let has_ended = || is_over() && said().ends_with("ended \n");
         expect(wait_until(has_ended), "a menu that is refused goes on");
         said() == "ended \n"
     };
-    expect(wait_long(is_refused), "a menu that is refused says something");
+    expect(wait_long(is_refused), "every click is lost, or a menu that is refused says something");
     regain_mouse(36);
 
     point(&[(300, 260, 2), (300, 260, 0)]);
@@ -248,6 +254,12 @@ fn check_menu(
 /// come too late for.
 fn wait_long(is_so: impl Fn() -> bool) -> bool {
     (0..3).any(|_| wait_until(&is_so))
+}
+
+/// Whether the script of a press runs.
+fn has_script() -> bool {
+    let all = libr9::processes().unwrap_or_default();
+    all.iter().any(|process| process.name == "winmenu")
 }
 
 /// What the script said, if it has said it.

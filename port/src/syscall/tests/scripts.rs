@@ -79,8 +79,8 @@ fn arguments(entered: &TestEntered) -> Vec<String> {
 }
 
 /// The interpreter gets its name and its argument as the line has them, the path as
-/// it was given, and what the caller gave after its first argument.  Both files are
-/// closed by then, and the process has the script's name.
+/// it was given, and what the caller gave after its first argument.  Only the interpreter is
+/// still open by then, and the process has the script's name.
 #[test]
 fn a_script_runs_its_interpreter() {
     let longest = [&b"#!/bin/f2 "[..], &[b'x'; 245], b"\n"].concat();
@@ -104,7 +104,9 @@ fn a_script_runs_its_interpreter() {
                 (entered.entry, arguments(&entered)),
                 (UZERO, want.iter().map(|&arg| arg.into()).collect())
             );
-            assert_eq!(live(conn), open);
+            assert_eq!(live(conn), open + 1);
+            let runs = up().and_then(|me| crate::proc::text_file(me).ok()).expect("it runs a file");
+            assert!(runs.name().ends_with(b"f2"));
             let info = crate::proc::info(up().expect("it runs")).expect("it runs");
             assert_eq!(info.name(27), "f1");
             assert_eq!(crate::proc::path_for_test(info.pid), b"/bin/f2");

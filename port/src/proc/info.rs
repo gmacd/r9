@@ -156,7 +156,9 @@ pub fn info(pid: Pid) -> crate::Result<Info> {
             times: proc.times,
             name: proc.name,
         };
-        info.times.own.real = proc.age();
+        if proc.state != State::Broken {
+            info.times.own.real = proc.age();
+        }
         Ok(info)
     })
 }

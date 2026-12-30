@@ -78,7 +78,13 @@ pub fn process(pid: u64) -> Result<Option<Process>, Error> {
     }
 }
 
-/// The processes there are, by pid.  One that ends while they are read may be
+/// Whether the process `pid` runs no more, though its parent may not have waited for it, or it may
+/// be [kept](Process::is_broken).
+pub fn has_ended(pid: u64) -> bool {
+    process(pid).is_ok_and(|process| process.is_none_or(|process| process.is_broken()))
+}
+
+/// The processes there are, by pid, with those that are [kept](Process::is_broken).  One that ends while they are read may be
 /// left out.
 pub fn processes() -> Result<Vec<Process>, Error> {
     let mut dir = Dir::open("/proc")?;

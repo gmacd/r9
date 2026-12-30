@@ -25,6 +25,8 @@
 //! `selftest crowd` runs only the checks of many processes at once, which the kernel has done
 //! before there is a shell.  From a shell it leaves the shell's `/tmp` as it is.
 //!
+//! `selftest cost` checks nothing: it prints what a call takes, for the board.
+//!
 //! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
 //! the root of a disk that is mounted.
 
@@ -34,8 +36,10 @@
 
 extern crate alloc;
 
+mod broken;
 mod commands;
 mod cons;
+mod cost;
 mod crashes;
 mod crowd;
 mod disk;
@@ -43,6 +47,7 @@ mod diskfs;
 mod forks;
 mod harness;
 mod input;
+mod inspect;
 mod interrupt;
 mod menus;
 mod notes;
@@ -52,6 +57,7 @@ mod segments;
 mod shares;
 mod shell;
 mod stacks;
+mod stops;
 mod texts;
 mod times;
 mod usb;
@@ -281,11 +287,15 @@ extern "C" fn main() {
         }
         Some(usb::INPUT) => return usb::check_input(),
         Some(crashes::CRASH) => crashes::crash_now(),
+        Some(cost::COST) => return cost::print(),
         Some(crowd::CROWD) => {
             libr9::change_groups(libr9::RFCNAMEG).unwrap_or_else(|err| libr9::fail("rfork", err));
             ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
             crowd::check();
             shares::check();
+            inspect::stress();
+            stops::stress();
+            broken::stress();
             return;
         }
         _ => {}
@@ -333,13 +343,14 @@ fn posts() -> Vec<String> {
 }
 
 /// What the checks leave behind, if it doesn't go in the time it is given: a process that
-/// is younger than this one, or a post that is not one of `posts`.  The shell's `halt`
-/// would clear it away before the kernel looks for leaks.
+/// is younger than this one and not kept after a fault, or a post that is not one of `posts`.
+/// The shell's `halt` would clear it away before the kernel looks for leaks.
 fn left_behind(posts: &[String]) -> Option<String> {
     let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err));
+    let is_left = |process: &libr9::Process| process.pid > own && !process.is_broken();
     let find = || {
         let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
-        let process = processes.into_iter().find(|process| process.pid > own);
+        let process = processes.into_iter().find(is_left);
         let process = process.map(|process| alloc::format!("{} {}", process.pid, process.name));
         let post = || self::posts().into_iter().find(|post| !posts.contains(post));
         process.or_else(|| post().map(|post| alloc::format!("/srv/{post}")))
@@ -386,6 +397,9 @@ fn check_all() {
     stacks::check();
     forks::check();
     texts::check();
+    inspect::check();
+    stops::check();
+    broken::check();
     vectors::check();
     check_namespace();
     check_watchdog();
@@ -2488,7 +2502,7 @@ fn check_proc() -> u64 {
     if !proc_lists(own) || !proc_lists(child) {
         libr9::exits("selftest: /proc did not list a process");
     }
-    if write_ctl(child, b"stop") || !last_error_is("bad process control message") {
+    if write_ctl(child, b"halt") || !last_error_is("bad process control message") {
         libr9::exits("selftest: a ctl took a message it does not know");
     }
     if write_ctl(KERNEL_PID, b"kill") || !last_error_is("permission denied") {

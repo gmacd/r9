@@ -198,7 +198,7 @@ fn await_halting() {
     let end = libr9::nsec() + HALTING_LIMIT;
     let is_there = |slot: &AtomicU64| {
         let pid = slot.load(Ordering::Relaxed);
-        pid != 0 && !matches!(libr9::process(pid), Ok(None))
+        pid != 0 && !libr9::has_ended(pid)
     };
     while HALTING.iter().any(is_there) && libr9::nsec() < end {
         libr9::sleep(10);
@@ -386,7 +386,7 @@ fn run_to(path: &str, args: &[&str], flags: u64, output: Option<&File>) -> Resul
 /// Unmount `/tmp` and the disk, take away what is posted in `/srv`, and kill every process but
 /// this one and the kernel's, which can't be.  All that is on the places of [`DISK_BINDS`] goes, as
 /// the disk's directories may have other names by now.  Return whether there was none.  The servers
-/// of disks are only waited for, unless `is_late`.
+/// of disks that still run are only waited for, unless `is_late`.
 fn end_all(is_late: bool) -> Result<bool, Error> {
     let _ = libr9::path_unmount(None, "/tmp");
     for (_, old) in DISK_BINDS {
@@ -399,8 +399,9 @@ fn end_all(is_late: bool) -> Result<bool, Error> {
     let own = libr9::own_pid()?;
     let others = libr9::processes()?.into_iter().filter(|process| process.pid != own);
     let is_there = |pid| !kill(pid).is_err_and(|err| err != "interrupted");
-    let is_spared = |name: &str| name == DISKFS && !is_late;
-    Ok(others.filter(|process| is_spared(&process.name) || is_there(process.pid)).count() == 0)
+    let is_spared =
+        |process: &libr9::Process| process.name == DISKFS && !process.is_broken() && !is_late;
+    Ok(others.filter(|process| is_spared(process) || is_there(process.pid)).count() == 0)
 }
 
 fn kill(pid: u64) -> Result<(), Error> {

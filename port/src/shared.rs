@@ -96,6 +96,11 @@ impl Shared {
         Arc::try_new(Shared(Pages::Device { ranges, _file: file })).map_err(|_| ERR_NOMEM)
     }
 
+    /// Whether it is the memory of a device.
+    pub(crate) fn is_device(&self) -> bool {
+        matches!(self.0, Pages::Device { .. })
+    }
+
     /// The number of pages.
     fn count(&self) -> usize {
         match &self.0 {
@@ -129,7 +134,7 @@ impl Shared {
     /// is mapped there or there is no memory for the tables.  The machine may be left
     /// with `aspace` loaded.
     pub fn map(&self, aspace: AddrSpace, base: usize, perms: Perms) -> bool {
-        let is_uncached = matches!(self.0, Pages::Device { .. });
+        let is_uncached = self.is_device();
         for start in (0..self.count()).step_by(STRETCH) {
             let mut pages = [0; STRETCH];
             let pages = &mut pages[..STRETCH.min(self.count() - start)];

@@ -98,6 +98,12 @@ impl FdGroup {
         self.fds.with(|fds| fds[fd].as_ref().map(|fd| Arc::clone(&fd.chan)).ok_or(ERR_BADFD))
     }
 
+    /// The Chan of each descriptor, all in one hold of the lock.  The caller drops them with no
+    /// lock held.
+    pub fn chans(&self) -> [Option<Arc<Chan>>; NFD] {
+        self.fds.with(|fds| fds.each_ref().map(|slot| slot.as_ref().map(|fd| Arc::clone(&fd.chan))))
+    }
+
     /// Which descriptors name an open file, all in one hold of the lock.
     pub fn in_use(&self) -> [bool; NFD] {
         self.fds.with(|fds| fds.each_ref().map(Option::is_some))

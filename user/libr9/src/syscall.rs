@@ -70,6 +70,12 @@ pub enum Forked {
 #[must_use]
 pub fn rfork(flags: u64) -> Option<Forked> {
     crate::output::flush();
+    rfork_as_it_is(flags)
+}
+
+/// [`rfork`] without a word about buffered output, which the child has too then.
+#[must_use]
+pub(crate) fn rfork_as_it_is(flags: u64) -> Option<Forked> {
     // SAFETY: the call is the kernel's convention: the `rfork` number in
     // x8, the flags in x0, and an `svc #0`; the result comes back in x0,
     // the same register the flags went in, so it is read as the call's
@@ -866,6 +872,20 @@ pub fn notify(handler: Option<extern "C" fn(*const u8, usize) -> !>) {
 /// the note found it, and with [`NDFLT`] it ends with the note.  This returns only
 /// when no handler runs, or `how` is neither.
 pub fn noted(how: u64) {
+    let _ = try_noted(how);
+}
+
+/// Whether the kernel has the program handle a note now.
+pub(crate) fn is_handling_note() -> bool {
+    const NO_WAY_TO_END: u64 = u64::MAX;
+    const { assert!(NO_WAY_TO_END != NCONT && NO_WAY_TO_END != NDFLT) };
+    let _ = try_noted(NO_WAY_TO_END);
+    errstr(&mut [0; 64]) != Some("no note is being handled")
+}
+
+/// Do what [`noted`] says, and give the result when it returns.
+fn try_noted(how: u64) -> u64 {
+    let result;
     // SAFETY: the call is the kernel's convention: the `noted` number in x8, what to do
     // in x0, and an `svc #0`.  When it does not return, the kernel puts back every
     // register of what the note interrupted.
@@ -873,10 +893,11 @@ pub fn noted(how: u64) {
         asm!(
             "svc #0",
             inlateout("x8") NOTED => _,
-            inlateout("x0") how => _,
+            inlateout("x0") how => result,
             options(nostack)
         );
     }
+    result
 }
 
 /// Have the note `alarm` sent to this process in `ms` milliseconds, or never when that

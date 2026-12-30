@@ -1,0 +1,25 @@
+.TH SEDSPEED 8
+.SH NAME
+sedspeed \- measure what frame pointers cost
+.SH SYNOPSIS
+.B sedspeed
+.SH DESCRIPTION
+.I Sedspeed
+runs
+.IR sed (1)
+and
+.B sednonleaf
+in turn on the same text, five times each, and prints the seconds that each run took.
+The first has frame pointers in all its functions, the second only in those that call others.
+.PP
+.B Sednonleaf
+is only in an image that was made for this.
+.SH FILES
+.B /bin/sednonleaf
+.SH SEE ALSO
+.IR sed (1),
+.IR time (1)
+.SH DIAGNOSTICS
+The status is
+.L "no other sed"
+when the image doesn't have it.
