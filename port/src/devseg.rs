@@ -22,7 +22,7 @@ use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{
-    self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name, Owner, Text,
+    self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Name, Owner, Text,
 };
 use crate::lock::IrqLock;
 use crate::shared::Shared;
@@ -83,6 +83,16 @@ struct Named {
     /// Who may do what with its files, as whoever made it said.
     perm: u32,
     memory: Option<Arc<Shared>>,
+}
+
+impl dev::Made for Named {
+    fn name(&self) -> &Name {
+        &self.name
+    }
+
+    fn owner(&self) -> Owner {
+        self.owner
+    }
 }
 
 /// The segments that have a name.  What is removed drops after the hold, since
@@ -203,6 +213,10 @@ impl Dev for Segments {
         Ok(chan)
     }
 
+    fn is_made(&self, qid: Qid) -> bool {
+        qid.is_dir() && qid != root_qid()
+    }
+
     /// Make a segment, a directory in the root.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
         if dir.qid() != root_qid() || mode & !ORCLOSE != OREAD || perm & ninep::DMDIR == 0 {
@@ -218,14 +232,9 @@ impl Dev for Segments {
         };
         let chan = dir.child(Node::from(qid_of(number, File::Dir)), name)?;
         let places = crate::proc::places(NSEG, KEPT);
-        SEGMENTS.with(|segments| {
-            if segments.iter().flatten().any(|other| other.name.as_str() == named.name.as_str()) {
-                return Err(ERR_EXISTS);
-            }
-            let slot = segments[..places].iter_mut().find(|slot| slot.is_none());
-            *slot.ok_or(ERR_FULL)? = Some(named);
-            Ok(())
-        })?;
+        let replaced =
+            SEGMENTS.with(|segments| dev::put_made(segments, places, named, ERR_FULL))?;
+        drop(replaced);
         Ok(chan)
     }
 
@@ -310,7 +319,7 @@ mod tests {
     use super::*;
     use crate::arch::{test_aspace_number, test_loaded_aspace};
     use crate::dev::ERR_PERM;
-    use crate::dev::{ERR_BADADDR, ERR_BADUSE, ERR_NOMEM};
+    use crate::dev::{ERR_BADADDR, ERR_BADUSE, ERR_EXISTS, ERR_NOMEM};
     use crate::proc::{
         ERR_ATTACHED, MAX_ATTACHED, attach, current_aspace, detach, lock_for_test, reset_for_test,
         rfork, run_for_test, set_segments_for_test, with_layout,
