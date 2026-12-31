@@ -1,0 +1,80 @@
+# A debugger and processes that share a memory
+
+For M18, "db and threads". Written 2026-12-31, in our own words. `debugging.md` has the rest of `db`; `shared-memory.md` has the ends (7.3).
+
+**Read** in Plan 9: `sys/man/1/acid` and `1/db`, in parts; `sys/lib/acid/port` and `thread`; `sys/src/cmd/acid/proc.c`; `sys/src/cmd/db/runpcs.c` and `trcrun.c`; `sys/src/9/port/segment.c`, `devproc.c` and `sysproc.c`, in parts. In 9front only `sys/lib/acid/thread`, compared with Plan 9's: small differences, none that matter here. Nothing was run.
+
+## 1. How Plan 9 does it
+
+**`acid`** is made for several processes with one memory, says its manual.
+
+- It keeps a list of the processes it knows, and one of them is current: registers, memory and stack are of that one. `setproc(pid)` makes another current and adds it to the list. `procs()` prints a line for each: its state, where it is, and a mark at the current one.
+- It finds the processes of a threaded program in the program's own data: the thread library keeps a list of them, and `acid`'s library for threads walks it. `threads()` prints where each is, `stacks()` the stack of each, going to each process in turn and back to the first at the end.
+- Each process is stopped, started and waited for **by itself**. There is no message for all of them, and none that waits for the first of several. While one is looked at the others run on, unless the user stops each.
+- To pass a breakpoint it puts the instruction back, does one step with breakpoints on what can come next, and puts the breakpoint in again. The other processes aren't stopped for that.
+
+**`db`** knows one process. For a program with threads its manual offers a stack from a given pair of stack pointer and program counter.
+
+**The kernel** makes that work: the first write to a text gives the process that is written a text of its own, though it shares all else, and its children start with a clean one. So a breakpoint is of one process, and no other can hit it or run past it. The price: a breakpoint must be set in each process, and one that is started later doesn't have it. A breakpoint that nobody waits for is a note, which ends one process.
+
+## 2. What is different in r9
+
+1. **All have one text.** A breakpoint is there for each member, also for one that starts later. That is what one wants from it. But while the instruction is back in its place for a step, any other that runs goes past it.
+2. **A breakpoint that nobody waits for is a fault, and a fault ends all** (T5). In Plan 9 a forgotten process loses itself; here it takes the program with it. So `db` can't watch one member and leave the others alone, not even by looking at each in turn: one that `db` isn't waiting for at that moment would end the program.
+3. **Text is written only while no CPU has a member** (T4), so all must be stopped to set a breakpoint at all.
+
+So all members stop together and go on together. A step moves one, and the others stay where they are.
+
+**It can't be done well outside the kernel.** `db` could stop each in turn. But it can only wait for one, and a member may be born between two looks. A helper process for each member could wait, but a new member would still hit a breakpoint before its helper is there, and that ends the program.
+
+## 3. Plan
+
+### In the kernel
+
+Three messages for `ctl`, which mean all that share the memory of the process:
+
+| Message | Does |
+|---|---|
+| `stopall` | asks each to stop, and waits until all are still |
+| `startstopall` | has each that is stopped go on, waits until **one** stops for a reason of its own, asks the others to stop, and returns when all are still |
+| `startall` | has each go on, or takes back a stop that is to come |
+
+- **Still** is as today: stopped, or asleep in a call with a stop to come, and on no CPU. Most threads of a program are asleep at any moment, so this must not wait for them.
+- **A reason of its own**: a breakpoint, a note, an exec that hangs, a fault. An `exits` of one isn't, unless it was the last; then the wait fails as it does today.
+- **A new member** gets what the others have: the stop that is asked for, and the one who waits. So none is born running into a program that is stopped, and none hits a breakpoint that nobody waits for.
+- **Two at one breakpoint** at the same moment: both stop with that reason, as a stop that is asked for already turns into it today.
+- An exec takes a member out: it is told of as a stop of its own only if it hangs, and else it is nobody's concern any more. A plain fork's child isn't a member.
+- The wait is noted in each member's slot, as now, and all of it changes in one hold of `procs`. No new lock.
+- `stop`, `startstop` and `step` stay as they are, for one process. `ratrace` and `stack` use them.
+- A file `/proc/<pid>/members`: the pids that share the memory, one in a line, taken in one hold. `acid` finds them in the library's data; `db` shouldn't need to know a library.
+
+### In `db`
+
+- `db pid` and `db program` stop and start all from now on. For a program with one process nothing changes, also not in what is printed.
+- `threads`: a line for each member: its pid, why it is stopped or `asleep`, and where it is, with `>` at the current one.
+- `thread pid`: make that one current. `stack`, `regs`, `mem` and `step` are of the current one. After `cont` the one that stopped first in the list with a reason of its own is current, and any other with a reason is told of too.
+- `stacks`: the stack of each member below its line of `threads`.
+- `break` and `delete` hold for all, as there is one text.
+- `cont`: each member that stands at a breakpoint is stepped over it first, one after another, with all breakpoints out and all others stopped. Then all are put in, and all go on.
+- `step` moves the current one only. When its call waits for another member, it would wait for ever: an interrupt ends that, as today, and `cont` has all go on.
+- When a member faults the others end, so `db` says so and shows the one that is kept.
+- When the current one ends and others are left, another becomes current, and that is said.
+- `quit` and the end of the input take the breakpoints out and have all go on.
+
+### Order, each with its tests and one review for both
+
+1. **The kernel's part.** Host tests: a stop with members that run, sleep and are stopped; a start of a member and an end of one at each point of a stop; two breakpoints at once; a kill of the one who waits; a fault during a `startstopall`. A self-test with 4 members on 4 CPUs. Null call, `read` and a byte through a pipe before and after.
+2. **`db`.** Host tests of the session with a made-up program of several members. The self-test does what the milestone asks: a breakpoint in a program with two threads stops both, no thread passes it while the other steps over it (each counts how often it gets there, and `db` counts the stops), and the program ends as without `db`.
+3. The manual page of `db`.
+
+### Not in it
+
+- Watching one member while the others run. Point 2 of section 2 speaks against it.
+- Following a fork's child or another program.
+- Names for threads. `lib/thread` could set one later, and `threads` could print it.
+- `stack` (1) for all members of a program: easy with `members`, once somebody wants it.
+
+## 4. Open, for whoever reads the plan
+
+- **Text of a program that only sleeps.** Today `db` can't write a breakpoint into a process that is asleep in a call; it must be stopped. With several, one that is stopped is enough. If all sleep, it waits as before. The kernel could allow a write to the **text** when all are still, as a call in progress never uses the text. Recommended, but as a change of its own, after these.
+- **The names** `stopall`, `startstopall` and `startall` are ours. Plan 9 has none to follow.
