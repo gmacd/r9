@@ -8,6 +8,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::{self, AddrSpace};
 use crate::chan::Chan;
@@ -22,7 +23,16 @@ const STRETCH: usize = 64;
 const PAGE: u64 = PAGE_SIZE_4K as u64;
 
 /// Whole pages that processes can map.
-pub struct Shared(Pages);
+pub struct Shared {
+    number: SharedId,
+    pages: Pages,
+}
+
+/// The number of shared memory, which no other ever has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SharedId(u64);
+
+static NEXT_NUMBER: AtomicU64 = AtomicU64::new(1);
 
 enum Pages {
     /// The physical address of each page, in order.  They are freed with the `Shared`.
@@ -40,14 +50,22 @@ impl Shared {
     pub fn new(len: usize) -> crate::Result<Arc<Shared>> {
         let mut pages = Vec::new();
         pages.try_reserve_exact(len.div_ceil(PAGE_SIZE_4K)).map_err(|_| ERR_NOMEM)?;
-        let mut shared = Shared(Pages::Own(pages));
+        let mut shared = Shared::of(Pages::Own(pages));
         shared.grow(len)?;
         Arc::try_new(shared).map_err(|_| ERR_NOMEM)
     }
 
     /// Memory of no pages, for [`grow`](Shared::grow).
-    pub(crate) const fn empty() -> Shared {
-        Shared(Pages::Own(Vec::new()))
+    pub(crate) fn empty() -> Shared {
+        Shared::of(Pages::Own(Vec::new()))
+    }
+
+    fn of(pages: Pages) -> Shared {
+        Shared { number: SharedId(NEXT_NUMBER.fetch_add(1, Ordering::Relaxed)), pages }
+    }
+
+    pub(crate) fn number(&self) -> SharedId {
+        self.number
     }
 
     /// Add zeroed pages until there are enough for `len` bytes, or fail with
@@ -83,7 +101,7 @@ impl Shared {
 
     /// The list of its own pages.  Panics for the memory of a device.
     fn own(&mut self) -> &mut Vec<u64> {
-        match &mut self.0 {
+        match &mut self.pages {
             Pages::Own(pages) => pages,
             Pages::Device { .. } => panic!("shared: the memory of a device"),
         }
@@ -93,17 +111,17 @@ impl Shared {
     /// mapped uncached.  `file` is kept as long as the memory is.
     pub fn device(ranges: [Option<PhysRange>; 2], file: Arc<Chan>) -> crate::Result<Arc<Shared>> {
         assert!(ranges.iter().flatten().all(|range| range.start.is_multiple_of(PAGE)));
-        Arc::try_new(Shared(Pages::Device { ranges, _file: file })).map_err(|_| ERR_NOMEM)
+        Arc::try_new(Shared::of(Pages::Device { ranges, _file: file })).map_err(|_| ERR_NOMEM)
     }
 
     /// Whether it is the memory of a device.
     pub(crate) fn is_device(&self) -> bool {
-        matches!(self.0, Pages::Device { .. })
+        matches!(self.pages, Pages::Device { .. })
     }
 
     /// The number of pages.
     fn count(&self) -> usize {
-        match &self.0 {
+        match &self.pages {
             Pages::Own(pages) => pages.len(),
             Pages::Device { ranges, .. } => ranges.iter().flatten().map(pages_in).sum(),
         }
@@ -111,7 +129,7 @@ impl Shared {
 
     /// The physical address of the page `index`.
     fn page(&self, index: usize) -> u64 {
-        match (&self.0, index) {
+        match (&self.pages, index) {
             (Pages::Own(pages), index) => pages[index],
             (Pages::Device { ranges: [Some(first), Some(second)], .. }, index)
                 if index >= pages_in(first) =>
@@ -172,7 +190,7 @@ fn pages_in(range: &PhysRange) -> usize {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if let Pages::Own(pages) = &self.0 {
+        if let Pages::Own(pages) = &self.pages {
             pages.iter().for_each(|&page| arch::page_free(page));
         }
     }

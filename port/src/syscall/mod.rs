@@ -92,6 +92,8 @@ pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
         ALARM => crate::proc::note::set_alarm(args[0]),
         SEGATTACH => segattach(args[0]),
         SEGDETACH => segdetach(args[0]),
+        WAITWORD => wait_word(args[0], args[1], args[2]),
+        WAKEWORD => wake_word(args[0], args[1]),
         _ => unknown(),
     }
 }

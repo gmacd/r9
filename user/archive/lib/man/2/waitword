@@ -1,0 +1,53 @@
+.TH WAITWORD 2
+.SH NAME
+waitword, wakeword \- sleep until a word of memory changes
+.SH SYNOPSIS
+.B libr9::wait_word(word: &AtomicU32, old: u32, deadline: Option<i64>) -> Result<WaitEnd, Error>
+.br
+.B libr9::wake_word(word: *const AtomicU32, count: usize) -> usize
+.SH DESCRIPTION
+Threads that share memory, and programs that share a segment, wait for each other with these two.
+Locks and the like are built on them, and programs use those.
+.PP
+.I Wait_word
+sleeps while
+.I word
+is
+.IR old .
+It gives
+.TP
+.B Woken
+after a
+.IR wake_word ,
+and now and then for no reason, so the caller looks at the word again;
+.TP
+.B Changed
+when the word was another before the sleep;
+.TP
+.B TimedOut
+when the time
+.I deadline
+has come, which is one of
+.IR nsec .
+It may be some 8 ms late.
+A time that has passed only tests the word.
+.PP
+It fails with
+.L interrupted
+when a note comes, and with
+.L "bad address"
+where no memory is, or that of a device.
+.PP
+.I Wake_word
+wakes up to
+.I count
+of those that sleep at
+.IR word ,
+the first to come first, and gives how many.
+Whoever calls it changes the word before, and then no sleeper misses that.
+It never looks at the word, whose memory may be gone by then.
+.PP
+In a segment, those meet who sleep at the same place in it, wherever each has it attached.
+In other memory only the threads of one program meet: a child has a copy after a fork, and a word of its own.
+.SH SEE ALSO
+.IR exits (2)

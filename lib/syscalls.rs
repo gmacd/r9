@@ -265,6 +265,30 @@ pub const SEGDETACH: u64 = 30;
 /// memory end with the message.
 pub const EXITSALL: u64 = 31;
 
+/// The number of the `waitword` call: it sleeps while the 32-bit word at the address in its first
+/// argument is the second.  Processes meet at a word when they share the memory that it is in, a
+/// segment of `#g` too, wherever each has that.  The third is when to give up, a time of [`NSEC`],
+/// or [`u64::MAX`] for never; one that has passed only tests the word.  It returns [`WOKEN`],
+/// [`CHANGED`] or [`TIMED_OUT`], or -1 with `interrupted`, or with `bad address` for an address
+/// that isn't a multiple of 4, that no memory is at, or that is a device's.
+pub const WAITWORD: u64 = 32;
+
+/// The number of the `wakeword` call: it wakes those that sleep in [`WAITWORD`] at the address in
+/// its first argument, up to the number in the second and the first to come first, and returns how
+/// many.  Whoever calls it has changed the word before.  It never reads the word, and where no
+/// memory is it wakes nobody.  An address that isn't a multiple of 4 gives -1 with `bad address`.
+pub const WAKEWORD: u64 = 33;
+
+/// The result of [`WAITWORD`] after a [`WAKEWORD`], and sometimes for no reason, so the
+/// caller looks at the word again.
+pub const WOKEN: u64 = 0;
+
+/// The result of [`WAITWORD`] when the word was another before the sleep.
+pub const CHANGED: u64 = 1;
+
+/// The result of [`WAITWORD`] when the time has come.
+pub const TIMED_OUT: u64 = 2;
+
 /// The [`NOTED`] argument that goes on.  The number is Plan 9's.
 pub const NCONT: u64 = 0;
 

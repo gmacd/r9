@@ -1,5 +1,5 @@
 use super::*;
-use crate::proc::Space;
+use crate::proc::{Space, Waited};
 
 /// End the running process by `end` with the message at `msg` as the reason its
 /// parent collects: `msg` is a pointer and `len` its byte length, and the
@@ -194,6 +194,21 @@ pub(super) fn sleep(ms: u64) -> u64 {
         return failed(err);
     }
     0
+}
+
+/// Sleep while the word at `addr` is `old`, until the time `deadline`, and return how that ended.
+pub(super) fn wait_word(addr: u64, old: u64, deadline: u64) -> u64 {
+    match crate::proc::wait_word(addr as usize, old as u32, deadline) {
+        Ok(Waited::Woken) => WOKEN,
+        Ok(Waited::Changed) => CHANGED,
+        Ok(Waited::TimedOut) => TIMED_OUT,
+        Err(err) => failed(err),
+    }
+}
+
+/// Wake up to `count` of those that wait for the word at `addr`, and return how many.
+pub(super) fn wake_word(addr: u64, count: u64) -> u64 {
+    crate::proc::wake_word(addr as usize, count as usize).map_or_else(failed, |woken| woken as u64)
 }
 
 /// Have the process's notes go to the user address `handler`, or have none when that is

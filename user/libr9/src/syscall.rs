@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 include!("../../../lib/syscalls.rs");
 
@@ -1025,4 +1025,65 @@ pub fn read_dir(
             pos += ninep::record_len(records).ok()?;
         }
     }
+}
+
+/// How [`wait_word`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitEnd {
+    /// By [`wake_word`], or for no reason, so the caller looks at the word again.
+    Woken,
+    /// The word was another before the sleep.
+    Changed,
+    TimedOut,
+}
+
+/// Sleep while `word` is `old`, until a [`wake_word`] or, if there is one, the time `deadline` of
+/// [`nsec`], which can be some 8 ms late.  A note ends the sleep too, with `interrupted`.  Locks
+/// are built on this, and programs use those.
+pub fn wait_word(
+    word: &AtomicU32,
+    old: u32,
+    deadline: Option<i64>,
+) -> Result<WaitEnd, crate::Error> {
+    let deadline = deadline.map_or(u64::MAX, |deadline| deadline.max(0) as u64);
+    let result: u64;
+    // SAFETY: the call is the kernel's convention: the `waitword` number in x8, the address, the
+    // value and the deadline in x0 to x2, and an `svc #0`; the result comes back in x0.  The kernel
+    // reads the word in one access and writes no memory.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") WAITWORD => _,
+            inlateout("x0") word.as_ptr().expose_provenance() => result,
+            in("x1") u64::from(old),
+            in("x2") deadline,
+            options(nostack)
+        );
+    }
+    match result {
+        WOKEN => Ok(WaitEnd::Woken),
+        CHANGED => Ok(WaitEnd::Changed),
+        TIMED_OUT => Ok(WaitEnd::TimedOut),
+        _ => Err(crate::last_error()),
+    }
+}
+
+/// Wake up to `count` of those that sleep in [`wait_word`] at `word`, the first to come first, and
+/// return how many.  The caller has changed the word before.  The word is not looked at, so its
+/// memory may be gone by now.
+pub fn wake_word(word: *const AtomicU32, count: usize) -> usize {
+    let result: u64;
+    // SAFETY: the call is the kernel's convention: the `wakeword` number in x8, the address and the
+    // count in x0 and x1, and an `svc #0`; the result comes back in x0.  The kernel does not touch
+    // the word.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") WAKEWORD => _,
+            inlateout("x0") word.expose_provenance() => result,
+            in("x1") count,
+            options(nostack)
+        );
+    }
+    if result == u64::MAX { 0 } else { result as usize }
 }

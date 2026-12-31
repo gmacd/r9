@@ -362,7 +362,7 @@ extern "C" fn breed_on(own: usize) -> ! {
 }
 
 /// What the `ctl` of the process `pid` says of its stop.
-fn stop_of(pid: u64) -> String {
+pub(super) fn stop_of(pid: u64) -> String {
     let text = read_file(&alloc::format!("/proc/{pid}/ctl"));
     let text = String::from_utf8_lossy(&text);
     text.trim_end().split_once(' ').map_or(String::new(), |(_, reason)| reason.into())
