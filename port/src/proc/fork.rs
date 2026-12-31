@@ -231,10 +231,19 @@ fn copy_space(own: &Space) -> crate::Result<Arc<Space>> {
     })
 }
 
-/// Give the space `to` the pages of `from`, for both to have until one writes them.
+/// How many steps of [`copy_pages`] the running process takes before it looks whether it is to end.
+const STEPS: usize = 16;
+
+/// Give the space `to` the pages of `from`, for both to have until one writes them.  A large copy
+/// fails with [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED) soon after a note or a kill.
 fn copy_pages(from: AddrSpace, to: AddrSpace) -> crate::Result<()> {
     let mut forked = Forked::To(0);
+    let mut steps = 0;
     while let Forked::To(at) = forked {
+        steps += 1;
+        if steps % STEPS == 0 {
+            check_interrupted()?;
+        }
         forked = aspace_fork_pages(from, to, at);
     }
     if forked == Forked::Failed { Err(ERR_NOCOPY) } else { Ok(()) }

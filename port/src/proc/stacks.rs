@@ -58,21 +58,41 @@ fn reserve(space: &Space, len: usize) -> crate::Result<Segment> {
     })
 }
 
-/// Take the stack at `base` off the list of `space`, and return its length.
-fn forget(space: &Space, base: usize) -> Option<usize> {
-    space.layout.with_leaf(|contents| {
-        let at = contents.stacks.iter().position(|stack| stack.base == base)?;
-        Some(contents.stacks.swap_remove(at).size())
-    })
+/// Take the stack at `base`, which is not mapped, off the list of `space`.
+fn forget(space: &Space, base: usize) {
+    space.layout.with_leaf(|contents| contents.stacks.retain(|stack| stack.base != base));
 }
 
-/// Unmap the stack at `base` in `space`, for the process that had it, which runs no more there.
+/// Unmap the stack at `base` in `space`, for the process that had it, which runs no more there.  It
+/// doesn't wait: while another changes the space, as in a long fork, that one unmaps it at the end.
 pub(super) fn unmap(space: &Space, base: usize) {
-    space.change(|| {
-        let is_unmapped =
-            forget(space, base).is_some_and(|len| aspace_unmap(space.aspace(), base, len));
-        debug_assert!(is_unmapped, "a stack was not there");
+    let is_marked = space.layout.with_leaf(|contents| {
+        let stack = contents.stacks.iter_mut().find(|stack| stack.base == base);
+        stack.map(|stack| stack.perms.write = false).is_some()
     });
+    debug_assert!(is_marked, "a stack was not there");
+    space.unmap_ended();
+}
+
+/// Whether `stack` is one whose process has ended, which is still to be unmapped.
+fn has_ended(stack: &Segment) -> bool {
+    !stack.perms.write
+}
+
+/// Whether there are any such in `space`.
+pub(super) fn any_ended(space: &Space) -> bool {
+    space.layout.with_leaf(|contents| contents.stacks.iter().any(has_ended))
+}
+
+/// Unmap all such in `space`, which nobody else changes.
+pub(super) fn unmap_ended(space: &Space) {
+    let next =
+        || space.layout.with_leaf(|contents| contents.stacks.iter().copied().find(has_ended));
+    while let Some(stack) = next() {
+        let is_unmapped = aspace_unmap(space.aspace(), stack.base, stack.size());
+        debug_assert!(is_unmapped, "a stack was not mapped");
+        forget(space, stack.base);
+    }
 }
 
 /// The list of the stacks of `own`, for a copy of it.

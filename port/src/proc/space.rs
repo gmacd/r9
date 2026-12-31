@@ -14,6 +14,7 @@
 //!
 //! - `changing` is held by whoever maps or unmaps something, or copies the space, from the look at
 //!   the layout until all is done.  It may sleep, and is taken before the table lock.
+//!   Who ends doesn't wait for it.
 //! - `layout` guards the lists of what is where, and is held for a look or one change of them.  It
 //!   may be taken under the table lock, and nothing is taken under it.
 
@@ -105,7 +106,20 @@ impl Space {
 
     /// Run `f`, which may sleep, while nobody else maps or unmaps anything here.
     pub fn change<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.changing.with(|()| f())
+        let result = self.changing.with(|()| {
+            stacks::unmap_ended(self);
+            f()
+        });
+        self.unmap_ended();
+        result
+    }
+
+    /// Unmap the stacks of those who have ended, or leave it to whoever changes something here now,
+    /// and calls this after that.
+    pub(super) fn unmap_ended(&self) {
+        while stacks::any_ended(self)
+            && self.changing.try_with(|()| stacks::unmap_ended(self)).is_some()
+        {}
     }
 
     /// Set the end of the data segment, once the pages up to there are mapped, or those from there

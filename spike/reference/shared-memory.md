@@ -261,17 +261,14 @@ matters since `procs` is a busy lock (S-37).
 
 - **Why all die**, unlike Plan 9 (except when memory runs out): the dead one may hold a lock, or have half changed the heap. Its stack may be lent to others,
   who would read freed memory. And the parent waits for the first process and must hear of the fault.
-- The end of all: in one hold of `procs` the reason is put in the space, and each member is marked to die and woken. `rfork`
+- The end of all: in one hold of `procs` each member is marked to die with the reason and woken. `rfork`
   looks for the mark in the hold that makes the child (`fork.rs:257`), so none is born after. The CPUs they run on are interrupted,
   or it takes until the next tick. One in a sleep that can't be interrupted ends later, and the memory stays until then.
-- **Broken** (M17): after a fault the one that faulted stays Broken with a reference to the space; the others end. So it is one of the four, and its memory is what the fault left, but for what the others did
-  until they ended. Its parent hears at once, but it stays a **member** until it is freed: else the last of the others would unmap the text and the attached memory that a debugger wants to see.
+- **Broken** (M17): the one that faulted first is kept with the memory, the text and all stacks, the others end. So it is one of the four, and its memory is what the fault left, but for what the others did until they ended. It isn't a member any more: what is attached goes with the last of the others, as the memory of a device may need a close, which may sleep, and freeing a Broken one must need nobody.
 - **Notes** go to one process. A note to a group goes to each member, threads too. A thread stays in the group, so
   that ^C also reaches the commands it starts.
 - Children belong to the process that forked them. When a thread ends, nobody can wait for its commands.
-- **Until T5** a member that faults ends alone and is never Broken, so what follows can't happen yet.
-- **Open for T5**, from the review of T2: what is attached to a Broken one. 7.3 keeps it, for a debugger; `proc/broken.rs` lets go of it, as the memory of a device may need a close, which may sleep, and freeing a Broken one must need nobody. With two members today neither is done: the faulting one is not alone, so
-  it leaves the attached memory, the other is not the last, and `release` finds it there and stops the test build. No program can bring that about before T4, which must not be merged without an answer.
+- A member that ends doesn't wait for one that copies the space or changes it, which then unmaps its stack. A copy of a large space stops soon after a kill or a note. `brk`, an attach and the start of a member do wait for a copy: up to a second for 1 GiB in QEMU. A kill of the program ends that wait too, as it ends the copy; a note to the one that waits doesn't.
 - `exec` closes the `OCEXEC` descriptors of a shared group for all (`syscall/exec.rs:159`), so whoever starts a command takes `RFFDG`.
 - The first stack stays until the space goes: `args` points there.
 

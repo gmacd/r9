@@ -3,11 +3,12 @@
 use super::broken::{WHY, end_and, fault_and, leave, state};
 use super::threads::{end_all, join, setup, slot, stacks};
 use super::*;
-use crate::arch::take_test_interrupts;
+use crate::arch::{preempt_after, take_test_interrupts};
+use crate::dev::ERR_INTERRUPTED;
 use crate::proc::note::{Note, before_user, post};
-use crate::segment::{THREAD_STACK_MIN as SMALL, UZERO};
+use crate::segment::{THREAD_STACK_MIN as SMALL, USTACK_SIZE, UZERO};
 use crate::shared::Shared;
-use crate::testspace::shared_pages;
+use crate::testspace::{shared_pages, usage, with_free_pages};
 
 /// With what the process `pid` is marked to die, if it is.
 fn mark(pid: Pid) -> Option<std::string::String> {
@@ -161,4 +162,48 @@ fn an_exec_beside_an_end() {
     assert_eq!(reason(three), "killed");
     end_there(one);
     end_all(&[two], others);
+}
+
+/// A member that ends doesn't wait for a neighbour that copies the memory, wherever that is, and
+/// its stack goes all the same, in the copy too once something is changed there.
+#[test]
+fn an_end_beside_a_fork() {
+    let (_guard, one, others) = setup();
+    let mut found = [false; 2];
+    for after in 0.. {
+        let two = join(SMALL).expect("it joins");
+        while pop_ready().is_some() {}
+        let (copy, has_cut_in) =
+            preempt_after(after, move || end_for_test(two), || rfork(RFPROC, 1).expect("a child"));
+        assert_eq!((stacks(one).len(), state(two)), (0, Some(State::Zombie)));
+        found[stacks(copy).len()] = true;
+        set_running(copy);
+        end_for_test(join(SMALL).expect("it joins"));
+        set_running(one);
+        assert!(stacks(copy).iter().all(|stack| stack.perms.write), "one that ended is left");
+        end_for_test(copy);
+        for pid in [two, copy] {
+            wait(pid).expect("it ended");
+        }
+        if !has_cut_in {
+            break;
+        }
+    }
+    assert_eq!(found, [true; 2]);
+    end_all(&[one], others);
+}
+
+/// A copy of much memory is given up when the process is killed meanwhile.
+#[test]
+fn a_kill_ends_a_long_fork() {
+    let (_guard, one, others) = setup();
+    let members = [USTACK_SIZE; 8].map(|len| join(len).expect("it joins"));
+    let before = usage();
+    let fork = || with_free_pages(6, || rfork(RFPROC, 1));
+    assert_eq!(fork(), Err(fork::ERR_NOCOPY));
+    kill(one).expect("it lives");
+    assert_eq!(fork(), Err(ERR_INTERRUPTED));
+    assert_eq!(usage(), before);
+    members.into_iter().chain([one]).for_each(end_there);
+    end_all(&[], others);
 }

@@ -61,7 +61,7 @@
 //! which its last exec opened; it reads whatever became of the name since.  `ns` has the commands
 //! that make the name space again, as [`Nspace::binds`](crate::namespace::Nspace::binds) says, with
 //! the names as `rc` takes them, and then `cd` and the current directory.  One that is kept after
-//! a fault, as only one that shares its memory with nobody is, has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
+//! a fault has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
 //! program.
 //!
 //! Only the process's user and the host's owner may use the files but `status`, `args` and `ns`, as

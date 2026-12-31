@@ -17,6 +17,7 @@ const EXITS: u64 = 0;
 const RFORK: u64 = 1;
 const AWAIT: u64 = 2;
 const SLEEP: u64 = 4;
+const NSEC: u64 = 5;
 const PREAD: u64 = 8;
 const PWRITE: u64 = 9;
 const EXEC: u64 = 17;
@@ -459,4 +460,70 @@ pub fn stress() {
     let sum = (MANY * (MANY - 1) / 2) as u64;
     expect(WORD.load(Ordering::Relaxed) == sum, "a member lost its argument");
     expect(stacks() == 0, "a stack is left of many");
+}
+
+/// The most memory that a program has in [`print_waits`], and how often it is copied.
+const HUGE: usize = 1 << 30;
+const COPIES: usize = 5;
+
+/// The longest that a member took to end, in nanoseconds.
+static LONGEST: AtomicU64 = AtomicU64::new(0);
+
+/// Wait for the word, and a little for the copy to begin, leave the time and end.
+extern "C" fn end_beside(_: usize) -> ! {
+    wait_for_word();
+    call(SLEEP, [2, 0, 0, 0]);
+    START[0].store(call(NSEC, [0; 4]) as u64, Ordering::Release);
+    end("")
+}
+
+/// Start one that ends, and take the time from there until it can be waited for.
+extern "C" fn time_an_end(_: usize) -> ! {
+    let mut message = [0u8; 256];
+    call(
+        RFORK,
+        [
+            (libr9::RFPROC | libr9::RFMEM) as usize,
+            end_beside as extern "C" fn(usize) -> ! as usize,
+            SMALL,
+            0,
+        ],
+    );
+    READY.store(1, Ordering::Release);
+    call(AWAIT, [message.as_mut_ptr() as usize, message.len(), 0, 0]);
+    let took = call(NSEC, [0; 4]) as u64 - START[0].load(Ordering::Acquire);
+    LONGEST.fetch_max(took, Ordering::Relaxed);
+    end("")
+}
+
+/// Print how long a member of a large program needs to end while another copies the program, and how
+/// long the copy takes.
+pub fn print_waits() {
+    let sizes = core::iter::successors(Some(HUGE), |size| Some(size / 2));
+    let grown = sizes.take(6).find_map(|size| Some((libr9::sbrk(size as isize)?, size)));
+    let Some((base, size)) = grown else { libr9::fail("sbrk", libr9::last_error()) };
+    for at in (base..base + size).step_by(4096) {
+        // SAFETY: the kernel has just given this memory, and nobody else has it.
+        unsafe { (at as *mut u8).write_volatile(1) };
+    }
+    let mut copied = 0;
+    for _ in 0..COPIES {
+        WORD.store(0, Ordering::Relaxed);
+        READY.store(0, Ordering::Relaxed);
+        start(time_an_end, SMALL, 0);
+        while READY.load(Ordering::Acquire) == 0 {
+            libr9::sleep(1);
+        }
+        WORD.store(1, Ordering::Release);
+        libr9::sleep(1);
+        let begun = libr9::nsec();
+        interrupt::child(0, || end(""));
+        copied = copied.max(libr9::nsec() - begun);
+        (0..2).for_each(|_| collect(""));
+    }
+    let waited = LONGEST.load(Ordering::Relaxed);
+    let size = size >> 20;
+    libr9::println!(
+        "cost: a copy of {size} MiB {copied} ns, the end of a member meanwhile {waited} ns"
+    );
 }
