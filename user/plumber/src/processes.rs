@@ -11,7 +11,7 @@
 //! | `q` | a request of 9P, which has its length |
 //! | `l` | two bytes of length, and what a program printed |
 //! | `e` | the number of a program in four bytes, two bytes of length, and its status |
-//! | `x` | nothing: the process that reads the requests has ended |
+//! | `x` | nothing: the process that reads the requests has ended, as it or its parent says |
 //! | 128 to 255 | nothing: the look with this number has an answer |
 //!
 //! An answer can be longer than that, so it goes on a pipe of its own, which is read after its byte
@@ -242,7 +242,9 @@ impl Events {
         start(DETACHED, &[&printed, &to], || pass_output(&printed, &to))?;
         start(DETACHED, &[connection, &to], || {
             start(libr9::RFPROC | libr9::RFFDG, &[connection, &to], || {
-                pass_requests(connection, &to)
+                let result = pass_requests(connection, &to);
+                to.write(b"x")?;
+                result
             })?;
             close_but(&[&to]);
             let _ = libr9::wait();
@@ -335,17 +337,19 @@ impl Events {
     }
 
     /// End the look for `id`, which may take until the file server that it waits for answers.
-    pub fn kill(&mut self, id: u32) {
-        if let Some(at) = self.looks.iter().position(|look| look.id == id) {
-            let pid = self.looks.swap_remove(at).pid;
-            kill(pid);
-            self.killed.push((id, pid));
-        }
+    /// Whether there is one: it may have given its answer just before.
+    pub fn kill(&mut self, id: u32) -> bool {
+        let Some(at) = self.looks.iter().position(|look| look.id == id) else { return false };
+        let pid = self.looks.swap_remove(at).pid;
+        kill(pid);
+        self.killed.push((id, pid));
+        true
     }
 
     /// A look that was killed and has ended since, each once.
     pub fn gone(&mut self) -> Option<u32> {
-        let at = self.killed.iter().position(|(_, pid)| libr9::has_ended(*pid))?;
+        let has_ended = |pid: u64| libr9::path_stat(&format!("#p/{pid}")).is_err();
+        let at = self.killed.iter().position(|(_, pid)| has_ended(*pid))?;
         Some(self.killed.swap_remove(at).0)
     }
 

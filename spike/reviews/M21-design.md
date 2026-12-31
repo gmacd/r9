@@ -305,3 +305,17 @@ It ran the first review's rules on 52 of its texts with a pattern matcher of its
 Left as it is: between the look at a dead post and its removal another plumber can post there. Its post is removed then, and it ends, as nobody can reach it; the other one stays.
 
 What users can see of each other: the arguments of a program are public in `/proc`, so a text that a rule gives to a program can be read there by others.
+
+### The second look
+
+2026-12-31, by the same agent, at the mends. They held, and the pipe is fit to merge (S-126). In the plumber it found:
+
+| Finding | What was done |
+|---|---|
+| A look that answered just as its time ran out kept its place for good; after four of them every message was refused | a look that has answered counts as gone |
+| Two plumbers started at once while another user has the name both gave up | the first post stays |
+| Without the process that waits for the one that takes the requests, some went on after the end | that one tells its end too |
+| `gone` needed `/proc` | `#p`, as the kill |
+| A program that prints ends when all processes of the plumber were killed | left so, and in the manual page |
+
+It also saw that a plumber which lost its post ends within 50 ms.

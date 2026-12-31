@@ -699,6 +699,26 @@ fn looks_that_wait_for_others() {
     assert_eq!(client.looks.as_ref().unwrap().len(), 1);
 }
 
+/// A look whose answer comes too late has ended by itself, and its place is free at once.
+#[test]
+fn looks_that_answer_at_the_last_moment() {
+    let mut client = Client::new(RULES);
+    for round in 1..=2 * LOOKS_MAX as u64 {
+        client.looks = Some(vec![]);
+        client.open(10, "send", OWRITE);
+        assert_eq!(client.write(5, 10, &packed("", "x.rs")), []);
+        let looks = client.looks.take().unwrap();
+        assert_eq!(looks.len(), 1, "round {round}");
+        let answer = client.answer_to(looks[0]);
+        assert_eq!(client.tick(round * LOOK_MAX), [(5, error(ERR_LATE))]);
+        client.plumber.gone(looks[0]);
+        client.plumber.looked(looks[0], &answer);
+        assert_eq!(client.settle(), []);
+        client.close(10);
+    }
+    assert!(client.runs.is_empty());
+}
+
 /// Each port has its own readers, and what one leaves is kept whoever has another open.
 #[test]
 fn ports_have_nothing_in_common() {

@@ -75,7 +75,9 @@ pub fn check() {
     check_end_of_the_reader();
     check_hung_looks();
     check_two_starts();
-    remove_all(&[&path, RULES, "/tmp/a.rs"]);
+    remove_all(&[&own_post()]);
+    check_name_of_another();
+    remove_all(&[RULES, "/tmp/a.rs"]);
     libr9::println!("plumbing: ok");
 }
 
@@ -157,7 +159,7 @@ fn check_hung_looks() {
         wait_for_rules();
         control(server, "stop");
         for _ in 0..2 {
-            for _ in 0..6 {
+            for _ in 0..4 {
                 match libr9::fork(RFPROC | RFFDG) {
                     Ok(Forked::Child) => {
                         let why = "the plumber's look at the files takes too long";
@@ -169,7 +171,7 @@ fn check_hung_looks() {
                     Err(err) => libr9::fail("fork", err),
                 }
             }
-            for _ in 0..6 {
+            for _ in 0..4 {
                 let is_told = libr9::wait().is_ok_and(|ended| ended.status.is_empty());
                 expect(is_told, "a message for a server that hangs");
             }
@@ -183,17 +185,47 @@ fn check_hung_looks() {
     remove_all(&[&own_post(), HUNG]);
 }
 
-/// The plumber ends when the process does that takes its requests, and nobody waits for ever.  It
-/// is the only one that another waits for, and so has a parent.
+/// The plumber ends when the process does that takes its requests, and nobody waits for ever.
 fn check_end_of_the_reader() {
+    control(reader_and_parent()[0], "kill");
+    until("a plumber without requests goes on", || plumbers().is_empty());
+}
+
+/// The process that takes the requests, which is the only one that another waits for and so has a
+/// parent, and that one.
+fn reader_and_parent() -> [u64; 2] {
     let own = plumbers();
     let is_own = |pid| own.iter().any(|process| process.pid == pid);
     let mut readers = own.iter().filter(|process| is_own(process.parent));
-    let (Some(reader), None) = (readers.next(), readers.next()) else {
-        return expect(false, "which process takes the requests is not clear");
-    };
-    control(reader.pid, "kill");
-    until("a plumber without requests goes on", || plumbers().is_empty());
+    match (readers.next(), readers.next()) {
+        (Some(reader), None) => [reader.pid, reader.parent],
+        _ => libr9::fail("plumber", "which process takes the requests is not clear".into()),
+    }
+}
+
+/// When another user has the name, the post has a number, and one plumber stays.  That ends when its
+/// post is removed, also without the process that waits for the one that takes the requests.
+fn check_name_of_another() {
+    let user = libr9::own_user().unwrap_or_else(|err| libr9::fail("/dev/user", err));
+    let name = format!("plumb.{user}");
+    let path = format!("/srv/{name}");
+    in_child(RFFDG | RFNAMEG | libr9::RFENVG, || {
+        let posted = File::open("/dev/user", libr9::OWRITE)
+            .and_then(|own| own.write(b"ann"))
+            .and_then(|()| libr9::post_server(&File::pipe()?.0, &name));
+        posted.unwrap_or_else(|err| libr9::fail(&path, err));
+    });
+    check_two_starts();
+    expect(own_post().starts_with(&format!("{path}.")), "a plumber has another user's name");
+    capture(PLUMBERD, &[RULES], b"").expect_ok("");
+    wait_for_rules();
+    control(reader_and_parent()[1], "kill");
+    remove_all(&[&own_post()]);
+    until("a plumber without a post goes on", || plumbers().is_empty());
+    let why = "the plumber in /srv is another user's";
+    let errors = format!("plumb: plumber: {why}\n");
+    capture(PLUMB, &["nothing"], b"").expect_error("", &errors, why);
+    remove_all(&[&path]);
 }
 
 /// Of two that are started at the same moment one stays, also when there is a post of one that

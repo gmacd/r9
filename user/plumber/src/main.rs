@@ -102,26 +102,27 @@ fn is_there(path: &str) -> Error {
     format!("{path} is there already").as_str().into()
 }
 
-/// Post `client`, and return its path.  That has a number only if another user has the name
-/// without, and none is made beside another of this user, whose plumber was started at the same
-/// moment.
+/// Post `client`, and return its path.  That has a number only if another user has the name without.
+/// Of several plumbers of this user that are started at the same moment the first post stays.
 fn post(client: &File, user: &str) -> Result<String, Error> {
-    let path = format!("/srv/plumb.{user}");
-    let Err(err) = post_new(client, &path) else { return Ok(path) };
-    match libr9::path_stat(&path) {
-        Ok(stat) if stat.uid == user => return Err(is_there(&path)),
-        Ok(_) => {}
-        Err(_) => return Err(err),
+    let mut path = format!("/srv/plumb.{user}");
+    if let Err(err) = post_new(client, &path) {
+        match libr9::path_stat(&path) {
+            Ok(stat) if stat.uid == user => return Err(is_there(&path)),
+            Ok(_) => {}
+            Err(_) => return Err(err),
+        }
+        path = format!("{path}.{}", libr9::own_pid()?);
+        post_new(client, &path)?;
     }
-    let path = format!("{path}.{}", libr9::own_pid()?);
-    post_new(client, &path)?;
-    match libr9::plumber_posts()?.0.iter().find(|other| **other != path) {
-        None => Ok(path),
-        Some(other) => {
+    let qid = libr9::path_stat(&path)?.qid;
+    for other in libr9::plumber_posts()?.0 {
+        if libr9::path_stat(&other).is_ok_and(|stat| stat.qid.path < qid.path) {
             libr9::path_remove(&path)?;
-            Err(is_there(other))
+            return Err(is_there(&other));
         }
     }
+    Ok(path)
 }
 
 /// Post `client` at `path` for mounts, unless there is something.
@@ -146,7 +147,11 @@ fn serve(connection: &File, mut events: Events, user: &str, rules: &str) -> Resu
         for action in plumber.actions() {
             match action {
                 Action::Look(id) => events.look(id, &mut plumber),
-                Action::Kill(id) => events.kill(id),
+                Action::Kill(id) => {
+                    if !events.kill(id) {
+                        plumber.gone(id);
+                    }
+                }
                 Action::Run(id, args) => {
                     if let Err(err) = events.run(id, &args) {
                         plumber.ended(id, err.as_str());

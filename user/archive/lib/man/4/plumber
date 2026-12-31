@@ -15,6 +15,9 @@ if no other is given, or else
 .BR /lib/plumb/basic .
 The command ends when the plumber is there, which then goes on by itself.
 Each user has one of their own, and nobody else can use it.
+It ends when its post is removed and nobody has its files mounted.
+A program that it has started goes on then.
+But one that prints is ended if all processes of the plumber were killed, as one of them reads that.
 .PP
 It is posted in
 .B /srv
