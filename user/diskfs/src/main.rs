@@ -1,4 +1,4 @@
-//! `diskfs [-r] [-s name] file` serves the file system that is on the disk `file`, such as
+//! `diskfs [-ar] [-s name] file` serves the file system that is on the disk `file`, such as
 //! `/dev/sd0/data` or the partition `/dev/sd0/fs`, or in any other file that can be read and
 //! written at an offset.  It posts the connection as `/srv/name`, for `mount`, and ends.
 //! With no `-s` the name is the last two elements of the file's path put together, such as
@@ -17,8 +17,20 @@
 //! nothing is wrong with its file system.  Every change to it is refused, and `-r` repairs nothing.
 //! `cargo xtask fsck -r` does that on another machine.
 //!
+//! A request is granted by the owner, the group and the mode of a file, as `fileserver` says.  Who is
+//! in which group is in `/adm/users` of the same disk, which is read when it has changed and somebody
+//! mounts.  Without it each user is alone in the group of their own name.  So it is when the list can't
+//! be used, or when everybody can write it, `/adm` or the root, as anybody could give themselves a
+//! group then.  That is said once.
+//! With `-a` nothing is refused for a lack of permission, and the owner of a file can be set, to put
+//! a file system in order.
+//!
 //! `diskfs -f file` makes an empty file system of the size of the file, and serves nothing.
-//! It refuses a file that has one already, which `-F` replaces.
+//! It refuses a file that has one already, which `-F` replaces.  Its root belongs to the user who
+//! makes it.
+//!
+//! `diskfs -g user,... new file` gives all files of the users and groups listed to the user `new`, and
+//! says how many those were.  It serves nothing, and wants a file system that needs no repair.
 //!
 //! The server is a child, which answers one request at a time.  It ends when nothing is
 //! mounted from it, it is not posted, and nobody has a file of it open, as a program that was
@@ -67,17 +79,17 @@ const ERR_REPAIR: &str = "needs a repair: -r does it";
 /// The error for a file system that needs a repair on a disk that can only be read.
 const ERR_LOCKED: &str = "needs a repair, but the disk can only be read";
 
-/// The user a new file system belongs to when `$user` is not set.
-const USER: &str = "none";
-
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
 extern "C" fn main() {
     let mut flags = libr9::flags();
     let (mut name, mut is_repair, mut format) = (None, false, None);
+    let (mut has_checks, mut givers) = (true, None);
     while let Some(flag) = flags.next_flag() {
         match flag {
             's' => name = Some(flags.value().unwrap_or_else(|| usage())),
+            'a' => has_checks = false,
+            'g' => givers = Some(flags.value().unwrap_or_else(|| usage())),
             'r' => is_repair = true,
             'f' => format = format.or(Some(false)),
             'F' => format = Some(true),
@@ -85,18 +97,22 @@ extern "C" fn main() {
         }
     }
     let mut names = flags.operands();
+    let owner = givers.map(|_| names.next().unwrap_or_else(|| usage()));
     let (Some(file), None) = (names.next(), names.next()) else { usage() };
-    let done = match format {
-        Some(_) if is_repair || name.is_some() => usage(),
-        Some(is_forced) => make(file, is_forced),
-        None => start(file, is_repair, name),
+    let serves = is_repair || name.is_some() || !has_checks;
+    let done = match (format, givers.zip(owner)) {
+        (Some(_), Some(_)) => usage(),
+        (Some(_), _) | (_, Some(_)) if serves => usage(),
+        (Some(is_forced), _) => make(file, is_forced),
+        (_, Some((givers, owner))) => give(file, givers, owner),
+        _ => start(file, is_repair, has_checks, name),
     };
     done.unwrap_or_else(|err| libr9::fail(file, err))
 }
 
 /// Say how the command is used and exit.
 fn usage() -> ! {
-    libr9::usage("diskfs [-r] [-s name] file | diskfs -f|-F file")
+    libr9::usage("diskfs [-ar] [-s name] file | diskfs -f|-F file | diskfs -g user,... new file")
 }
 
 /// Make an empty file system in `file`, in place of one that is there if `is_forced`.
@@ -107,16 +123,23 @@ fn make(file: &str, is_forced: bool) -> Result<(), Error> {
         Ok(_) | Err(diskfs::ERR_CUT | diskfs::ERR_FORMAT) => {}
         Err(err) => return Err(err.into()),
     }
-    let mut user = [0; diskfs::OWNER_MAX];
-    let user = libr9::getenv("user", &mut user).ok();
-    let uid = user.and_then(|user| core::str::from_utf8(user).ok()).unwrap_or(USER);
     disk.is_ordered = false;
-    diskfs::format(&mut disk, By { uid, time: Clock::open().now() })?;
+    diskfs::format(&mut disk, By { uid: &libr9::own_user()?, time: Clock::open().now() })?;
+    Ok(())
+}
+
+/// Give the files of the users `givers`, with commas between, in `file` to the user `owner`.
+fn give(file: &str, givers: &str, owner: &str) -> Result<(), Error> {
+    let mut disk = Disk::open(file, true)?;
+    check(file, &mut disk, false)?;
+    let givers: Vec<&str> = givers.split(',').collect();
+    let given = Fs::mount(disk)?.give(&givers, owner)?;
+    libr9::println!("diskfs: {file}: files given to {owner}: {given}");
     Ok(())
 }
 
 /// Check the file system in `file`, start its server and post that as `name`.
-fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
+fn start(file: &str, is_repair: bool, has_checks: bool, name: Option<&str>) -> Result<(), Error> {
     let is_writable = libr9::path_stat(file)?.mode & WRITE != 0;
     let disk = Disk::open(file, is_writable)?;
     let name = match name {
@@ -138,7 +161,7 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
         .map_err(|err| if err == ERR_REPAIR && !is_writable { ERR_LOCKED.into() } else { err })?;
     let mut fs = Fs::mount(disk)?;
     if is_repair && !aside.is_empty() {
-        let by = By { uid: USER, time: Clock::open().now() };
+        let by = By { uid: &libr9::own_user()?, time: Clock::open().now() };
         let settled = fs.settle(&aside, by, |name| {
             libr9::eprintln!("diskfs: {file}: {name}: the old one, as the new one was cut short");
         });
@@ -146,18 +169,28 @@ fn start(file: &str, is_repair: bool, name: Option<&str>) -> Result<(), Error> {
             libr9::eprintln!("diskfs: {file}: files put aside: {err}");
         });
     }
+    fs.set_report(|text| libr9::eprintln!("diskfs: {text}"));
+    let groups = if has_checks { fs.new_groups()? } else { None };
+    fs.set_report(tell_console);
     let mut fs = Box::new(if is_writable { fs } else { fs.read_only() });
     let server = libr9::start_server(&keep, move |connection| {
         fs.device_mut().set_memory(memory(CACHE_MAX));
         let mut clock = Clock::open();
         let mut server = Box::new(Server::new(*fs, move || clock.now()));
-        server.set_checks(false);
+        server.set_checks(has_checks);
+        server.set_groups(groups.unwrap_or_default());
         let read = |buf: &mut [u8]| connection.read(buf).ok();
         let served = fileserver::serve(&mut server, read, |buf| connection.write(buf).is_ok());
         let flushed = server.tree_mut().device_mut().flush();
         served.and(flushed)
     })?;
     libr9::post_server(&server, &name)
+}
+
+/// Print `text` at the console, as a server has no other output.
+fn tell_console(text: &str) {
+    let _ = File::open("#c/cons", libr9::OWRITE)
+        .and_then(|console| console.write(format!("diskfs: {text}\n").as_bytes()));
 }
 
 /// Look over the file system on `disk`, which is in `file`, and print what is wrong with

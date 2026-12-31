@@ -662,7 +662,7 @@ fn a_mount_exchanges_versions_and_attaches() {
     drop(root);
     let want = [
         T::Version { msize: 8192, version: "9P2000" },
-        T::Attach { fid: 0, afid: NOFID, uname: "none", aname: "d7" },
+        T::Attach { fid: 0, afid: NOFID, uname: "r9", aname: "d7" },
         T::Clunk { fid: 0 },
     ];
     server(&conn, |server| {
@@ -670,6 +670,31 @@ fn a_mount_exchanges_versions_and_attaches() {
         assert_eq!(sent.iter().map(|sent| sent.1).collect::<Vec<_>>(), want);
         assert_eq!(sent[0].0, NOTAG);
     });
+    assert_over(conn);
+}
+
+/// Each mount of a connection is the user's who makes it, also when another did the first, and stays
+/// so.
+#[test]
+fn a_mount_says_whose_it_is() {
+    let _guard = setup();
+    let conn = connection();
+    let mut roots = Vec::from([mount(&conn)]);
+    for name in ["ann", "none"] {
+        let user = crate::proc::User::new(name.as_bytes()).expect("a name");
+        crate::proc::become_user(user).expect("it may");
+        roots.push(mount(&conn));
+    }
+    drop(open(&roots[0], "f1", OREAD).expect("it opens"));
+    let names = server(&conn, |server| {
+        let name = |sent: &Vec<u8>| match T::decode(sent).expect("sent").1 {
+            T::Attach { uname, .. } => Some(uname.to_string()),
+            _ => None,
+        };
+        server.sent.iter().filter_map(name).collect::<Vec<_>>()
+    });
+    assert_eq!(names, ["r9", "ann", "none"]);
+    drop(roots);
     assert_over(conn);
 }
 

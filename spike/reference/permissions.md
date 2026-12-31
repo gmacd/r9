@@ -239,6 +239,6 @@ What is refused for all stays refused: O9, O10, O11, C8, C9, C13 to C15, C18, R4
 
 ## 10. Differences today that aren't permissions
 
-- In `/adm/users` the first two fields, id and name, are the same everywhere here. T7 decides whether r9 refuses others.
+- In `/adm/users` the first two fields, id and name, are the same everywhere here. r9 goes by the name and doesn't look at the number (decision 89).
 - `stat(5)` sets the atime of a directory at each attach, walk and create. We set it only when the file was read, so that a walk writes nothing to the card. That should stay.
 - A server has one connection, so the exclusive use of O11 is by all its clients, as the manual wants.

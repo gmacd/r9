@@ -4,7 +4,7 @@ diskfs \- serve the file system on a disk
 .SH SYNOPSIS
 .B diskfs
 [
-.B -r
+.B -ar
 ] [
 .BI -s " name"
 ]
@@ -14,6 +14,10 @@ diskfs \- serve the file system on a disk
 |
 .B -F
 .I file
+.PP
+.B diskfs -g
+.IR user ,...
+.I new file
 .SH DESCRIPTION
 .I Diskfs
 serves the file system in the file, which is a partition such as
@@ -31,6 +35,10 @@ and ends, while a process goes on serving.
 Post it with this name, and not with the last two parts of the file's path, such as
 .BR sd0fs .
 .TP
+.B -a
+Refuse nothing for a lack of permission, and let the owner of a file be set, to put a file system in
+order.
+.TP
 .B -r
 Repair the file system first, and print what was wrong.
 Without it, one that needs that isn't served.
@@ -41,6 +49,40 @@ Make an empty file system of the size of the file, if it has none.
 .B -F
 Make one also if it has.
 All files are lost.
+.TP
+.BI -g " user\fR,...\fP new"
+Give all files of these users and groups to the user
+.IR new ,
+print how many they were, and serve nothing.
+Copy the disk before.
+A disk whose files are
+.BR none 's
+needs that, as nobody owns those.
+.PP
+Who may do what with a file is said by its owner, its group and its mode, as
+.IR chmod (1)
+shows them.
+The groups are in
+.B /adm/users
+of the same disk, with a line for each:
+.PP
+.EX
+number:name:leader:member,member
+.EE
+.PP
+Each user is in the group of their own name without a line.
+The leader may be left out: then each member is one.
+A line that begins with
+.B #
+says nothing.
+A space after a comma would be part of the name.
+A change of the file counts from the next mount on.
+The list isn't used, which is said at the console, if it is no text or everybody can write it,
+.B /adm
+or the root, as anybody could give themselves a group then.
+Only with
+.B -a
+can anybody give a file to another user.
 .PP
 The blocks that were used last are kept in memory, up to 1 MB of them, or fewer when there is
 less room.
@@ -67,5 +109,7 @@ mount -c /srv/sd1fs /tmp/other
 .IR prep (8),
 .IR init (8)
 .SH BUGS
-Don't serve or make a file system in a common file that is served already: nothing stops that, and
+Don't serve or make a file system in a common file that is served already, and don't use
+.B -g
+on it: nothing stops that, and
 it destroys files.

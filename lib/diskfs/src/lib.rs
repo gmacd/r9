@@ -78,6 +78,7 @@
 //! | lengthen | zeros after the old end in its block, inode |
 //! | remove | the directory's slot; the file as if shortened to nothing, with its inode freed; the directory's inode |
 //! | wstat | the inode, as when shortened or lengthened; for a new name the directory's slot, and the directory's inode |
+//! | give | each block of the inode table that has an inode to change |
 //!
 //! - A block is marked before a pointer to it is written, and unmarked after the last
 //!   pointer to it is gone.  So a block that anything points to is marked, nobody else
@@ -89,7 +90,8 @@
 //! - The length of a file that grows is written last, in the write that has its
 //!   topmost pointers.  Before that, what is new is past the end, where nobody reads.
 //! - Files share a block only in the inode table and in a directory.  Such a block is
-//!   written with nothing changed but the one inode or slot, which is in one sector.
+//!   written with nothing changed but the one inode or slot, which is in one sector.  Only `give`
+//!   changes more inodes of a block, of which any may be missing after a cut.
 //! - The marks and the pointers of one write may be in several sectors.  Each counts for
 //!   itself, so any of them may be missing after a cut.
 //!
@@ -105,6 +107,8 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 mod cache;
 mod check;

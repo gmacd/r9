@@ -95,6 +95,11 @@ the files that the machine started with, in memory
 .TP
 .B $home/lib/profile
 one's own, in place of that
+.SH BUGS
+.I Init
+serves the disk with
+.BR "diskfs -a" ,
+so no permission counts there yet.
 .SH SEE ALSO
 .IR rc (1),
 .IR diskfs (4),

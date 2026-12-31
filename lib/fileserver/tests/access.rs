@@ -71,7 +71,9 @@ fn set(client: &mut Disks, path: &[&str], stat: Stat<'_>) {
 
 /// Everybody attached to a disk whose root is `ann`'s, 755, with the group `dev`.
 fn new_client() -> Disks {
-    let mut client = Client::new(Disk::formatted(BLOCKS).mount());
+    let mut disk = Disk::formatted(BLOCKS).mount();
+    disk.new_groups().unwrap();
+    let mut client = Client::new(disk);
     client.server.set_groups(Groups::new(GROUPS).unwrap());
     for (fid, uname) in (0..).zip(USERS).skip(1) {
         client.ok(T::Attach { fid, afid: NOFID, uname, aname: "" });
@@ -716,4 +718,23 @@ fn who_changed_a_file_last_goes_with_its_time() {
     assert_eq!(muid(&mut client, &["d"]), "ann");
     assert_eq!(try_at(&mut client, BOB, &["d", "o"], |fid| T::Remove { fid }), Ok(()));
     assert_eq!(muid(&mut client, &["d"]), "bob");
+}
+
+/// Who mounts after `/adm/users` has changed goes by what it says then.
+#[test]
+fn the_groups_change_with_their_file() {
+    let mut client = new_client();
+    put(&mut client, &["f"], "ann", "new", 0o060);
+    put(&mut client, &["adm"], "adm", "adm", DMDIR | 0o755);
+    put(&mut client, &["adm", "users"], "adm", "adm", 0o644);
+    assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), denied());
+    unchecked(&mut client, |client| {
+        client.walk(NONE, SETUP, &["adm", "users"]);
+        client.ok(T::Open { fid: SETUP, mode: OWRITE });
+        client.write(SETUP, 0, b"7:new::cat\n");
+        client.ok(T::Clunk { fid: SETUP });
+    });
+    assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), denied());
+    client.ok(T::Attach { fid: 40, afid: NOFID, uname: "bob", aname: "" });
+    assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), Ok(()));
 }

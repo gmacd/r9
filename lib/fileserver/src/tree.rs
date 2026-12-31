@@ -2,7 +2,7 @@
 
 use ninep::{DMDIR, Stat};
 
-use crate::access::Attributes;
+use crate::access::{Attributes, Groups};
 
 /// The error for a file that has been removed.
 pub const ERR_GONE: &str = "file has been removed";
@@ -37,6 +37,12 @@ pub trait Tree {
     /// What the file `id` is.  The server looks at the owner, the group and the mode before it has
     /// the tree do anything, so the tree need not.
     fn attributes(&mut self, id: Id) -> Result<Attributes, &'static str>;
+
+    /// The groups that the server is to go by from now on, or `None` if it knows them already.  It
+    /// asks at each attach with the checks on, and goes by those that it has when this fails.
+    fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
+        Ok(None)
+    }
 
     /// The file `name` leads to from the directory `dir`, where `..` is the directory
     /// above, and the root's is itself.

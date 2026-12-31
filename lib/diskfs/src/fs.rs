@@ -1,6 +1,8 @@
 //! The files and directories, each known by the path number of its qid.
 
-use fileserver::{Attributes, By, Id, Name};
+use alloc::vec::Vec;
+
+use fileserver::{Attributes, By, ERR_NOMEM, Groups, Id, Name};
 use ninep::{DMAPPEND, DMDIR, Qid, Stat};
 
 use crate::file::Bitmap;
@@ -12,6 +14,22 @@ pub const ROOT: Id = ROOT_INO as Id;
 
 /// The most files open at once.
 pub const NOPEN: usize = 256;
+
+/// The file that lists the users and groups, by the names on the way to it.
+const GROUPS: [&str; 2] = ["adm", "users"];
+
+/// The most bytes that it may have.
+pub const GROUPS_MAX: usize = 64 * 1024;
+
+/// What is said of a list of users and groups that is no text, or too long.
+pub const ERR_GROUPS: &str = "/adm/users: not used, as it is no text of up to 64 kilobytes";
+
+/// What is said of a list that isn't to be trusted.
+pub const ERR_OPEN_GROUPS: &str =
+    "/adm/users: not used, as everybody can write it, /adm or the root";
+
+/// The bit of a mode that lets everybody write a file.
+const ALL_WRITE: u32 = 0o002;
 
 /// A file that `count` fids have open, and whether it has been removed since.
 #[derive(Clone, Copy)]
@@ -55,6 +73,10 @@ pub struct Fs<D> {
     /// Whether the write that goes on has changed what the file had before: its bytes, or a block
     /// of its pointers.
     pub(crate) must_undo: bool,
+    /// The list of groups that [`new_groups`](Fs::new_groups) gave last, and whether everybody could
+    /// change it, `Some(None)` for none.
+    known_groups: Option<Option<(Qid, bool)>>,
+    report: fn(&str),
 }
 
 /// Make an empty file system that takes all of `dev`, in place of what is there.  The
@@ -77,7 +99,7 @@ pub fn format<D: Device>(dev: &mut D, by: By<'_>) -> Result<Layout, &'static str
     }
     block.fill(0);
     let root = Inode {
-        mode: DMDIR | PERMS,
+        mode: DMDIR | 0o755,
         is_used: true,
         atime: by.time,
         mtime: by.time,
@@ -142,6 +164,8 @@ impl<D: Device> Fs<D> {
             is_stopped: false,
             is_read_only: false,
             must_undo: false,
+            known_groups: None,
+            report: |_| (),
         };
         fs.free = fs.count_free()?;
         Ok(fs)
@@ -233,6 +257,107 @@ impl<D: Device> Fs<D> {
             }
         }
         Err(ERR_FULL)
+    }
+
+    /// Have `report` told what is wrong with the list of groups, once for each state of it.
+    pub fn set_report(&mut self, report: fn(&str)) {
+        self.report = report;
+    }
+
+    /// The groups of `/adm/users`, or `None` when it hasn't changed since this gave them last.  There
+    /// are none without that file, nor when it can't be used or everybody can change it.
+    pub fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
+        let mut is_open = self.mode(ROOT)? & ALL_WRITE != 0;
+        let mut list = Some(ROOT);
+        for name in GROUPS {
+            list = match list.map(|dir| self.walk(dir, name)) {
+                None | Some(Err(ERR_NOENT | ERR_NOTDIR)) => None,
+                Some(found) => Some(found?),
+            };
+            if let Some(id) = list {
+                is_open |= self.mode(id)? & ALL_WRITE != 0;
+            }
+        }
+        let found = list.map(|id| Ok::<_, &str>((self.qid(id)?, is_open))).transpose()?;
+        if self.known_groups == Some(found) {
+            return Ok(None);
+        }
+        let groups = match list {
+            None => Ok(Groups::default()),
+            Some(_) if is_open => Err(ERR_OPEN_GROUPS),
+            Some(id) => self.read_groups(id),
+        };
+        let groups = match groups {
+            Err(why @ (ERR_GROUPS | ERR_OPEN_GROUPS | ERR_ISDIR)) => {
+                (self.report)(if why == ERR_ISDIR { ERR_GROUPS } else { why });
+                Groups::default()
+            }
+            groups => groups?,
+        };
+        self.known_groups = Some(found);
+        Ok(Some(groups))
+    }
+
+    /// The groups that the file `id` lists.
+    fn read_groups(&mut self, id: Id) -> Result<Groups, &'static str> {
+        let len = self.file(id)?.1.length;
+        let len = usize::try_from(len).ok().filter(|&len| len <= GROUPS_MAX).ok_or(ERR_GROUPS)?;
+        let mut text = Vec::new();
+        text.try_reserve_exact(len).map_err(|_| ERR_NOMEM)?;
+        text.resize(len, 0);
+        let mut at = 0;
+        while at < len {
+            match self.read(id, at as u64, &mut text[at..])? {
+                0 => return Err(ERR_DAMAGED),
+                count => at += count,
+            }
+        }
+        Groups::new(core::str::from_utf8(&text).map_err(|_| ERR_GROUPS)?)
+    }
+
+    /// Have all files that belong to a user or group of `from` belong to `to`, which must be a name
+    /// that somebody can have, and return how many those were.  Who changed a file last stays.  When this is cut short some have been given,
+    /// and it can be done again.
+    pub fn give(&mut self, from: &[&str], to: &str) -> Result<usize, &'static str> {
+        self.check_writable()?;
+        let to = Some(to).filter(|to| fileserver::is_user(to)).ok_or(ERR_BADOWNER)?;
+        let to = owner(to)?;
+        let mut given = 0;
+        for first in (0..self.layout.inodes).step_by(BLOCK / INODE_LEN) {
+            given += self.give_among(first, from, to)?;
+        }
+        self.flush()?;
+        Ok(given)
+    }
+
+    /// Do [`give`](Fs::give) for the inodes of the block that starts with the inode `first`.
+    #[inline(never)]
+    fn give_among(&mut self, first: u32, from: &[&str], to: Owner) -> Result<usize, &'static str> {
+        let at = self.layout.inode_place(first).0;
+        let mut block = [0; BLOCK];
+        self.dev.read(at, &mut block)?;
+        let mut given = 0;
+        for (ino, bytes) in (first..).zip(block.as_chunks_mut::<INODE_LEN>().0) {
+            if !(ROOT_INO..self.layout.inodes).contains(&ino) {
+                continue;
+            }
+            let mut inode = Inode::decode(bytes, &self.layout)?;
+            let mut is_given = false;
+            for owner in [&mut inode.uid, &mut inode.gid] {
+                if inode.is_used && from.contains(&owner.as_str()) && owner.as_str() != to.as_str()
+                {
+                    (*owner, is_given) = (to, true);
+                }
+            }
+            if is_given {
+                inode.encode(bytes);
+                given += 1;
+            }
+        }
+        if given > 0 {
+            self.write_block(at, &block)?;
+        }
+        Ok(given)
     }
 
     /// The inode of the file `id`, and its number.

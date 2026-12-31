@@ -46,6 +46,20 @@ impl Name {
     }
 }
 
+/// Whether `name` is one that the kernel lets a user have, other than that of nobody: 1 to
+/// [`USER_MAX`] bytes, which are letters, digits, `_`, `.` or characters beyond ASCII but for
+/// controls and white space, with no `.` first.
+pub fn is_user(name: &str) -> bool {
+    let is_right = |c: char| match c.is_ascii() {
+        true => c.is_ascii_alphanumeric() || c == '_' || c == '.',
+        false => !c.is_control() && !c.is_whitespace(),
+    };
+    is_somebody(name)
+        && name.len() <= USER_MAX
+        && !name.starts_with('.')
+        && name.chars().all(is_right)
+}
+
 /// What a stat record says of a file, but for its name.
 #[derive(Clone, Copy, Debug)]
 pub struct Attributes {

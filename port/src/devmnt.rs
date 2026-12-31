@@ -156,9 +156,6 @@ pub const MSIZE: u32 = IOUNIT as u32;
 /// The smallest limit on messages the kernel accepts from a server.
 pub const MSIZE_MIN: u32 = 256;
 
-/// The user every mount attaches as, until there are users.
-pub const UNAME: &str = "none";
-
 /// The bytes of a message ahead of its body: size, type and tag.
 const HEADER: usize = 7;
 
@@ -951,7 +948,8 @@ const ROOT_NAME: &[u8] = b"#M";
 /// other end of `conn` serves, with an instance of its own.  Mounts of one
 /// connection share its session.  From the first on, or from a post that is only for mounts, the
 /// connection is the kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
-/// refused before the server is asked.
+/// refused before the server is asked.  The server is told the user of the running process, for whom
+/// all that is done by way of this mount counts, whichever process does it.
 pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     let len = ROOT_NAME.len() + aname.len();
     let mut name = [0; NAME_LEN];
@@ -959,7 +957,8 @@ pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     start.copy_from_slice(ROOT_NAME);
     end.copy_from_slice(aname.as_bytes());
     let root = Session::on(conn)?.new_file()?;
-    let request = T::Attach { fid: root.file.fid, afid: NOFID, uname: UNAME, aname };
+    let user = crate::proc::user();
+    let request = T::Attach { fid: root.file.fid, afid: NOFID, uname: user.as_str(), aname };
     let qid = root.make(&request, |reply| match reply {
         R::Attach { qid } => Some(qid),
         _ => None,
