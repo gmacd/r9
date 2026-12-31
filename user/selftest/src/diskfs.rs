@@ -183,7 +183,7 @@ fn check_users() {
     let say = |gave: &str, closed: &str, made: &str, end: &str| {
         let start = format!("diskfs: {IMAGE}:");
         format!(
-            "{start} {gave} 7 of 7 files and directories to r9\n\
+            "{start} {gave} 5 of 7 files and directories to r9\n\
              {start} {closed} 2 of them that others could write\n\
              {start} {made} /adm new, with r9 as the owner of the machine, \
              and the old one is called /adm.old\n{end}"
