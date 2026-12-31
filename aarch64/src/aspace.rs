@@ -579,10 +579,10 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
 }
 
 /// Copy `len` bytes at the user address `addr` of the space to `dst`, or give `false` when the
-/// range is not mapped there or is a device's.  They are read through the user mapping, so the space is loaded for
-/// that, and then what was loaded before is again.  Interrupts are masked for as long as it takes,
-/// and the bytes are what the program itself could read, one after another: a neighbour may write
-/// them meanwhile.
+/// range is not mapped there or is a device's.  They are read through the user mapping, so the
+/// space is loaded for that, and then what was loaded before is again.  Interrupts are masked for
+/// as long as it takes, and the bytes are what the program itself could read, one after another: a
+/// neighbour may write them meanwhile.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_copy_out(
     aspace: usize,
@@ -955,7 +955,35 @@ fn selftest_copy_out(space: AddrSpace, va: usize) {
     let is_read = port::arch::aspace_copy_out(other, va, &mut bytes);
     assert!(!is_read, "fork: self-test failed: a page was read that is not there");
     port::arch::splx(status);
+    selftest_device(other, va);
     aspace_free(other);
+}
+
+/// Check that shared memory at `va` in `space`, which has nothing there, can be read and written
+/// from outside, and that the page after it can't, which is mapped as a device's memory is.
+fn selftest_device(space: AddrSpace, va: usize) {
+    use port::arch::{aspace_copy_out, aspace_share, aspace_unmap, aspace_write};
+    let next = va + PAGE_SIZE_4K;
+    let page = port::arch::page_alloc().expect("fork: self-test failed: no page");
+    let perms = port::segment::Perms::of(port::segment::Kind::Data);
+    let is_mapped = aspace_share(space, va, &[page], perms, false)
+        && aspace_share(space, next, &[page], perms, true);
+    assert!(is_mapped, "fork: self-test failed: cannot map shared memory");
+
+    let mut bytes = [0; 2];
+    let is_written = aspace_write(space, next - 2, &[5, 6]) == Owned::Yes;
+    let is_read = aspace_copy_out(space, next - 2, &mut bytes);
+    assert!(is_written && is_read && bytes == [5, 6], "fork: self-test failed: {bytes:?} shared");
+    for at in [next - 1, next] {
+        let is_read = aspace_copy_out(space, at, &mut bytes);
+        assert!(!is_read, "fork: self-test failed: a device was read from {at:#x}");
+    }
+    let is_written = aspace_write(space, next, &[7]) == Owned::Yes;
+    assert!(!is_written, "fork: self-test failed: a device was written");
+
+    let is_unmapped = aspace_unmap(space, va, 2 * PAGE_SIZE_4K);
+    assert!(is_unmapped, "fork: self-test failed: cannot unmap shared memory");
+    port::arch::page_free(page);
 }
 
 /// The self-test of the pages that forks leave in several spaces.  Two forks fail part way:
@@ -963,8 +991,9 @@ fn selftest_copy_out(space: AddrSpace, va: usize) {
 /// child has mapped already.  Each time the parent then takes every page over, which it can
 /// only when the fork gave back all it counted.  After a fork that does not fail, the first
 /// to write a page gets a copy and the last takes the page over.  Then a page is
-/// [copied](selftest_user_copy) as the calls of a program do, [read](selftest_copy_out) from outside, and [replaced](selftest_unmap).  At the end all memory is back.  Then it prints
-/// `fork: self-test ok`.
+/// [copied](selftest_user_copy) as the calls of a program do, [read](selftest_copy_out) from
+/// outside, which a [device's](selftest_device) can't be, and [replaced](selftest_unmap).  At the
+/// end all memory is back.  Then it prints `fork: self-test ok`.
 ///
 /// A handful of pages is all it needs, whatever memory the machine has.
 pub fn selftest() {
