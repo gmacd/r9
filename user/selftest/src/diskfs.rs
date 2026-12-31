@@ -289,6 +289,7 @@ fn check_login() {
             }
         });
     });
+    check_pause(LOGIN);
     mount(&["-a", IMAGE], "tmpimage");
     let aside = Stat { name: "keys.~old", ..Stat::unchanged() };
     let is_cut = libr9::path_wstat("/mnt/adm/keys", &aside);
@@ -316,7 +317,55 @@ fn check_login() {
         capture(LOGIN, &["ann"], b"").expect_error("", &said, error);
     });
     set_keys(0o600);
+    let rename = |from: &str, name| {
+        mount(&["-a", IMAGE], "tmpimage");
+        let is_done = libr9::path_wstat(from, &Stat { name, ..Stat::unchanged() });
+        is_done.unwrap_or_else(|err| libr9::fail(from, err));
+        unmount();
+    };
+    rename("/mnt/usr/ann", "other");
+    write_file(CONSOLE[0].0, b"tr0ub4dor\n");
+    with_disk(|| {
+        bind_console();
+        let error = "isn't there: newuser makes it";
+        let said = format!("{asked}login: /n/disk/usr/ann: {error}\n");
+        capture(LOGIN, &["ann"], b"").expect_error("", &said, error);
+    });
+    rename("/mnt/usr/other", "ann");
     remove_all(&CONSOLE.map(|(new, _)| new));
+}
+
+/// The pause after a wrong password is as long however many interrupts come.
+fn check_pause(login: &str) {
+    write_file(CONSOLE[0].0, b"tr0ub4dos\n");
+    with_disk(|| {
+        bind_console();
+        let child = match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNOTEG) {
+            Ok(libr9::Forked::Child) => {
+                let _ = File::open("/dev/null", libr9::OWRITE).and_then(|null| null.dup_to(2));
+                libr9::exec(login, &["ann"]);
+                libr9::exits("no login")
+            }
+            Ok(libr9::Forked::Parent(pid)) => pid,
+            Err(err) => libr9::fail("fork", err),
+        };
+        let is_tried = || {
+            let processes = libr9::processes().unwrap_or_default();
+            processes.iter().any(|process| process.parent == child)
+        };
+        while !is_tried() && !libr9::has_ended(child) {
+            libr9::sleep(1);
+        }
+        let start = libr9::nsec();
+        while !libr9::has_ended(child) {
+            let group = File::open(&format!("/proc/{child}/notepg"), libr9::OWRITE);
+            let _ = group.and_then(|group| group.write(b"interrupt"));
+            libr9::sleep(50);
+        }
+        let ended = libr9::wait_for(child).unwrap_or_else(|err| libr9::fail("wait", err));
+        expect(ended.status == "login incorrect", "an interrupt ends a try");
+        expect(libr9::nsec() - start >= 2_000_000_000, "an interrupt ends the pause");
+    });
 }
 
 /// `newuser` makes a user with a home that is theirs, and leaves nothing open to them.  It ends what a cut
@@ -362,6 +411,11 @@ fn check_new_user(owner: &str) {
         change("/mnt/usr", Stat { mode, gid: "ann", ..Stat::unchanged() });
         unmount();
         with_disk(|| {
+            in_child(libr9::RFNAMEG, || {
+                let is_adm = libr9::become_user("adm", "/", libr9::NAMESPACE, false);
+                is_adm.unwrap_or_else(|(what, err)| libr9::fail(&what, err));
+                change("/n/disk/adm/users", Stat { name: "users.~old", ..Stat::unchanged() });
+            });
             capture(NEWUSER, &["ann"], b"").expect_ok(said);
             is_right();
         });
@@ -386,7 +440,15 @@ fn check_new_user(owner: &str) {
         capture(NEWUSER, &["dev"], b"").expect_error("", refused, "is a group of others already");
     });
     write_list(b"1:adm:adm:\n2:r9:r9:\n3:ann:ann:\n");
-    with_disk(is_right);
+    with_disk(|| {
+        is_right();
+        in_child(libr9::RFNAMEG, || {
+            let is_bound = libr9::path_bind("/tmp", "/n/disk", libr9::MREPL);
+            is_bound.unwrap_or_else(|err| libr9::fail("/n/disk", err));
+            let refused = "newuser: ann: is a user already\n";
+            capture(NEWUSER, &["ann"], b"").expect_error("", refused, "is a user already");
+        });
+    });
 }
 
 /// `passwd` sets a password and takes it away, on a disk that lets only `adm` do that.  It asks until the

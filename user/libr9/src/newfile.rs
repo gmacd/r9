@@ -53,7 +53,8 @@ static IS_RENAMING: AtomicBool = AtomicBool::new(false);
 ///
 /// Where there is no file yet, one is made and written under its name.  So is one written in place
 /// that can't be replaced, such as one of a group that the user isn't in, a device, a file that something is bound to, or one in a
-/// directory that takes no new files.
+/// directory that takes no new files.  So is one whose group must change, where the server has no files for
+/// exclusive use or somebody else gets hold of the new one.  A loss of power can cut such a file short.
 ///
 /// One that is dropped before it is finished is removed, unless it is written in place.  A program
 /// that is to do so when a note ends it has [`remove_unfinished`] handle notes, and then has one
@@ -152,15 +153,24 @@ impl NewFile {
     }
 
     /// Open the new file again as the only one who has it.  Who leads the group that it had at first could
-    /// have given it another mode and opened it, and this fails while they have it open.
+    /// have given it another mode and opened it, and this fails while they have it open.  It also fails if
+    /// somebody has put another file in its place meanwhile, before anything is written to that.
     fn reopen(&mut self) -> Result<(), Error> {
-        let Some(new) = self.beside.clone() else { return Ok(()) };
+        let Some(new) = &self.beside else { return Ok(()) };
         let mark = if self.is_marked { DMTMP } else { 0 };
-        let set = |mode| path_wstat(&new, &Stat { mode, ..Stat::unchanged() });
-        set(self.mode | mark | DMEXCL)?;
+        let with_mode = |mode| Stat { mode, ..Stat::unchanged() };
+        let file = self.file();
+        file.wstat(&with_mode(self.mode | mark | DMEXCL))?;
+        let made = file.stat()?;
+        let new = new.clone();
         self.file = None;
-        self.file = Some(File::open(&new, OWRITE)?);
-        set(self.mode | mark)
+        let file = File::open(&new, OWRITE)?;
+        if !file.stat()?.is_same_file(&made) {
+            return Err(ERR_NOT_PLAIN.into());
+        }
+        file.wstat(&with_mode(self.mode | mark))?;
+        self.file = Some(file);
+        Ok(())
     }
 
     /// Whether there was no file at the path.

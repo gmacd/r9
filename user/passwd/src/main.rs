@@ -12,7 +12,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use fileserver::Groups;
+use fileserver::{GROUPS_MAX, Groups};
 use libr9::{Error, KEEPER, KEYS, NAMESPACE, NewFile, USERS, Unseen};
 use password::{COST, Pressed, Typed};
 
@@ -78,7 +78,7 @@ fn check_listed(name: &str) {
     for list in [USERS, KEYS] {
         libr9::check_list(list).unwrap_or_else(|(what, err)| libr9::fail(&what, err));
     }
-    let users = read_list(USERS).and_then(|text| Ok(Groups::new(&text)?));
+    let users = libr9::read_text(USERS, GROUPS_MAX + 1).and_then(|text| Ok(Groups::new(&text)?));
     match users {
         Ok(users) if users.has_line(name) && fileserver::is_user(name) => {}
         Ok(_) => libr9::fail(name, "no such user".into()),

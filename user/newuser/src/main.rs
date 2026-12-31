@@ -5,6 +5,8 @@
 //! user have a process.  Each step is done by a child that has become who may do it, and the server reads a
 //! changed list when the next one mounts the disk.
 //!
+//! All is done in the name space of [`NAMESPACE`], so that what is looked at is the disk that is changed.
+//!
 //! What could be wrong is looked at before the first step.  The steps that close `/usr` and take the owner out
 //! of the group are done whatever comes of the others, and no interrupt or hangup stops them.  After a cut the
 //! same command does what is missing.
@@ -49,6 +51,13 @@ extern "C" fn main() {
         libr9::fail(name, "is the owner of the machine".into());
     }
 
+    if let Err((what, err)) = libr9::become_user(&owner, "/", NAMESPACE, false) {
+        libr9::fail(what, err);
+    }
+    let finish = || libr9::finish_replace(USERS).map_err(|err| (USERS.into(), err));
+    if !as_user(KEEPER, finish) {
+        libr9::exits("not finished")
+    }
     libr9::check_list(USERS).unwrap_or_else(|(what, err)| libr9::fail(&what, err));
     let groups = groups();
     if !groups.has_only(name, &[name, &owner]) {

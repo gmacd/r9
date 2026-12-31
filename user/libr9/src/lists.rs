@@ -26,7 +26,8 @@ const ALL: u32 = 0o077;
 pub fn check_list(path: &str) -> Result<(), (String, Error)> {
     let look = |path: &str| path_stat(path).map_err(|err| (path.into(), err));
     let (root, dir) = (look("/n/disk")?, look("/n/disk/adm")?);
-    let is_keeper = |user: &str| user != "none" && (user == KEEPER || user == root.uid);
+    let is_keeper =
+        |user: &str| !["", "none"].contains(&user) && (user == KEEPER || user == root.uid);
     let check = |path: &str, user: &str, open: u32| {
         let is_right = is_keeper(user) && open == 0;
         let wrong = "others can have changed or read it: see diskfs(4)";

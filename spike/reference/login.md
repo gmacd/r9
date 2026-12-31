@@ -84,11 +84,11 @@ Plan 9 has the file server's console make a user, and a script that fills the ho
 
 With the checks on nobody can give a file to another user, so the home must be made by the new user, in `/usr`, which is the host's owner's.
 
-Before anything is changed it refuses:
+It takes the name space of `/boot/lib/namespace` first, so that it looks at the disk that it changes. A list that a killed run left aside gets its name back. After a loss of power `diskfs` doesn't serve such a disk until `diskfs -r` has done that. Then it refuses:
 
 - a list that others can have changed;
 - a name whose group has anybody but the user and the host's owner, as they could write in `/usr` for a moment, and rename the homes there;
-- a user who has a process, for the same reason;
+- a user who has a process, for the same reason. A process that has become `none` keeps their mount and isn't seen, so `login` lets nobody in who has no home, but for the owner of the disk: then a user can't have left one before their home is made;
 - a home or a `tmp` that is there and is somebody else's;
 - a `/usr` whose group the host's owner isn't in, as they couldn't give it back.
 
