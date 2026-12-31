@@ -61,6 +61,7 @@ mod inspect;
 mod interrupt;
 mod menus;
 mod notes;
+mod plumbing;
 mod ramfs;
 mod saves;
 mod scripts;
@@ -438,6 +439,7 @@ fn check_all() {
     threads::check();
     users::check();
     saves::check(false);
+    plumbing::check();
     texts::check();
     inspect::check();
     stops::check();

@@ -379,6 +379,8 @@ fn a_program_is_started_once() {
     assert_eq!(got, ["/w/x.rs", "/w/x.rs", "a", "/w/x.rs"]);
     assert_eq!(client.read(9, 2, 0, 9), []);
     client.tick(KEPT_MAX + 1);
+    client.plumber.ended(client.runs[0].0, "it broke");
+    assert!(client.cat("log").contains("a program that was started: it broke"));
     assert!(client.shown.is_empty());
     assert_eq!(client.plumber.until(), None);
 }

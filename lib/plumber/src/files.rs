@@ -14,6 +14,9 @@ use crate::{
     Writer,
 };
 
+/// The name of the root in the directory around it.
+const ROOT: &str = "plumb";
+
 const ERR_NAME: &str = "file does not exist";
 const ERR_TREE: &str = "there is no such tree";
 
@@ -28,6 +31,8 @@ const FILES: [(&str, Node, u32); 5] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Node {
+    /// A directory that has the root as `plumb`, to mount before others.
+    Outer,
     Root,
     Send,
     Rules,
@@ -179,7 +184,11 @@ impl Live for Plumber {
         if user != self.user {
             return Err(ERR_USER.into());
         }
-        if name.is_empty() { Ok((Node::Root, State(0))) } else { Err(ERR_TREE.into()) }
+        match name {
+            "" => Ok((Node::Root, State(0))),
+            "mnt" => Ok((Node::Outer, State(0))),
+            _ => Err(ERR_TREE.into()),
+        }
     }
 
     fn walked(&self, _from: &State) -> State {
@@ -194,6 +203,7 @@ impl Live for Plumber {
             Node::Trial => (3, 0),
             Node::Log => (4, 0),
             Node::One => (5, QTDIR),
+            Node::Outer => (6, QTDIR),
             Node::Port { at, is_only: false } => (8 + 2 * at as u64, 0),
             Node::Port { at, is_only: true } => (9 + 2 * at as u64, QTEXCL),
         };
@@ -202,6 +212,8 @@ impl Live for Plumber {
 
     fn step(&self, node: Node, name: &str) -> Result<Node, String> {
         let next = match (node, name) {
+            (Node::Outer, "..") => Some(Node::Outer),
+            (Node::Outer, _) => (name == ROOT).then_some(Node::Root),
             (Node::Root | Node::One, "..") => Some(Node::Root),
             (Node::Root, _) => {
                 let mut files = FILES.iter();
@@ -215,6 +227,9 @@ impl Live for Plumber {
     }
 
     fn child(&self, dir: Node, next: u64) -> Result<Option<(Node, u64)>, String> {
+        if dir == Node::Outer {
+            return Ok((next == 0).then_some((Node::Root, 1)));
+        }
         let first = if dir == Node::Root { FILES.len() } else { 0 };
         let next = next as usize;
         let node = match next.checked_sub(first) {
@@ -227,7 +242,8 @@ impl Live for Plumber {
 
     fn stat(&self, node: Node, data: &mut Vec<u8>) -> Result<(), String> {
         let (name, mode) = match node {
-            Node::Root => ("/", DMDIR | 0o500),
+            Node::Outer => ("/", DMDIR | 0o500),
+            Node::Root => (ROOT, DMDIR | 0o500),
             Node::Port { at, is_only } => {
                 let excl = if is_only { DMEXCL } else { 0 };
                 (self.rules.ports().nth(at).ok_or(ERR_NAME)?, excl | 0o400)
@@ -259,13 +275,13 @@ impl Live for Plumber {
         match node {
             Node::Send => (false, true),
             Node::Rules | Node::Trial => (true, true),
-            Node::Root | Node::Log | Node::One | Node::Port { .. } => (true, false),
+            Node::Outer | Node::Root | Node::Log | Node::One | Node::Port { .. } => (true, false),
         }
     }
 
     fn open(&mut self, node: Node, state: &mut State, mode: u8) -> Result<Node, String> {
         let open = match node {
-            Node::Root | Node::One => return Ok(node),
+            Node::Outer | Node::Root | Node::One => return Ok(node),
             Node::Send | Node::Trial => {
                 let is_sender = |open: &&Open| matches!(open, Open::Sender { .. });
                 if self.opened.values().filter(is_sender).count() >= SENDERS_MAX {

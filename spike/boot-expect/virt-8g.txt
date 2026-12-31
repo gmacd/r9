@@ -136,6 +136,7 @@ segments: ok
 crashes: ok
 stack: ok
 saves: ok, without acme, as there is no screen
+plumbing: ok
 inspect: ok
 stops: ok
 breaks: ok

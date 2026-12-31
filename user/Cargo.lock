@@ -416,6 +416,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "plumb"
+version = "0.1.0"
+dependencies = [
+ "command",
+ "regexp",
+]
+
+[[package]]
+name = "plumb-cmd"
+version = "0.1.0"
+dependencies = [
+ "libr9",
+ "plumb",
+]
+
+[[package]]
+name = "plumber"
+version = "0.1.0"
+dependencies = [
+ "fileserver",
+ "ninep",
+ "plumb",
+]
+
+[[package]]
+name = "plumber-cmd"
+version = "0.1.0"
+dependencies = [
+ "fileserver",
+ "libr9",
+ "ninep",
+ "plumb",
+ "plumber",
+]
+
+[[package]]
 name = "prep"
 version = "0.1.0"
 dependencies = [
@@ -516,6 +552,7 @@ dependencies = [
  "libr9",
  "memfs",
  "menu",
+ "plumb",
  "usb",
 ]
 

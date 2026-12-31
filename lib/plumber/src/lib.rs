@@ -180,6 +180,11 @@ impl Plumber {
         }
     }
 
+    /// Whether something is to be done.
+    pub fn is_busy(&self) -> bool {
+        !self.actions.is_empty()
+    }
+
     /// What is to be done since the last call.
     pub fn actions(&mut self) -> Vec<Action> {
         core::mem::take(&mut self.actions)
@@ -238,10 +243,13 @@ impl Plumber {
 
     /// Hear that the program `id` ended, with a status that is empty if all went well.
     pub fn ended(&mut self, id: u32, status: &str) {
-        let Some(run) = self.runs.remove(&id) else { return };
+        let run = self.runs.remove(&id);
         if status.is_empty() {
             return;
         }
+        let Some(run) = run else {
+            return self.say(&format!("a program that was started: {status}"));
+        };
         let why = format!("{}: {status}", run.name);
         self.say(&why);
         match run.port.filter(|&at| self.ports[at].run == Some(id)) {
