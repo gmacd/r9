@@ -6,9 +6,9 @@ use alloc::string::String;
 use command::namespace::{How, Step, parse};
 
 use crate::{
-    Error, File, MAFTER, MBEFORE, MCREATE, MREPL, ORDWR, OREAD, RFCENVG, RFCNAMEG, RFFDG,
-    change_groups, eprintln, open_post, own_user, path_bind, path_chdir, path_current, path_mount,
-    path_unmount, putenv, server,
+    Error, File, MAFTER, MBEFORE, MCREATE, MREPL, ORDWR, RFCENVG, RFCNAMEG, RFFDG, change_groups,
+    eprintln, open_post, own_user, path_bind, path_chdir, path_current, path_mount, path_unmount,
+    putenv, read_text, server,
 };
 
 /// How a name space is made, unless a program is told otherwise.  It is in the boot archive by its
@@ -35,7 +35,7 @@ pub fn become_user<'a>(
     file: &'a str,
     is_told: bool,
 ) -> Result<(), (&'a str, Error)> {
-    let lines = read_lines(file).map_err(|err| (file, err))?;
+    let lines = read_text(file, LINES_MAX).map_err(|err| (file, err))?;
     let dir = path_current();
     leave(user, home).map_err(|err| (user, err))?;
     follow(file, &lines, 1, is_told);
@@ -60,21 +60,6 @@ fn leave(user: &str, home: &str) -> Result<(), Error> {
     if own_user()? == user { Ok(()) } else { Err("another user".into()) }
 }
 
-/// The text of `file`.
-fn read_lines(file: &str) -> Result<String, Error> {
-    let open = File::open(file, OREAD)?;
-    let mut text = alloc::vec![0; LINES_MAX];
-    let mut len = 0;
-    while let more @ 1.. = open.read(&mut text[len..])? {
-        len += more;
-    }
-    if len == LINES_MAX {
-        return Err("file too long".into());
-    }
-    text.truncate(len);
-    String::from_utf8(text).map_err(|_| "not text".into())
-}
-
 /// Do the lines of `file`, whose text is `lines`, as the file number `depth` of those that wait for
 /// each other.
 fn follow(file: &str, lines: &str, depth: usize, is_told: bool) {
@@ -83,7 +68,7 @@ fn follow(file: &str, lines: &str, depth: usize, is_told: bool) {
         match parse(line, first_element) {
             Ok(None) => {}
             Ok(Some(Step::Read(_))) if depth == DEPTH => say("too many files in each other"),
-            Ok(Some(Step::Read(other))) => match read_lines(&other) {
+            Ok(Some(Step::Read(other))) => match read_text(&other, LINES_MAX) {
                 Ok(lines) => follow(&other, &lines, depth + 1, is_told),
                 Err(err) if is_told => say(&format!("{other}: {err}")),
                 Err(_) => {}

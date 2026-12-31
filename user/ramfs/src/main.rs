@@ -52,7 +52,7 @@ extern "C" fn main() {
     let (what, started) = match name {
         Some(name) => {
             let path = format!("/srv/{name}");
-            let started = start(budget).and_then(|server| libr9::post_server(&server, name));
+            let started = start(budget).and_then(|server| libr9::post_server(&server, name, 0o600));
             (path, started)
         }
         None => {

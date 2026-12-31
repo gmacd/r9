@@ -739,3 +739,11 @@ fn the_groups_change_with_their_file() {
     client.ok(T::Attach { fid: 40, afid: NOFID, uname: "bob", aname: "" });
     assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), Ok(()));
 }
+
+/// A user is listed by a line of their own, not as a member or a leader, nor in a remark.
+#[test]
+fn users_have_lines_of_their_own() {
+    let groups = Groups::new("#0:eve:eve:\n1:adm:cat:bob\n2:ann\nbob:3\n").unwrap();
+    let listed = ["adm", "ann", "3", "eve", "cat", "bob", ""].map(|name| groups.has_line(name));
+    assert_eq!(listed, [true, true, true, false, false, false, false]);
+}

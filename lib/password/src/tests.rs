@@ -119,3 +119,39 @@ fn a_salt_and_a_cost_are_kept() {
         assert!(!salts[..at].contains(salt));
     }
 }
+
+/// Type `keys` and return what is there then, and what the last key did.
+fn typed(keys: &[u8]) -> (Vec<u8>, Pressed) {
+    let mut typed = Typed::default();
+    let last = keys.iter().fold(Pressed::More, |_, key| typed.push(*key));
+    (typed.bytes().into(), last)
+}
+
+#[test]
+fn keys_correct_what_is_typed() {
+    for (keys, bytes, last) in [
+        (&b"abc\r"[..], &b"abc"[..], Pressed::Enter),
+        (b"abc\n", b"abc", Pressed::Enter),
+        (b"\n", b"", Pressed::Enter),
+        (b"abx\x7fc", b"abc", Pressed::More),
+        (b"abx\x08c", b"abc", Pressed::More),
+        (b"\x7f\x7fa", b"a", Pressed::More),
+        ("aé\x7f".as_bytes(), b"a", Pressed::More),
+        ("a€\x7fb".as_bytes(), b"ab", Pressed::More),
+        (b"abc\x15d", b"d", Pressed::More),
+        (b"ab\x03", b"ab", Pressed::Stop),
+        (b"\x04", b"", Pressed::Stop),
+        (b"a\x04", b"a\x04", Pressed::More),
+    ] {
+        assert_eq!(typed(keys), (bytes.into(), last), "{keys:?}");
+    }
+}
+
+/// A password that is too long isn't cut to one that would do.
+#[test]
+fn a_long_password_stays_too_long() {
+    for (len, is_right) in [(LEN_MAX, true), (LEN_MAX + 1, false), (LEN_MAX + 50, false)] {
+        let (bytes, _) = typed(&alloc::vec![b'x'; len]);
+        assert_eq!(set("", "ann", &bytes, SALT, CHEAP).is_ok(), is_right, "{len}");
+    }
+}

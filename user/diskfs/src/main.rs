@@ -232,7 +232,7 @@ fn start(file: &str, is_repair: bool, has_checks: bool, name: Option<&str>) -> R
         let flushed = server.tree_mut().flush();
         served.and(flushed)
     })?;
-    libr9::post_server(&server, &name)
+    libr9::post_server(&server, &name, if has_checks { 0o666 } else { 0o600 })
 }
 
 /// Print `text` at the console, as a server has no other output.

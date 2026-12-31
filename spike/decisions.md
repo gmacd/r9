@@ -756,6 +756,14 @@ period, the next tick comes at once, but how much is left varies, so that doesn'
 - The kernel now refuses that call on a descriptor of a mounted file, unless the process has the user who made the mount, or is the host's owner's. No message of 9P changes.
 - By a path it stays as before: whoever has a mount of another's in their name space does all there as that user. `none` and `login` have none.
 
+## 104. The salt of a password comes from the clock and the keys
+
+2026-12-31, M20-T9.
+
+- A salt must differ from all others, and needn't be secret. r9 has no `/dev/random` yet. `passwd` takes the clock at each key press, the machine's time, its process number, the name and the list as it was, hashed together.
+- The password isn't among them: that hash is quick, and somebody with the list could try passwords by it.
+- When there is a source of chance it takes the place of all that, and the lists stay as they are.
+
 ## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before
 
 2026-12-30, S-91. The server kept one block of the bitmap and read all else again for each message: 540 reads of the card to save 2.7 KB over a file, of ten different blocks. The cache

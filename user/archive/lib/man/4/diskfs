@@ -35,6 +35,10 @@ for
 as in
 .IR bind (1),
 and ends, while a process goes on serving.
+Everybody can mount that, and does there what the modes of the files allow them;
+with
+.BR -a ,
+only who runs this.
 .TP
 .BI -s " name"
 Post it with this name, and not with the last two parts of the file's path, such as

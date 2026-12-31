@@ -1,7 +1,7 @@
 [workspace]
 exclude = ["doom"]
 resolver = "2"
-members = ["libr9", "acme", "init", "selftest", "echo", "cat", "awk", "bc", "man", "libc", "chello", "bind", "unmount", "usbd", "mount", "none", "ns", "ps", "kill", "ls", "menu", "ramfs", "screentest", "fbtext", "fbflip", "wc", "mkdir", "rm", "cp", "mv", "date", "db", "diskfs", "grep", "sed", "sort", "uniq", "ed", "rc", "basename", "mc", "pbd", "prep", "pwd", "ratrace", "sleep", "tone", "tee", "test", "touch", "cal", "chgrp", "chmod", "cmp", "time", "comm", "dd", "diff", "du", "file", "fmt", "join", "split", "stack", "strings", "sum", "tail", "tar", "tr", "xd", "window", "wsys"]
+members = ["libr9", "acme", "init", "selftest", "echo", "cat", "awk", "bc", "man", "libc", "chello", "bind", "unmount", "usbd", "mount", "none", "ns", "passwd", "ps", "kill", "ls", "menu", "ramfs", "screentest", "fbtext", "fbflip", "wc", "mkdir", "rm", "cp", "mv", "date", "db", "diskfs", "grep", "sed", "sort", "uniq", "ed", "rc", "basename", "mc", "pbd", "prep", "pwd", "ratrace", "sleep", "tone", "tee", "test", "touch", "cal", "chgrp", "chmod", "cmp", "time", "comm", "dd", "diff", "du", "file", "fmt", "join", "split", "stack", "strings", "sum", "tail", "tar", "tr", "xd", "window", "wsys"]
 
 # The lines and the symbol table are for xtask, which makes a small table of
 # them and strips what the kernel image and the card carry.
@@ -9,6 +9,13 @@ members = ["libr9", "acme", "init", "selftest", "echo", "cat", "awk", "bc", "man
 opt-level = 1
 debug = "line-tables-only"
 strip = "none"
+
+# A password costs too much without this.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 debug = "line-tables-only"

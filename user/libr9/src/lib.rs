@@ -66,6 +66,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod allocator;
+mod console;
 mod copy;
 mod dir;
 mod env;
@@ -86,6 +87,7 @@ pub use command::{
     Date, ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error, Flags, Mode, OwnedStat, Process, Waited,
     columns, expression, path, time,
 };
+pub use console::Unseen;
 pub use copy::{Copying, Fault, each_target, may_be_one};
 pub use dir::Dir;
 pub use env::{getenv, putenv};
@@ -93,7 +95,7 @@ pub use error::{exits, fail, last_error, quiet, report, reported, usage};
 pub use file::{
     ERR_OTHERS_POST, File, TIME, file_number, finish_replace, is_host_owner, open_post, own_user,
     path_bind, path_chdir, path_current, path_mount, path_remove, path_replace, path_replace_with,
-    path_stat, path_unmount, path_wstat,
+    path_stat, path_unmount, path_wstat, read_text,
 };
 pub use identity::{NAMESPACE, become_user};
 pub use input::{Input, each_input};

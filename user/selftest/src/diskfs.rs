@@ -213,6 +213,7 @@ fn check_users() {
         }
         expect(read_file("/mnt/adm/owner") == b"r9 nologin\n", "the owner of the machine");
     });
+    check_passwords();
     mount(&["-a", IMAGE], "tmpimage");
     remove_all(&["/mnt/own", "/mnt/shared", "/mnt/open", "/mnt/new"]);
     remove_all(&["/mnt/adm/owner", "/mnt/adm/users", "/mnt/adm/keys", "/mnt/adm"]);
@@ -223,10 +224,66 @@ fn check_users() {
     libr9::println!("diskfs: users ok");
 }
 
+/// `passwd` sets a password and takes it away, on a disk that lets only `adm` do that.  It asks until the
+/// same is typed twice.  What it reads is a file in the console's place.
+fn check_passwords() {
+    const PASSWD: &str = "/boot/bin/passwd";
+    const CONSOLE: [(&str, &str); 2] = [("/tmp/keys", "/dev/cons"), ("/tmp/ctl", "/dev/consctl")];
+    let keys = || {
+        mount(&["-a", IMAGE], "tmpimage");
+        let stat = path_stat("/mnt/adm/keys").unwrap_or_else(|err| libr9::fail("keys", err));
+        let is_adms = (stat.mode, &*stat.uid, &*stat.gid) == (0o600, "adm", "adm");
+        expect(is_adms, "the passwords aren't adm's alone");
+        let keys = alloc::string::String::from_utf8(read_file("/mnt/adm/keys"));
+        unmount();
+        keys.unwrap_or_default()
+    };
+    let run = |f: &dyn Fn()| {
+        capture(DISKFS, &["-s", "disk", IMAGE], b"").expect_ok("");
+        in_child(libr9::RFNAMEG, || {
+            capture("/boot/bin/mount", &["-c", "/srv/disk", "/n/disk"], b"").expect_ok("");
+            f();
+        });
+        remove_all(&["/srv/disk"]);
+        wait_for_end();
+    };
+    write_file(
+        CONSOLE[0].0,
+        b"short\ncorrect horsf\x7fe\ncorrect hors\ncorrect horse\ncorrect horse\n",
+    );
+    write_file(CONSOLE[1].0, b"");
+    run(&|| {
+        for (new, old) in CONSOLE {
+            let bound = libr9::path_bind(new, old, libr9::MREPL);
+            bound.unwrap_or_else(|err| libr9::fail(old, err));
+        }
+        let unknown = "passwd: ann: no such user\n";
+        capture(PASSWD, &["ann"], b"").expect_error("", unknown, "no such user");
+        let (first, again) = ("new password for r9: \n", "the same again: \n");
+        let said = format!(
+            "{first}a password has at least 8 bytes\n{first}{again}\
+             these were not the same\n{first}{again}"
+        );
+        capture(PASSWD, &["r9"], b"").expect_error("", &said, "");
+        let said = format!("{first}");
+        write_file(CONSOLE[0].0, b"another one\x03");
+        capture(PASSWD, &["r9"], b"").expect_error("", &said, "interrupted");
+    });
+    let set = keys();
+    expect(password::check(&set, "r9", b"correct horse") == Ok(true), "the password doesn't do");
+    expect(password::check(&set, "r9", b"another one") == Ok(false), "another password does");
+    run(&|| capture(PASSWD, &["-d", "r9"], b"").expect_ok(""));
+    expect(keys().is_empty(), "the password is still there");
+    remove_all(&CONSOLE.map(|(new, _)| new));
+}
+
 /// Do `f` as the user `ann` with the disk at `/mnt`, by a mount of their own, where `diskfs` serves it with
 /// `flags`.
 fn as_ann(flags: &str, f: impl FnOnce()) {
     capture(DISKFS, &[flags, "disk", IMAGE], b"").expect_ok("");
+    let perm = path_stat("/srv/disk").map(|stat| stat.mode & 0o777);
+    let is_right = perm.is_ok_and(|perm| perm == if flags == "-s" { 0o666 } else { 0o600 });
+    expect(is_right, "the wrong users can mount the disk");
     let server = File::open("/srv/disk", libr9::ORDWR);
     let server = server.unwrap_or_else(|err| libr9::fail("/srv/disk", err));
     remove_all(&["/srv/disk"]);

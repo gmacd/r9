@@ -17,11 +17,14 @@ extern crate alloc;
 
 #[cfg(test)]
 mod tests;
+mod typed;
 
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
+
+pub use typed::{Pressed, Typed};
 
 /// The bytes of a salt and of a hash.
 pub const SALT_LEN: usize = 16;
@@ -87,6 +90,16 @@ pub fn check(keys: &str, name: &str, password: &[u8]) -> Result<bool, &'static s
     Ok(core::hint::black_box(differs) == 0 && is_known)
 }
 
+/// Whether `password` can be set, or why not.
+pub fn check_new(password: &[u8]) -> Result<(), &'static str> {
+    match password.len() {
+        len if len < LEN_MIN => Err(ERR_SHORT),
+        len if len > LEN_MAX => Err(ERR_LONG),
+        _ if password.iter().any(u8::is_ascii_control) => Err(ERR_CONTROL),
+        _ => Ok(()),
+    }
+}
+
 /// The list `keys` with `password` as that of `name`, in place of one that was there.  Whether there is
 /// such a user is for the caller to know.
 pub fn set(
@@ -100,12 +113,7 @@ pub fn set(
     if name.is_empty() || !name.chars().all(is_right) {
         return Err(ERR_NAME);
     }
-    match password.len() {
-        len if len < LEN_MIN => return Err(ERR_SHORT),
-        len if len > LEN_MAX => return Err(ERR_LONG),
-        _ if password.iter().any(u8::is_ascii_control) => return Err(ERR_CONTROL),
-        _ => {}
-    }
+    check_new(password)?;
     if !cost.is_allowed() {
         return Err(ERR_COST);
     }

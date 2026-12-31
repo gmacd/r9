@@ -52,13 +52,14 @@ pub fn start_server(
     crate::exits(serve(&theirs).err().unwrap_or(""))
 }
 
-/// Post the connection `server` as the file `name` in `/srv`, for mounts only.  A file that could not be
+/// Post the connection `server` as the file `name` in `/srv`, for mounts only, by those whom `perm`
+/// allows.  Everybody may be only where the server tells its users apart.  A file that could not be
 /// given the descriptor does not stay.
-pub fn post_server(server: &File, name: &str) -> Result<(), Error> {
+pub fn post_server(server: &File, name: &str, perm: u32) -> Result<(), Error> {
     let path = format!("/srv/{name}");
     let number = format!("{}", server.fd());
     let posted =
-        File::create(&path, syscall::OWRITE, crate::DMMOUNT | 0o600)?.write(number.as_bytes());
+        File::create(&path, syscall::OWRITE, crate::DMMOUNT | perm)?.write(number.as_bytes());
     if posted.is_err() {
         let _ = path_remove(&path);
     }

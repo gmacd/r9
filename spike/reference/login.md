@@ -70,9 +70,25 @@ Plan 9's asks for the old password, then twice for the new one, and has the auth
 
 **r9** `passwd [name]` is for the host's owner alone, who sets anybody's (`users.md` 7.6). It asks twice, for 8 to 128 bytes, and replaces `/adm/keys` whole, with mode 600. `passwd -d name` takes the password away, and then nobody can log in under that name.
 
+- `/adm` and `keys` are `adm`'s, so the host's owner can't write there while the disk is served with its checks. `passwd` asks first, on the console that its caller has, and then becomes `adm` as `none` becomes `none`, with a new name space in which `/srv/disk` is mounted for `adm`. So it needs that name, which `init` posts from T10 on. `diskfs` posts its name open to all when it checks who asks, and with `-a`, which checks nothing, only for its owner.
+- The keys that correct are those of the console: Backspace and Delete take a character back, `^U` all. `^C` ends it, and so does `^D` before anything else. `login` has the same keys.
+- The user must be in `/adm/users`, which is looked at before it asks and again as `adm`.
+- The salt is made of the clock at each key, the machine's time, the process number, the name and the list as it was, and never of the password. r9 has no source of chance yet. A salt must differ from others and needn't be secret (decision 104).
+- Of two that run at once the last one counts, and what the other did can be lost. Only the host's owner runs it.
+
 ## newuser
 
-Plan 9 has the file server's console make a user, and a script that fills the home at the first login. **r9** `newuser name` is for the host's owner: it adds a line to `/adm/users`, makes `/usr/name` with mode 755 and `/usr/name/tmp` with 700, both the user's, and says that `passwd` comes next. A name that is there is an error.
+Plan 9 has the file server's console make a user, and a script that fills the home at the first login. **r9** `newuser name` is for the host's owner: it adds a line to `/adm/users`, makes `/usr/name` with mode 755 and `/usr/name/tmp` with 700, both the user's, and says that `passwd` comes next.
+
+With the checks on nobody can give a file to another user, so the home must be made by the new user, in `/usr`, which is the host's owner's. The way, with nobody else let in at any moment:
+
+1. As `adm`: add the line `id:name:name:owner` to `/adm/users`, with the host's owner as the one member. The server reads the list again at the next mount.
+2. As the host's owner, by a new mount: give `/usr` to the group `name`, and then let the group write there. No process of that user exists yet but the one of the next step.
+3. As the new user, by a mount of their own: make the home and its `tmp`.
+4. As the host's owner: close `/usr` to the group again, and give it back the group it had.
+5. As `adm`: take the owner out of the line.
+
+After a cut in the middle the name is there and the home may be missing. So a run for a name that is there does what is missing, and says that all is there if nothing is.
 
 ## chgrp
 

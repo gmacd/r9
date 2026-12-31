@@ -1,5 +1,6 @@
 //! Open files, and what is done to a file by its path.
 
+use alloc::vec::Vec;
 use alloc::{format, string::String};
 
 use command::{ERR_BOUND, ERR_ELSEWHERE};
@@ -203,6 +204,21 @@ pub fn is_host_owner() -> Result<bool, Error> {
 /// The user that this process belongs to.
 pub fn own_user() -> Result<String, Error> {
     short_text("/dev/user")
+}
+
+/// The text of the file at `path`, of fewer than `max` bytes.
+pub fn read_text(path: &str, max: usize) -> Result<String, Error> {
+    let file = File::open(path, crate::OREAD)?;
+    let mut text = Vec::new();
+    let mut piece = [0; 1024];
+    while let len @ 1.. = file.read(&mut piece)? {
+        if text.len() + len >= max {
+            return Err("file too long".into());
+        }
+        text.try_reserve(len).map_err(|_| crate::ERR_NOMEM)?;
+        text.extend_from_slice(&piece[..len]);
+    }
+    String::from_utf8(text).map_err(|_| "not text".into())
 }
 
 /// The text of the file at `path`, which is a name.

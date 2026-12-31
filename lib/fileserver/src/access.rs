@@ -105,10 +105,18 @@ impl Groups {
         Groups { text: String::new(), is_unknown: true }
     }
 
+    /// Whether there is a line for `name`, which each user has who can log in.
+    pub fn has_line(&self, name: &str) -> bool {
+        self.lines().any(|line| line.split(':').nth(1) == Some(name))
+    }
+
+    fn lines(&self) -> impl Iterator<Item = &str> {
+        self.text.lines().filter(|line| !line.starts_with('#'))
+    }
+
     /// The leader and the members of the group `name`, both empty when there is no such line.
     fn find(&self, name: &str) -> (&str, &str) {
-        let mut lines = self.text.lines().filter(|line| !line.starts_with('#'));
-        let line = lines.find(|line| line.split(':').nth(1) == Some(name));
+        let line = self.lines().find(|line| line.split(':').nth(1) == Some(name));
         let mut fields = line.unwrap_or("").split(':').skip(2);
         (fields.next().unwrap_or(""), fields.next().unwrap_or(""))
     }
