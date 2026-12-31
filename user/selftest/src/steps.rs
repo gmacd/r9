@@ -28,6 +28,9 @@ const LEAVE: &str = "leave";
 const FEED: &str = "feed";
 const FAULT: &str = "fault";
 
+/// The argument for [`turn`].
+pub const TURN: &str = "turn";
+
 /// Whether each is to do so.
 static IS_TO_LEAVE: AtomicBool = AtomicBool::new(false);
 static IS_TO_FAULT: AtomicBool = AtomicBool::new(false);
@@ -104,6 +107,8 @@ pub fn check() {
     check_an_atomic();
     check_threads();
     check_the_errors();
+    check_another_user();
+    check_a_kill_beside_another();
     libr9::println!("db: ok");
 }
 
@@ -416,6 +421,58 @@ fn check_the_errors() {
     for wrong in [&[][..], &["1", "2"], &["-a"]] {
         db(wrong, "").expect_error("", "usage: db pid | program [arg ...]\n", "usage");
     }
+}
+
+fn become_user(name: &str) {
+    let user = libr9::File::open("/dev/user", libr9::OWRITE);
+    let is_changed = user.and_then(|user| user.write(name.as_bytes())).is_ok();
+    expect(is_changed, "the user is not changed");
+}
+
+/// Be none after a while, and then sleep.
+pub fn turn() -> ! {
+    libr9::sleep(500);
+    become_user("none");
+    libr9::sleep(600_000);
+    libr9::exits("not ended")
+}
+
+/// `db` of a user ends when its input does, though its process has become another user's meanwhile.
+fn check_another_user() {
+    const OWN: u64 = libr9::RFFDG | libr9::RFNAMEG | libr9::RFENVG;
+    let pid = child(OWN, || {
+        become_user("ann");
+        libr9::exec("/boot/bin/selftest", &[TURN]);
+    });
+    child(OWN, || {
+        become_user("ann");
+        while libr9::open(&alloc::format!("/proc/{pid}/regs"), libr9::OREAD).is_none() {
+            libr9::sleep(1);
+        }
+        let ran = db(&[&alloc::format!("{pid}")], "cont\n");
+        let is_told = ran.errors == "db: cont: permission denied\n";
+        expect(is_told && ran.status == "permission denied", &ran.errors);
+        libr9::exits("")
+    });
+    collect("");
+    expect_sent(pid, "kill");
+    collect("killed");
+}
+
+/// `db` ends a process that somebody else waits for.
+fn check_a_kill_beside_another() {
+    let pid = child(libr9::RFFDG, || _ = libr9::sleep(600_000));
+    let control = libr9::File::open(&alloc::format!("/proc/{pid}/ctl"), libr9::OWRITE);
+    let waiter = child(libr9::RFFDG, || {
+        _ = control.map(|control| control.write(b"waitstop"));
+        libr9::exits("")
+    });
+    super::interrupt::wait_asleep(waiter);
+    let ran = db(&[&alloc::format!("{pid}")], "kill\n");
+    expect(ran.errors == alloc::format!("db: {pid}: in use\n"), &ran.errors);
+    let mut ended = [super::notes::wait_status(), super::notes::wait_status()];
+    ended.sort();
+    expect(ended == ["", "killed"], "db left a process");
 }
 
 /// Wait until the process `pid`, which may be asleep in a call, has come to the stop it is to make,

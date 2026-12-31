@@ -11,7 +11,12 @@ struct Team {
     messages: Vec<String>,
     /// What each next message that lets one or all run does instead of that.
     events: VecDeque<Act>,
+    /// What the next stop of all does instead of that.
+    at_stop: Option<Act>,
+    /// Whether the threads can't be told.
+    is_untold: bool,
     is_interrupted: bool,
+    killed: Vec<u64>,
 }
 
 type Act = fn(&mut Team) -> Result<(), &'static str>;
@@ -38,7 +43,10 @@ impl Team {
             current: pids[0],
             messages: Vec::new(),
             events: VecDeque::new(),
+            at_stop: None,
+            is_untold: false,
             is_interrupted: false,
+            killed: Vec::new(),
         }
     }
 
@@ -140,6 +148,9 @@ impl Process for Program {
 
     fn next(&mut self, after: u64) -> Result<Option<u64>, &'static str> {
         let team = self.0.borrow();
+        if team.is_untold {
+            return Err("no memory");
+        }
         Ok(team.threads.iter().map(|thread| thread.pid).filter(|&pid| pid > after).min())
     }
 
@@ -167,7 +178,14 @@ impl Process for Program {
         }
         let own = team.index(team.current)?;
         match message {
-            "stopall" => team.stop_all(),
+            "stopall" => match team.at_stop.take() {
+                Some(act) => return act(&mut team),
+                None => team.stop_all(),
+            },
+            "kill" => {
+                let pid = team.current;
+                team.killed.push(pid);
+            }
             "startall" => {
                 assert!(team.text.iter().all(|&word| word != BREAK), "a breakpoint was left");
                 team.threads.iter_mut().for_each(|thread| thread.reason = "");
@@ -609,5 +627,74 @@ fn an_entry_is_before_the_next_instruction() {
         expect(session, "cont", "5 breakpoint: ls::show+0x0\n");
         assert_eq!(program.0.borrow().messages, ["startstopall"]);
         assert_eq!(program.0.borrow_mut().thread(5).count, 0);
+    });
+}
+
+/// A kill goes to one that is stopped, as that can't run another program meanwhile, or to the current
+/// one when there is none or somebody else waits for the program.  It goes to none when the current
+/// one has just left.
+#[test]
+fn a_kill_goes_to_one_that_is_stopped() {
+    let killed = |reasons: [&'static str; 2], at_stop: Option<Act>| {
+        let mut killed = Vec::new();
+        with(&[5, 7], |session, program| {
+            for (pid, reason) in [5, 7].into_iter().zip(reasons) {
+                program.0.borrow_mut().thread(pid).reason = reason;
+            }
+            program.0.borrow_mut().at_stop = at_stop;
+            let next = run(session, "kill").1;
+            killed = program.0.borrow().killed.clone();
+            assert_eq!(next, Ok(if killed.is_empty() { Next::Command } else { Next::Quit }));
+        });
+        killed
+    };
+    assert_eq!(killed(["pending", ""], None), [7]);
+    assert_eq!(killed(["pending", "pending"], None), [5]);
+    assert_eq!(killed(["", ""], Some(|_| Err("in use"))), [5]);
+    let leaves: Act = |team| {
+        team.end(5);
+        Err(GONE)
+    };
+    assert_eq!(killed(["", ""], Some(leaves)), []);
+}
+
+#[test]
+fn it_is_over_when_none_is_left() {
+    with(&[5], |session, program| {
+        assert!(!session.is_over());
+        program.0.borrow_mut().is_untold = true;
+        assert!(!session.is_over(), "an error is no end");
+        program.0.borrow_mut().is_untold = false;
+        program.0.borrow_mut().end(5);
+        assert!(session.is_over());
+    });
+}
+
+/// One whose call was done on the way stopped for nothing of its own.
+#[test]
+fn a_call_that_is_done_is_not_told() {
+    with(&[5, 7], |session, program| {
+        expect(session, "thread 5", "5 stop: ls::main+0x0\n");
+        program.0.borrow_mut().events.push_back(|team| {
+            team.thread(5).reason = "breakpoint";
+            team.thread(7).reason = "syscall done";
+            Ok(())
+        });
+        expect(session, "cont", "5 breakpoint: ls::main+0x0\n");
+    });
+}
+
+/// Only one that can't get past its breakpoint is told as such, not one that ends there.
+#[test]
+fn one_that_ends_at_a_breakpoint_has_left() {
+    with(&[5, 7], |session, program| {
+        program.0.borrow_mut().thread(5).pc = AT;
+        expect(session, "break ls::show", "break ls::show+0x0\n");
+        expect(session, "thread 5", "5 stop: ls::show+0x0\n");
+        program.0.borrow_mut().events.push_back(|team| {
+            team.end(5);
+            Err(GONE)
+        });
+        expect(session, "cont", "5 has left, and 7 is current\nstop: ls::main+0x0\n");
     });
 }

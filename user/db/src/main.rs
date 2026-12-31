@@ -39,6 +39,9 @@ const RUNNING: &str = "process is running";
 /// The error for a process that has ended.
 const GONE: &str = "process does not exist";
 
+/// The error for a process of another user.
+const DENIED: &str = "permission denied";
+
 /// The error for an address that no segment has.
 const NO_MEMORY: &str = "bad address";
 
@@ -146,13 +149,18 @@ fn commands(session: &mut Session<Files>, out: &mut Text, pid: u64, is_child: bo
     }
 }
 
-/// Have the process go on at the end of the input.  This is tried again when it fails, after a while.
+/// Have the process go on at the end of the input.  This is tried again when it fails, after a while,
+/// unless the process is another user's by now.
 fn at_end(session: &mut Session<Files>) -> Result<Next, Failure<Error>> {
-    let left = session.leave();
-    if left.is_err() {
-        libr9::sleep(PAUSE);
+    match session.leave() {
+        Err(Failure::Process(err)) if err == DENIED && session.is_over() => {}
+        Err(failure) => {
+            libr9::sleep(PAUSE);
+            return Err(failure);
+        }
+        Ok(()) => {}
     }
-    left.map(|()| Next::Quit)
+    Ok(Next::Quit)
 }
 
 /// Have the process go on when nobody reads what is printed.  It may have to end a call first, and
@@ -457,9 +465,10 @@ impl Process for Files {
         self.pid
     }
 
+    /// One that has become another user's is none of them any more.  It had the memory for itself.
     fn next(&mut self, after: u64) -> Result<Option<u64>, Error> {
         match self.members() {
-            Err(err) if err == GONE => Ok(None),
+            Err(err) if err == GONE || err == DENIED => Ok(None),
             members => Ok(members?.into_iter().find(|&pid| pid > after)),
         }
     }

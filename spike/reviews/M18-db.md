@@ -53,6 +53,22 @@ Commits 6f417628 and f8f1810f, by the same reviewer. Verdict: the kernel's part 
 | 3 | Medium. The note's handler passed that breakpoint unseen, as it was left out (tried in QEMU) | The handler begins when all go on, with all breakpoints in. Test, and the same case in QEMU |
 | 4 | Low, by reading: `kill` could go to a new program; an error could count as the end of all; a call that was done was told as a stop | `kill` goes by a stopped thread; only an empty list is the end; it isn't told |
 
-Two faults that no test had noticed have one now: a place with a breakpoint that counts as shown, and an entry that counts as standing at a breakpoint. Not noticed by host tests: a `leave` that doesn't look again, a `command` that doesn't go back to its thread, a `startstopall` by the current thread, and a hold after a wait for one. These mends were tested, not reviewed a third time.
+Two faults that no test had noticed have one now: a place with a breakpoint that counts as shown, and an entry that counts as standing at a breakpoint. Not noticed by host tests: a `leave` that doesn't look again, a `command` that doesn't go back to its thread, a `startstopall` by the current thread, and a hold after a wait for one.
+
+### The last two commits
+
+Commits 64cf2001 and 82ed126e, by another reader who hadn't seen the reasoning. Verdict: the kernel's can be merged, `db` once finding 1 is mended. What held: 60 notes posted to a thread that comes to a breakpoint at a call again and again were each told once, in six rounds, where the code before told 4 to 6 of them.
+
+| # | Finding | What was done |
+|---|---|---|
+| 1 | Medium. When the process had become another user's, `db` didn't end after a hangup, nor at the end of its input (tried in QEMU; the second is older) | Such a process counts as gone, since only one that has its memory for itself can change its user. Self-test |
+| 2 | Low to medium. `kill` was refused while somebody else waited for the program (tried in QEMU) | It is sent although the stop fails, unless the thread has just left. Host test, self-test |
+| 3 | Medium, older. A process that changed its user after a `stopall` still counted as held, so a thread that it started was stopped and nobody started it (tried in QEMU) | The change of user ends that too. The host test for it looks now |
+| 4 | Low. `ratrace` on a program that a `stopall` left held doesn't follow its children (tried in QEMU) | Follows from the design. proc(3) says it |
+| 5 | Low. The self-test noticed a traced child only sometimes | The member sleeps for longer, so that the stop comes before its fork |
+
+Five faults that no host test had noticed have one now. Not told apart by a host test: a `kill` after the thread has left by an exec, as the tests' program has no such thread.
+
+**Left as it is, by reading:** when all threads are asleep, `kill` goes to the current one. If that one gets through an exec between the stop and the `kill`, the new program is ended. These last mends were tested, and nobody else has read them.
 
 `quit` with a program that only sleeps had no test, and has one. These faults are noticed by the boot alone: `members` by the pid instead of the memory, and `startstopall` that keeps the hold.

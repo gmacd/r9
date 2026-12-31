@@ -262,7 +262,10 @@ impl<'a, P: Process> Session<'a, P> {
             "stacks" if rest.is_empty() => self.threads(true, out)?,
             "thread" => self.thread(rest, out)?,
             "kill" if rest.is_empty() => {
-                self.settle()?;
+                let settled = self.settle();
+                if settled.is_err() && self.follow()? {
+                    return settled.map(|()| Next::Command);
+                }
                 if self.find(State::Stopped)?.is_some() {
                     self.on_stopped(|session| session.send("kill"))?;
                 } else {
