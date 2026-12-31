@@ -1074,7 +1074,7 @@ impl Session {
         let Err(why) = files.replace(path, new, mode) else { return Ok(()) };
         match (stat(path, files), old) {
             (Ok(Some(now)), _) if now.is_same_file(&made) => {
-                files.set_mode(path, mode).map_err(Unsaved::Placed)
+                patiently(|| files.set_mode(path, mode)).map_err(Unsaved::Placed)
             }
             (Ok(Some(now)), Some(old)) if now.is_same_file(old) => {
                 if let Source::Body(id) = source

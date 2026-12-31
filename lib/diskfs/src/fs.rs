@@ -224,8 +224,12 @@ impl<D: Device> Fs<D> {
         self.dev.write(at, data).inspect_err(|_| self.is_stopped = true)
     }
 
-    /// Wait until all that was written is safe.
+    /// Wait until all that was written is safe.  Once that failed it always does, as a disk may say
+    /// only once that it lost a write.
     fn flush(&mut self) -> Result<(), &'static str> {
+        if self.is_stopped {
+            return Err(ERR_STOPPED);
+        }
         self.dev.flush().inspect_err(|_| self.is_stopped = true)
     }
 

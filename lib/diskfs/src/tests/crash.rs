@@ -659,24 +659,11 @@ fn a_copy_that_was_kept_stays() {
         fs.settle(&aside, BY, |what| settled.push(format!("{what:?}"))).unwrap();
         assert_eq!(settled, said);
         assert_eq!(all_files(&mut fs)["/f.~7.1"], Some(b"the only copy".to_vec()));
+        assert_eq!(with_stat(&mut fs, id, |stat| stat.mode), 0o644);
         if !said.is_empty() {
             add(&mut fs, "f", b"short");
         }
     }
-}
-
-/// When the flush fails after a new name was written, a wstat that changes nothing fails as long as
-/// the flush does, so that a program can tell.
-#[test]
-fn a_name_that_was_not_flushed_is_told_of() {
-    let mut fs = new_fs(100);
-    let id = fs.create(ROOT, "f.~7.0", DMTMP | 0o644, BY).unwrap();
-    fs.dev.is_flush_failing = true;
-    assert!(fs.wstat(id, &Stat { name: "f", mode: 0o644, ..Stat::unchanged() }, BY).is_err());
-    assert_eq!(find(&mut fs, "/f"), id);
-    assert!(fs.wstat(id, &Stat::unchanged(), BY).is_err());
-    fs.dev.is_flush_failing = false;
-    assert!(fs.wstat(id, &Stat::unchanged(), BY).is_ok());
 }
 
 /// Unless a file is one to be removed before or after a wstat, no cut in that has it removed, with
@@ -748,4 +735,84 @@ fn settling_reaches_every_directory() {
         assert_eq!(settled, count);
         assert!((0..count).all(|index| all_files(&mut fs).contains_key(&format!("/d{index}/f"))));
     }
+}
+
+/// Whatever a cut leaves of a [`Fs::settle`], the next one ends as if nothing had been cut, also when
+/// that is cut again, and no file that is the only one of its name's family ever goes.
+#[test]
+fn a_cut_in_a_settle_changes_nothing() {
+    let family = [
+        ("f", 0),
+        ("f.~old", 0),
+        ("f.~old", DMTMP),
+        ("f.~7.0", DMTMP),
+        ("f.~8.0", DMTMP),
+        ("f.~9.0", 0),
+    ];
+    for order in [false, true] {
+        for set in 1..1_usize << family.len() {
+            let mut files: Vec<_> = family
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| set >> at & 1 != 0)
+                .map(|(_, file)| *file)
+                .collect();
+            if files.iter().filter(|(name, _)| *name == "f.~old").count() > 1 {
+                continue;
+            }
+            if order {
+                files.reverse();
+            }
+            let mut fs = new_fs(100);
+            for (name, mode) in &files {
+                let id = fs.create(ROOT, name, mode | 0o644, BY).unwrap();
+                fs.write(id, 0, name.as_bytes(), BY).unwrap();
+            }
+            let settle = |mut disk: Disk, is_logged: bool| {
+                repair_disk(&mut disk).unwrap();
+                let aside = check_disk(&mut disk).1.aside;
+                let mut fs = Fs::mount(disk).unwrap();
+                let before = fs.dev.clone();
+                fs.dev.log = is_logged.then(Vec::new);
+                fs.settle(&aside, BY, |_| {}).unwrap();
+                let writes = fs.dev.log.take().unwrap_or_default();
+                let mut states = Vec::new();
+                for (name, _) in list(&mut fs, ROOT, 8192) {
+                    let id = find(&mut fs, &format!("/{name}"));
+                    let text = contents(&mut fs, id);
+                    states.push((name, text, with_stat(&mut fs, id, |stat| stat.mode)));
+                }
+                states.sort();
+                (states, before, writes)
+            };
+            let (want, mut disk, writes) = settle(fs.dev.clone(), true);
+            let has = |text: &str| want.iter().any(|(_, held, _)| held == text.as_bytes());
+            let olds = files.iter().any(|(name, _)| ["f", "f.~old"].contains(name));
+            for (name, mode) in &files {
+                assert!(has(name) || olds && *mode != 0 && *name != "f.~old", "{files:?}: {name}");
+            }
+            for write in in_steps(&disk.clone(), writes) {
+                disk.set(&write);
+                let (now, mut again, writes) = settle(disk.clone(), true);
+                assert_eq!(now, want, "{files:?}");
+                for write in in_steps(&again.clone(), writes) {
+                    again.set(&write);
+                    assert_eq!(settle(again.clone(), false).0, want, "{files:?}, twice");
+                }
+            }
+        }
+    }
+}
+
+/// A flush that failed may have lost a write for good, so a later one that works says nothing of it.
+#[test]
+fn a_flush_that_failed_is_never_made_good() {
+    let mut fs = new_fs(100);
+    let id = fs.create(ROOT, "f.~7.0", DMTMP | 0o644, BY).unwrap();
+    fs.dev.is_flush_failing = true;
+    let wanted = Stat { name: "f", mode: 0o644, ..Stat::unchanged() };
+    assert!(fs.wstat(id, &wanted, BY).is_err());
+    assert_eq!(find(&mut fs, "/f"), id);
+    fs.dev.is_flush_failing = false;
+    assert!(fs.wstat(id, &Stat::unchanged(), BY).is_err());
 }
