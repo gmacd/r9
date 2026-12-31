@@ -721,6 +721,10 @@ which S-92 needed, isn't made.
 Graham's choice, 2026-12-31, for S-67: the window goes when the command that it was made for has ended and nobody
 has its `fb`, `mouse`, `kbd` or `cons` open. So a Doom started with `&` keeps its window, and an invisible helper keeps none.
 
+How it is read, by the sessions and still to be confirmed by Graham: a `cons` that is open only to write doesn't count, as every command with `&`
+has the console for its output, and a helper would keep the window for ever. What such a command prints after the window has gone is lost. A program
+with `&` that hasn't opened the screen yet when its shell ends has no window any more.
+
 ## 152. Cut saves are cleared up, and the last access is written less often
 
 Graham's choices, 2026-12-31. `diskfs -r` removes a file that has 9P's mark for temporary files and a name of the
