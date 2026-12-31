@@ -2,36 +2,63 @@ use super::*;
 use crate::arch::{IntrStatus, splx};
 use crate::dev::{ERR_INTERRUPTED, ERR_PERM};
 
-/// End the running process with `reason`: close its files, mark it dead,
-/// and switch to the scheduler.  This never returns.  The machine
+/// End the running process with `reason`, and all others that have its memory, as something there
+/// may be half changed.  The machine
 /// calls this from the trap path when an exception from user mode that is
 /// not an interrupt ends the process, and [`note::before_user`] calls it when
-/// [`kill`] has marked the process to die or a note ends it.  The caller holds no
+/// the process is marked to die or a note ends it.  All else is as for [`user_exited`].
+pub fn user_died(reason: DeathReason) -> ! {
+    end_neighbours(up().expect("user_died: no process to end"), reason);
+    user_exited(reason)
+}
+
+/// End the running process, and no other, with `reason`: close its files, mark it dead,
+/// and switch to the scheduler.  This never returns.  The caller holds no
 /// lock and nothing the process must release, since its stack is never unwound.
 /// Interrupts are enabled here, whatever state the caller ran in, because closing
 /// the files may sleep.  Its notes go first, so none ends such a sleep.
-pub fn user_died(reason: DeathReason) -> ! {
-    let pid = up().expect("user_died: no process to end");
+pub fn user_exited(reason: DeathReason) -> ! {
+    let pid = up().expect("user_exited: no process to end");
     splx(IntrStatus::Enabled);
     close_files(pid);
     with_table(|table| die(table, pid, reason));
     sched();
-    unreachable!("user_died: a dead process was scheduled again");
+    unreachable!("user_exited: a dead process was scheduled again");
+}
+
+/// Mark all others that have the memory of the process `pid` to die with `reason`.  One that is
+/// marked itself did this already, or somebody did it for it.  None can join after this, since a
+/// process that is marked starts none.
+pub(super) fn end_neighbours(pid: Pid, reason: DeathReason) {
+    with_table(|table| {
+        let idx = table.slot_of(pid).expect("end_neighbours: process has no slot");
+        if !table.procs[idx].dying {
+            mark_neighbours(table, idx, reason);
+        }
+    });
+}
+
+/// Mark all to die with `reason` that have the memory of the process in the slot `idx`, but for
+/// itself and those that are only [kept](Membership::Kept) or have left.
+fn mark_neighbours(table: &mut Table, idx: usize, reason: DeathReason) {
+    for other in 0..NPROC {
+        if other != idx && table.is_member_beside(other, idx, Membership::Full) {
+            mark_to_die(table, other, reason);
+        }
+    }
 }
 
 /// End the running process with `reason` as [`user_died`] does, for a fault in user mode whose
 /// trap frame the machine's handle `frame` names, and leave a [record](crash) of it.  Its
 /// parent finds the record once it has collected the process.  The process may be
-/// [kept](broken) with its memory, but not when others have that memory too.
+/// [kept](broken) with its memory, which others that had it may still change until they have
+/// ended.  Of several that fault at once in one memory the first is kept.
 pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
     splx(IntrStatus::Enabled);
     crash::record(reason, crate::arch::user_links(frame));
     let pid = up().expect("user_faulted: no process to end");
-    let Some(space) = space::only_of(pid) else {
-        user_died(reason);
-    };
-    space.detach_all();
-    drop(space);
+    end_neighbours(pid, reason);
+    space::keep_memory(pid);
     give_up_files(pid);
     if with_table(|table| broken::keep(table, pid, reason)) {
         sched();
@@ -40,23 +67,20 @@ pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
     user_died(reason)
 }
 
-/// Have the process `pid`, which is ending, unmap its own [stack](stacks) if it had joined,
-/// [leave](space::leave) its space, unmap the shared
-/// memory and the text there when it was the last member, and then [close](give_up_files) its
-/// files, since a close may wait.
+/// Have the process `pid`, which is ending, unmap its own [stack](stacks) if it had joined and is
+/// not [marked](mark_to_die), as then the whole memory goes,
+/// [leave](space::leave) its space, and then [close](give_up_files) its files, since a close may
+/// wait.
 pub(super) fn close_files(pid: Pid) {
     let own = with_table(|table| {
         let idx = table.slot_of(pid).expect("close_files: process has no slot");
         let proc = &mut table.procs[idx];
-        proc.thread_stack.take().zip(proc.space.clone())
+        proc.thread_stack.take().filter(|_| !proc.dying).zip(proc.space.clone())
     });
     if let Some((stack, space)) = own {
         stacks::unmap(&space, stack);
     }
-    if let Some(space) = space::leave(pid) {
-        space.detach_all();
-        space.drop_text();
-    }
+    space::leave(pid);
     give_up_files(pid);
 }
 
@@ -99,7 +123,8 @@ pub(super) fn die(table: &mut Table, pid: Pid, reason: DeathReason) {
             && table.procs[idx].ns.is_none()
             && table.procs[idx].env.is_none()
             && table.procs[idx].notes.is_none()
-            && (table.procs[idx].space.is_none() || table.procs[idx].has_left)
+            && (table.procs[idx].space.is_none()
+                || table.procs[idx].membership == Membership::Left)
     );
     table.procs[idx].reason = reason;
     stop::tell(table, idx, Err(ERR_GONE));
@@ -122,8 +147,8 @@ pub(super) fn free_children(table: &mut Table, pid: Pid) {
     }
 }
 
-/// Mark the process `pid` to die at its next return to user mode, where
-/// [`note::before_user`] ends it.  A process in a system call runs the call to
+/// Mark the process `pid`, and all that have its memory, to die at the next return to user mode,
+/// where [`note::before_user`] ends them.  A process in a system call runs the call to
 /// its end first, and one asleep in a call is woken when its sleep can be
 /// interrupted: the sleep fails, and the call with it.  A sleep that cannot be ends
 /// with its own wakeup.  One that is [`Stopped`](State::Stopped)
@@ -143,7 +168,11 @@ pub fn kill(pid: Pid) -> crate::Result<()> {
         if table.procs[idx].state == State::Broken {
             return Ok(broken::end(table, idx));
         }
-        mark_to_die(table, idx);
+        let reason = DeathReason::from_bytes(b"killed");
+        if !table.procs[idx].dying {
+            mark_neighbours(table, idx, reason);
+        }
+        mark_to_die(table, idx, reason);
         Ok(None)
     })?;
     if let Some(ending) = ending {
@@ -152,9 +181,17 @@ pub fn kill(pid: Pid) -> crate::Result<()> {
     Ok(())
 }
 
-/// Mark the process in the slot `idx` to die, and end its sleep or its stop.
-pub(super) fn mark_to_die(table: &mut Table, idx: usize) {
-    table.procs[idx].dying = true;
+/// Mark the process in the slot `idx` to die with `reason`, unless it is marked with another, and
+/// end its sleep or its stop.  Another CPU that runs it is interrupted, so that it ends now and not
+/// at the next tick.
+pub(super) fn mark_to_die(table: &mut Table, idx: usize, reason: DeathReason) {
+    let proc = &mut table.procs[idx];
+    if !proc.dying {
+        (proc.dying, proc.reason) = (true, reason);
+    }
+    if let Some(cpu) = proc.cpu.filter(|&cpu| cpu != mach().cpu) {
+        crate::arch::interrupt_cpu(cpu);
+    }
     if table.procs[idx].state == State::Stopped {
         table.make_ready(idx);
     }

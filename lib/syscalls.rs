@@ -1,5 +1,5 @@
-/// The number of the `exits` call, the first call: it ends the process
-/// with the message its first two arguments name, a pointer and a byte
+/// The number of the `exits` call, the first call: it ends the process, and none of
+/// those that share its memory, with the message its first two arguments name, a pointer and a byte
 /// length, as the reason its parent collects.
 pub const EXITS: u64 = 0;
 
@@ -261,6 +261,10 @@ pub const SEGATTACH: u64 = 29;
 /// address in its first argument, and returns 0 or -1.
 pub const SEGDETACH: u64 = 30;
 
+/// The number of the `exitsall` call: it is `exits`, but all processes that have the caller's
+/// memory end with the message.
+pub const EXITSALL: u64 = 31;
+
 /// The [`NOTED`] argument that goes on.  The number is Plan 9's.
 pub const NCONT: u64 = 0;
 
@@ -337,7 +341,9 @@ pub const RFNOWAIT: u64 = 1 << 6;
 /// it is refused.  The child doesn't return from the call: it starts at the entry in x1, on a new
 /// stack of at least x2 bytes, with what is in x3 in its x0 and its TPIDR_EL0, and zero in all other
 /// registers.  A stack is of 16 KiB to 2 MiB, and below it is a page that faults.  Each can read
-/// and write all stacks.  A child that ends takes only its own away.  A copy that a plain fork makes
+/// and write all stacks.  A child that calls `exits` takes only its own
+/// away and leaves the others.  When one faults, is killed or has a note that nobody handles, all
+/// end with its reason.  A copy that a plain fork makes
 /// has all that the space had, and those of others stay as long as its memory does.  With 128
 /// stacks, beside the first, the call fails with `too many stacks`.  It fails with
 /// `bad address` for an entry that isn't in the text and `bad argument` for another length.  The number

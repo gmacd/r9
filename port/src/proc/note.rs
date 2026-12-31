@@ -404,8 +404,8 @@ enum Next {
     Handle(usize, Note),
 }
 
-/// End the running process when [`kill`] has marked it to die, with `killed` as its
-/// status, or when its handler caused a note or it has one and no handler, with that;
+/// End the running process when it is marked to die, by a [`kill`] or as others in its memory end,
+/// with the reason of that, or when its handler caused a note or it has one and no handler, with that;
 /// and have a handler called for the oldest note, by changing `frame`, the machine's
 /// handle to what the return to user mode restores.  Every way to user mode calls this
 /// with interrupts masked, and keeps them masked until user mode is entered.  One that
@@ -447,7 +447,7 @@ pub fn before_user(frame: Option<usize>) {
 /// not.  To stop, it is marked as stopped already.
 fn next_step(proc: &mut Proc, has_frame: bool) -> Next {
     if proc.dying {
-        return Next::End(DeathReason::from_bytes(b"killed"));
+        return Next::End(proc.reason);
     }
     if let Some(note) = proc.notes.as_mut().and_then(|notes| notes.fatal.take()) {
         return Next::End(note.reason());

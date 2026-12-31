@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::MutexGuard;
 use std::vec::Vec;
 
-use super::super::space::{discard, load_own, only_of};
+use super::super::space::{discard, load_own};
 use super::load::{PARTS, program};
 use super::*;
 use crate::arch::{preempt_after, test_loaded_aspace};
@@ -111,11 +111,10 @@ fn a_reused_slot_has_a_member() {
     let old = slot(first);
     end_for_test(first);
     wait(first).expect("it ended");
-    assert!(only_of(one).is_some());
+    assert!(is_alone(one));
     let next = member();
     assert_eq!(slot(next), old);
     assert!(!is_alone(one) && !is_alone(next));
-    assert!(only_of(one).is_none() && only_of(next).is_none());
     end_for_test(next);
     end_for_test(one);
     reset_for_test();

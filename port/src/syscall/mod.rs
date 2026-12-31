@@ -52,12 +52,13 @@ pub(crate) use text::CallText;
 /// and `frame`, the machine's opaque handle to the trap frame of this call — the frame
 /// a call that makes a child builds the child's saved state from, and that the end of a
 /// note handler restores — and return the value for the user's x0.  An unknown number
-/// ends the process with `sys: bad syscall`, and [`exits`] ends the process with its
-/// message, so those two calls do not return; every other call returns its value, or
+/// ends the process with `sys: bad syscall`, and [`EXITS`] and [`EXITSALL`] end it with
+/// their message, so those calls do not return; every other call returns its value, or
 /// [`ERR`] with the process's error string set.
 pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
     match number {
-        EXITS => exits(args[0], args[1]),
+        EXITS => exits(args[0], args[1], crate::proc::user_exited),
+        EXITSALL => exits(args[0], args[1], crate::proc::user_died),
         RFORK => {
             let [entry, stack_len, arg] = [args[1], args[2], args[3]].map(|arg| arg as usize);
             rfork(args[0], Thread { entry, stack_len, arg }, frame)

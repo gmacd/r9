@@ -18,7 +18,7 @@ use crate::segment::{Perms, Segment, UZERO};
 use crate::shared::Shared;
 use crate::testspace::{shared_pages, usage, with_free_pages, with_free_spaces};
 
-const WHY: &str = "fault: test";
+pub(super) const WHY: &str = "fault: test";
 
 /// A process that runs and is the parent of all others, with `limit` processes kept.
 fn setup(limit: usize) -> (MutexGuard<'static, ()>, Pid) {
@@ -55,19 +55,25 @@ fn load() -> Pid {
 }
 
 /// The process `pid` faults, on some CPU, and switches away, before which `then` runs.
-fn fault_and(pid: Pid, then: impl FnOnce() + 'static) {
+pub(super) fn fault_and(pid: Pid, then: impl FnOnce() + 'static) {
     let frame = TestFrame { regs: [7; 31], sp: 0, pc: 0x1000, status: 0, thread: 0 };
+    end_and(pid, then, || {
+        user_faulted(DeathReason::from_bytes(WHY.as_bytes()), &raw const frame as usize)
+    });
+}
+
+/// The process `pid` ends by `end`, on some CPU, and switches away, before which `then` runs.
+pub(super) fn end_and(pid: Pid, then: impl FnOnce() + 'static, end: impl FnOnce()) {
     let before = up();
     set_running(pid);
     set_cpu_for_test(pid, Some(0));
     at_next_switch(then);
-    let fault = || user_faulted(DeathReason::from_bytes(WHY.as_bytes()), &raw const frame as usize);
-    assert!(catch_unwind(AssertUnwindSafe(fault)).is_err(), "it goes on");
+    assert!(catch_unwind(AssertUnwindSafe(end)).is_err(), "it goes on");
     mach().current.store(before.unwrap_or(NO_PROCESS), Ordering::Relaxed);
 }
 
 /// The CPU of the process `pid` lets go of it.
-fn leave(pid: Pid) {
+pub(super) fn leave(pid: Pid) {
     after_switch(pid, splhi());
 }
 
@@ -82,7 +88,7 @@ fn broken() -> std::vec::Vec<Pid> {
 }
 
 /// How the process `pid` is, or `None` when its slot is free.
-fn state(pid: Pid) -> Option<State> {
+pub(super) fn state(pid: Pid) -> Option<State> {
     with_table(|table| table.slot_of(pid).map(|idx| table.procs[idx].state))
 }
 

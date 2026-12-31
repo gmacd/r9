@@ -5,10 +5,11 @@
 
 use core::arch::{asm, naked_asm};
 
-use super::harness::expect;
-use super::inspect::segments;
+use super::broken::{KEPT, LIMIT, find};
+use super::harness::{expect, write_file};
+use super::inspect::{PC, SP, is_in, registers, segments};
 use super::interrupt::wait_asleep;
-use super::notes::{collect, wait_status};
+use super::notes::{collect, send, wait_status};
 use super::*;
 
 /// The numbers of the system calls that a member makes.
@@ -19,6 +20,7 @@ const SLEEP: u64 = 4;
 const PREAD: u64 = 8;
 const PWRITE: u64 = 9;
 const EXEC: u64 = 17;
+const EXITSALL: u64 = 31;
 
 /// The lengths of the smallest and the largest stack.
 const SMALL: usize = 16 * 1024;
@@ -29,6 +31,9 @@ const LARGE: usize = 2 * 1024 * 1024;
 const MANY: usize = 10_000;
 const AT_ONCE: usize = 8;
 const COPIED: usize = 250;
+
+/// How often [`stress`] ends a program in each way.
+const ENDS: usize = 10;
 
 /// What a member finds as it starts: x0 to x30, its stack pointer and its thread pointer.
 const START_WORDS: usize = 33;
@@ -50,7 +55,7 @@ static PAGES: Pages = Pages([const { AtomicU64::new(7) }; 1024]);
 pub fn check() {
     check_start();
     check_refused();
-    check_overflow();
+    check_ends();
     check_first_ends();
     check_exec();
     check_fork();
@@ -176,44 +181,154 @@ fn check_refused() {
     expect(stacks() == 0, "a stack without a member");
 }
 
+/// How a program of several members ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// A member overflows its stack.
+    Fault,
+    /// A member ends all.
+    All,
+    /// The first process does, as the library ends a program.
+    First,
+    /// A member is killed.
+    Kill,
+    /// A member has a note that nobody handles.
+    Note,
+}
+
+/// How many members of [`check_end`] are at what they do.
+static READY: AtomicU64 = AtomicU64::new(0);
+
+/// Wait until [`WORD`] is odd.
+fn wait_for_word() {
+    while WORD.load(Ordering::Acquire) % 2 == 0 {
+        call(SLEEP, [1, 0, 0, 0]);
+    }
+}
+
+fn sleep_long() -> ! {
+    loop {
+        call(SLEEP, [600_000, 0, 0, 0]);
+    }
+}
+
+/// Run for ever, sleep for ever, copy the program for ever.
+extern "C" fn run_on(_: usize) -> ! {
+    READY.fetch_add(1, Ordering::Release);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+extern "C" fn sleep_on(_: usize) -> ! {
+    READY.fetch_add(1, Ordering::Release);
+    sleep_long()
+}
+
+extern "C" fn copy_on(_: usize) -> ! {
+    READY.fetch_add(1, Ordering::Release);
+    let mut message = [0u8; 256];
+    loop {
+        if call(RFORK, [libr9::RFPROC as usize, 0, 0, 0]) == 0 {
+            end("")
+        }
+        call(AWAIT, [message.as_mut_ptr() as usize, message.len(), 0, 0]);
+    }
+}
+
+/// Wait for the word, and overflow the stack.
+extern "C" fn fault(at: usize) -> ! {
+    wait_for_word();
+    overflow(at)
+}
+
+/// Wait for the word, and end all.
+extern "C" fn end_all(_: usize) -> ! {
+    wait_for_word();
+    let status = "all";
+    loop {
+        call(EXITSALL, [status.as_ptr() as usize, status.len(), 0, 0]);
+    }
+}
+
+/// Every way in which a program ends.
+fn check_ends() {
+    [End::Fault, End::All, End::First, End::Kill, End::Note].into_iter().for_each(check_end);
+}
+
+/// A program ends as `how` says while a member runs, one sleeps and one copies it: all of them
+/// end, and the first process has the reason of the one that began.  One that faults is kept, right
+/// above the page that it couldn't write.
+fn check_end(how: End) {
+    WORD.store(0, Ordering::Relaxed);
+    READY.store(0, Ordering::Relaxed);
+    let (from, to) = libr9::pipe().unwrap_or_else(|| libr9::exits("selftest: no pipe"));
+    notes::child(libr9::RFFDG, || {
+        expect(libr9::close(from), "a close failed");
+        let sleeper = start(sleep_on, SMALL, 0);
+        start(run_on, SMALL, 0);
+        start(copy_on, SMALL, 0);
+        let last = match how {
+            End::Fault => start(fault, SMALL, START.as_ptr() as usize),
+            End::All => start(end_all, SMALL, 0),
+            _ => sleeper,
+        };
+        while READY.load(Ordering::Acquire) < 3 {
+            libr9::sleep(1);
+        }
+        expect(libr9::write_all(to, &last.to_ne_bytes()), "a write failed");
+        if how == End::First {
+            libr9::exits("first")
+        }
+        WORD.store(1, Ordering::Release);
+        sleep_long()
+    });
+    expect(libr9::close(to), "a close failed");
+    let mut pid = [0; 8];
+    expect(libr9::read(from, &mut pid) == Some(8), "a program did not start");
+    let pid = u64::from_ne_bytes(pid);
+    match how {
+        End::Kill => send(pid, "ctl", "kill"),
+        End::Note => send(pid, "note", "a note"),
+        _ => {}
+    }
+    let status = wait_status();
+    expect(libr9::read(from, &mut [0]) == Some(0), "one that was left wrote");
+    expect(libr9::close(from), "a close failed");
+    let expected = match how {
+        End::All => "all",
+        End::First => "first",
+        End::Kill => "killed",
+        End::Note => "a note",
+        End::Fault => return check_kept(pid, &status),
+    };
+    expect(status == expected, &status);
+    while find(pid).is_some() {
+        libr9::sleep(1);
+    }
+}
+
+/// The process `pid` is kept after the overflow with which its program has ended, for `status`.
+fn check_kept(pid: u64, status: &str) {
+    send(pid, "ctl", "waitstop");
+    expect(find(pid).is_some_and(|kept| kept.is_broken()), "a fault was not kept");
+    let (found, segments) = (registers(pid), segments(pid));
+    let why = alloc::format!("fault: data abort at {:#x} pc ", found[SP] - 16);
+    expect(status.starts_with(&why), status);
+    let is_there = is_in(&segments, "Text", found[PC]) && is_in(&segments, "Thread", found[SP]);
+    expect(is_there && !is_in(&segments, "Thread", found[SP] - 16), "where a stack ends");
+    send(pid, "ctl", "kill");
+}
+
 /// Put the stack pointer where the argument says, and use more stack than there is.
 #[unsafe(naked)]
 extern "C" fn overflow(_at: usize) -> ! {
     naked_asm!("mov x1, sp", "str x1, [x0]", "1:", "str xzr, [sp, #-16]!", "b 1b")
 }
 
-/// A member that overflows its stack faults right below it, and the others go on.
-fn check_overflow() {
-    start(wait_for_byte, SMALL, 0);
-    let pid = start(overflow, SMALL, WORD.as_ptr() as usize);
-    let status = wait_status();
-    let last = WORD.load(Ordering::Relaxed) as usize - SMALL - 16;
-    let why = alloc::format!("fault: data abort at {last:#x} pc ");
-    expect(status.starts_with(&why), &status);
-    let kept = libr9::process(pid).unwrap_or_else(|err| libr9::fail("/proc", err));
-    expect(kept.is_none(), "a member was kept");
-    expect(stacks() == 1, "the stack of a member that faulted");
-    tell_byte();
-    collect("told");
-}
-
-/// Wait until [`WORD`] is odd, and end.
-extern "C" fn wait_for_byte(_: usize) -> ! {
-    while WORD.load(Ordering::Acquire) % 2 == 0 {
-        call(SLEEP, [1, 0, 0, 0]);
-    }
-    end("told")
-}
-
-fn tell_byte() {
-    WORD.store(1, Ordering::Release);
-}
-
 /// Wait until [`WORD`] is odd, make it even, and write it to a pipe.
 extern "C" fn outlive(at: usize) -> ! {
-    while WORD.load(Ordering::Acquire) % 2 == 0 {
-        call(SLEEP, [1, 0, 0, 0]);
-    }
+    wait_for_word();
     call(SLEEP, [20, 0, 0, 0]);
     let bytes = [WORD.load(Ordering::Relaxed) as u8 + at as u8];
     let to = TO.load(Ordering::Relaxed) as usize;
@@ -228,8 +343,8 @@ fn check_first_ends() {
     TO.store(to, Ordering::Relaxed);
     interrupt::child(0, || {
         start(outlive, SMALL, 40);
-        tell_byte();
-        libr9::exits("first")
+        WORD.store(1, Ordering::Release);
+        end("first")
     });
     collect("first");
     let mut byte = [0];
@@ -325,6 +440,9 @@ extern "C" fn count(own: usize) -> ! {
 /// Start [`MANY`] members, some at a time, which end while others start and while the program is
 /// copied.  Each finds its own argument.
 pub fn stress() {
+    write_file(LIMIT, alloc::format!("{KEPT}").as_bytes());
+    (0..ENDS).for_each(|_| check_ends());
+    write_file(LIMIT, b"0");
     WORD.store(0, Ordering::Relaxed);
     for number in 0..MANY {
         if number >= AT_ONCE {

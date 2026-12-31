@@ -154,7 +154,7 @@ fn check_a_program() {
         &[" cat pread 0x", " \"one\\ntwo\\n\" ", " -1 = 8 \"\" "],
         &[" cat pwrite 0x", " 1 0x", " \"one\\ntwo\\n\" 8 -1 = 8 \"\" "],
         &[" cat pread 0x", " \"\" ", " -1 = 0 \"\" "],
-        &[" cat exits 0x"],
+        &[" cat exitsall 0x"],
     ]);
     let is_timed = trace.lines().filter(|line| line.contains(" = ")).all(|line| {
         let mut numbers = line.rsplit(' ').map(|word| word.parse::<u64>().unwrap_or(0));
@@ -253,7 +253,7 @@ fn check_many_children() {
     let command = alloc::format!("for(i in {turns}) /boot/bin/test a '=' a");
     capture("/boot/bin/ratrace", &["-o", TRACE, "/boot/bin/rc", "-c", &command], b"").expect_ok("");
     let trace = String::from_utf8_lossy(&read_file(TRACE)).into_owned();
-    let ends = trace.lines().filter(|line| line.contains(" test exits 0x")).count();
+    let ends = trace.lines().filter(|line| line.contains(" test exitsall 0x")).count();
     expect(ends == CHILDREN, "a child is not in the trace to its end");
 }
 
