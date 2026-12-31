@@ -15,7 +15,7 @@ pub fn number(rdev: u64) -> String {
     format!("{major}:{minor}")
 }
 
-/// What the device with the number `number` is called, or an error unless it is a whole disk that can
+/// What the device with the number `number` is called and how it is connected, or an error unless it is a whole disk that can
 /// be taken out, of which nothing is mounted.  `sys` and `mounts` are what [`SYS`] and [`MOUNTS`] have.
 pub fn check(sys: &Path, mounts: &str, number: &str) -> Result<String> {
     let dir = sys.join("dev/block").join(number);
@@ -47,7 +47,19 @@ pub fn check(sys: &Path, mounts: &str, number: &str) -> Result<String> {
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
     let kinds = ["device/vendor", "device/model", "device/name"].map(read);
     let kinds: Vec<_> = kinds.into_iter().filter(|kind| !kind.is_empty()).collect();
-    Ok(format!("{name}, {}", if kinds.is_empty() { "no name".into() } else { kinds.join(" ") }))
+    let kinds = if kinds.is_empty() { "no name".into() } else { kinds.join(" ") };
+    Ok(format!("{name}, {}, {kinds}", bus(&dir)))
+}
+
+/// The bus that the disk `dir` is on, by the names of the devices that it is below.
+fn bus(dir: &Path) -> &'static str {
+    let is_below = |start: &str| {
+        dir.iter().filter_map(|part| part.to_str()).any(|part| {
+            part.strip_prefix(start)
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+    };
+    ["usb", "mmc", "ata", "nvme"].into_iter().find(|bus| is_below(bus)).unwrap_or("bus not known")
 }
 
 #[cfg(test)]
@@ -60,6 +72,18 @@ mod tests {
         assert_eq!(number(0x810), "8:16");
         assert_eq!(number(0x10302), "259:2");
         assert_eq!(number(0x10_0801), "8:257");
+    }
+
+    #[test]
+    fn the_bus_is_named() {
+        for (path, name) in [
+            ("/sys/devices/pci0000:00/0000:00:14.0/usb2/2-1/2-1:1.0/host6/block/sdb", "usb"),
+            ("/sys/devices/pci0000:00/0000:00:1d.0/mmc_host/mmc0/mmc0:aaaa/block/mmcblk0", "mmc"),
+            ("/sys/devices/pci0000:00/0000:00:17.0/ata1/host0/block/sda", "ata"),
+            ("/sys/devices/usbx/block/sdb", "bus not known"),
+        ] {
+            assert_eq!(bus(Path::new(path)), name, "{path}");
+        }
     }
 
     /// Only a whole card that nothing has mounted is let through.
@@ -90,8 +114,8 @@ mod tests {
         let card = "90 44 8:17 / /media/boot rw shared:2 - vfat /dev/sdb1 rw\n";
         let check =
             |number: &str, mounts: &str| check(sys, mounts, number).map_err(|err| err.to_string());
-        assert_eq!(check("8:16", root).unwrap(), "8:16, Generic SD card reader");
-        assert_eq!(check("179:0", root).unwrap(), "179:0, SC16G");
+        assert_eq!(check("8:16", root).unwrap(), "8:16, bus not known, Generic SD card reader");
+        assert_eq!(check("179:0", root).unwrap(), "179:0, bus not known, SC16G");
         for (number, mounts, error) in [
             ("8:0", root, "not a card that can be taken out"),
             ("179:8", root, "not a card that can be taken out"),
