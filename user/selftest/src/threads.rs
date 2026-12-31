@@ -60,6 +60,7 @@ pub fn check() {
     check_ends();
     check_stops(STOPS);
     check_a_step_that_starts_one();
+    check_a_wait_cut_short();
     check_first_ends();
     check_exec();
     check_fork();
@@ -479,6 +480,58 @@ fn check_a_step_that_starts_one() {
         }
     }
     expect(false, "a program was never stopped in time");
+}
+
+/// Start the next, and end.
+extern "C" fn pass_on(_: usize) -> ! {
+    let flags = (libr9::RFPROC | libr9::RFMEM | libr9::RFNOWAIT) as usize;
+    let entry = pass_on as extern "C" fn(usize) -> ! as usize;
+    while (call(RFORK, [flags, entry, SMALL, 0]) as isize) < 0 {}
+    end("")
+}
+
+/// When the one that waits for all of a program is killed all stop, also of those that start each
+/// other all the time.
+fn check_a_wait_cut_short() {
+    for time in [3, 7, 20, 21] {
+        let first = notes::child(libr9::RFFDG, || {
+            start(pass_on, SMALL, 0);
+            sleep_long()
+        });
+        while members(first).len() < 2 {
+            libr9::sleep(1);
+        }
+        let (from, to) = libr9::pipe().unwrap_or_else(|| libr9::exits("selftest: no pipe"));
+        let waits = notes::child(libr9::RFFDG, || {
+            expect_sent(first, "stopall");
+            expect(libr9::write_all(to, &[0]), "a write failed");
+            expect_sent(first, "startstopall");
+        });
+        expect(libr9::read(from, &mut [0]) == Some(1), "a program was not stopped");
+        expect(libr9::close(from) && libr9::close(to), "a close failed");
+        wait_asleep(waits);
+        libr9::sleep(time);
+        send(waits, "ctl", "kill");
+        collect("killed");
+        let is_still = || {
+            let all = members(first);
+            let is_stopped = |pid: u64| {
+                let mut text = [0; 64];
+                let control = libr9::File::open(&alloc::format!("/proc/{pid}/ctl"), libr9::OREAD);
+                let len = control.and_then(|control| control.read(&mut text)).unwrap_or(0);
+                text[..len].ends_with(b" stop\n")
+            };
+            let mut rest = all.iter().filter(|&&pid| pid != first);
+            rest.all(|&pid| is_stopped(pid)) && members(first) == all && all.len() > 1
+        };
+        let is_soon = (0..500).any(|_| {
+            libr9::sleep(1);
+            is_still()
+        });
+        expect(is_soon, "one runs on after a wait for all was cut short");
+        send(first, "ctl", "kill");
+        collect("killed");
+    }
 }
 
 /// What the second member of a program that is stopped has counted.

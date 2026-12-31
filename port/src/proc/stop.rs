@@ -28,7 +28,7 @@
 //! process is still, it has ended, or somebody has started it.  So the wait does not depend on what
 //! the process does after that.  A wait that is interrupted leaves what was asked for as it is, and
 //! the process that it had started is to stop, so that it does not come to a breakpoint which
-//! nobody waits for.
+//! nobody waits for.  When it had started all, all are to stop, and so is one that joins them then.
 //!
 //! Processes that share their memory have one text, so a breakpoint is there for all of them, and
 //! one that nobody waits for ends them all.  So they can be [stopped](stop_all) and
@@ -270,6 +270,7 @@ fn end_wait(table: &mut Table, waiter: Pid, asks: bool) {
     for proc in table.procs.iter_mut().filter(|proc| proc.stops.waiter == waiter) {
         proc.stops.waiter = 0;
         if asks {
+            proc.stops.is_held |= proc.stops.is_for_all;
             ask(proc);
         }
     }
@@ -347,6 +348,19 @@ pub(super) fn leave_others(table: &mut Table, idx: usize) {
         let membership = core::mem::replace(&mut table.procs[idx].membership, Membership::Left);
         look_at_all(table, other);
         table.procs[idx].membership = membership;
+    }
+}
+
+/// [Leave](leave_others) the others for another program, and take a step back that this ends, since
+/// who debugs the others looks at this one no more and wouldn't start it.  Who waits for the step is
+/// told [`ERR_NOT_STOPPED`].
+pub(super) fn leave_for_program(table: &mut Table, idx: usize) {
+    if !(0..NPROC).any(|i| i != idx && shares(table, i, idx)) {
+        return;
+    }
+    leave_others(table, idx);
+    if core::mem::take(&mut table.procs[idx].stops.steps) {
+        tell(table, idx, Err(ERR_NOT_STOPPED));
     }
 }
 

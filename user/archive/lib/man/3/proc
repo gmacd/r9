@@ -98,6 +98,12 @@ Have it go on, and wait until it stops at a breakpoint, for a note or after a fa
 .TP
 .B step
 The same for one instruction, or one system call.
+If that is an
+.B exec
+which leaves others of
+.BR members ,
+the process goes on in its new program, and the write fails with
+.LR "process not stopped" .
 .TP
 .B startsyscall
 The same up to the start of its next system call, and from there to the end of that.
@@ -116,6 +122,7 @@ do, for all of
 A process that is started meanwhile is one of them.
 .B Startstopall
 waits until one stops, stops the others, and returns when all are still.
+If it is interrupted all are to stop, and so is each that one of them starts.
 Whoever writes one of these must be allowed to control all of them, or nothing is done.
 .PP
 A process that is asleep counts as still, also when nothing can interrupt its sleep.

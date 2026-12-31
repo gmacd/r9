@@ -321,6 +321,61 @@ fn one_born_in_a_step_is_to_stop() {
     program.end();
 }
 
+/// After a wait that was cut short, one that joins is to stop as all are.
+#[test]
+fn one_born_after_a_wait_was_cut_short_is_to_stop() {
+    let program = program();
+    let (me, running) = (program.me, program.running);
+    at_next_switch(move || {
+        kill_for_test(me);
+        debug(me);
+    });
+    assert_eq!(start_all_and_wait(program.stopped), Err(ERR_INTERRUPTED));
+    set_running(running);
+    let born = join(SMALL).expect("it joins");
+    assert_eq!(reason(born), "pending");
+    set_running(born);
+    assert!(stop_at_breakpoint());
+    set_running(running);
+    end_for_test(born);
+    program.end();
+}
+
+/// A step over an exec that leaves others ends there, and the new program runs.  One that is alone
+/// stops in its new program.
+#[test]
+fn a_step_does_not_go_into_another_program() {
+    for is_alone in [false, true] {
+        let program = program();
+        let (me, running) = (program.me, program.running);
+        let rest = [program.asleep, program.stopped];
+        if is_alone {
+            rest.into_iter().for_each(end_for_test);
+        }
+        slot(running, |proc| (proc.state, proc.cpu) = (State::Stopped, None));
+        let file = load::program(UZERO, 0, &load::PARTS);
+        let mut loaded = Some(load_image(&&file[..], None, &[]).expect("it loads"));
+        at_next_switch(move || {
+            slot(running, |proc| (proc.state, proc.cpu) = (State::Running, Some(1)));
+            set_running(running);
+            let loaded = loaded.take().expect("once");
+            free_replaced(replace_image(loaded, b"new", b"/bin/new", None));
+            assert_eq!(slot(running, |proc| proc.stops.steps), is_alone);
+            if is_alone {
+                stop_after_step();
+                enter(running);
+            }
+            debug(me);
+        });
+        let expected = if is_alone { Ok(()) } else { Err(ERR_NOT_STOPPED) };
+        assert_eq!(step(running), expected);
+        assert_eq!(reason(running), if is_alone { "other" } else { "" });
+        set_running(me);
+        let all = if is_alone { Vec::from([running]) } else { program.all().to_vec() };
+        end_all(&all, program.others);
+    }
+}
+
 /// One that joins has nothing of a stop or a wait that is for its parent alone.
 #[test]
 fn a_stop_of_one_is_not_for_those_it_starts() {

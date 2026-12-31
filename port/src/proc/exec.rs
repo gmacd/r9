@@ -387,7 +387,7 @@ pub fn replace_image(
     with_table(|table| {
         let idx = table.slot_of(me).expect("replace_image: process has no slot");
         let was_alone = table.is_alone(idx);
-        stop::leave_others(table, idx);
+        stop::leave_for_program(table, idx);
         let proc = &mut table.procs[idx];
         let old = proc.space.replace(loaded.space).expect("replace_image: process has no space");
         proc.has_registers = false;
