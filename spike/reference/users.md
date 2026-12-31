@@ -300,7 +300,7 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
 T2 makes this table whole, with each file of each device, before its code.
 
 **`/proc/n`**
-- `status`, `args` and `ns` can be read by all, so arguments are public, and the page says so. All else by the process's user and the host's owner: `text`, `mem`, `regs`, `fpregs`, `ctl`, `note`, `notepg`, `fd`, `segment`.
+- `status`, `args` and `ns` can be read by all, so arguments are public, and the page says so. All else by the process's user and the host's owner: `text`, `mem`, `regs`, `fpregs`, `ctl`, `note`, `notepg`, `fd`, `segment`, `syscall`, `noteid` and `members`, which asks this of every process with the memory.
 - `none` may open those only if the other process is `none` too **and** in its note group.
 - The check is made at open. `mem` then keeps the memory of that moment, as M18's counted `Space` allows: checking at use let programs of Linux be tricked in 2012 (section 6). All others that show or
   change the process fail once it has another user than at the open. A wait for a stop looks at the user again when it wakes.

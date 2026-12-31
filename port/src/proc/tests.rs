@@ -9,6 +9,7 @@ mod ends;
 pub(crate) mod load;
 mod smp;
 mod space;
+mod stops;
 mod text;
 mod threads;
 mod times;

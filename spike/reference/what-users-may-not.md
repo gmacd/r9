@@ -19,7 +19,8 @@ What does change for you:
 - can't set the clock, the watchdog or the name of the host's owner, and can't halt the machine;
 - can't end, stop, debug or read the memory of your programs, or send them notes. They can see that they run, and with which arguments. So no password belongs in an argument;
 - can't take away or replace what you have posted in `/srv` or named in `#g`;
-- reads and writes your files as far as their modes allow others.
+- reads and writes your files as far as their modes allow others;
+- can still get in the way of other users, by taking all processes or open files that aren't kept for you, and at this moment in yours too, by filling the kernel's memory (S-128). Then you can't start or end anything until their programs end or you start the machine again.
 
 **How somebody gets a login,** if you want that at all. Only you can do these:
 

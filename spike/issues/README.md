@@ -110,3 +110,5 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-122 | `acme` said nothing of a save whose name may not be on the disk | closed |
 | S-123 | A test of the TFTP server failed when its thread was late | closed |
 | S-125 | One user can take all open files of `diskfs`, and nobody else gets to the disk | done |
+| S-127 | A process that changes its user while it is debugged | open, before M20-T9 is merged |
+| S-128 | One user can fill the kernel's memory, and the owner can then neither start nor end a program | open, before T10 |

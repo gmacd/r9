@@ -14,6 +14,11 @@ If not,
 .I login
 waits two seconds and ends.
 It doesn't say whether the name or the password was wrong.
+.L ^C
+while the password is typed ends it, but doesn't shorten that wait.
+A user without a home isn't let in, but for the owner of the disk:
+.IR newuser (1)
+makes one.
 Only the owner of the machine can run it.
 .PP
 The shell gets nothing of its caller's but the descriptors 0 to 2.

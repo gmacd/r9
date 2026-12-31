@@ -38,19 +38,16 @@ const TEXTS: usize = 3;
 pub const ERR_NOT_OWNER: &str = "the disk can't be given to a user of that name";
 
 /// The error for a disk without room for `/adm`.
-pub const ERR_NO_ROOM: &str = "too full: the new /adm takes up to 6 blocks and 4 files, so \
-    remove something";
+pub const ERR_NO_ROOM: &str = "too full: /adm takes 6 blocks and 4 files, so remove something";
 
 /// The error for a root in which two files have one name, of those that this step uses.
-pub const ERR_TWO_NAMES: &str = "two files in the root have one name that begins with adm: serve the \
-    disk with -a and rename one";
+pub const ERR_TWO_NAMES: &str = "two files in / have one adm name: serve with -a and rename one";
 
 /// The error for a disk on which all names for the old `/adm` are taken.
 pub const ERR_NAMES: &str = "all names from adm.old to adm.old999 are taken: remove one";
 
 /// The error for a disk that isn't as it was written.
-pub const ERR_NOT_GIVEN: &str = "the disk isn't right after it was written: a file \
-    is another user's or open to others, or /adm isn't what it should be";
+pub const ERR_NOT_GIVEN: &str = "written, but wrong: a file isn't the user's, or /adm isn't right";
 
 /// What [`Fs::hand_over`] does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

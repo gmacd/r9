@@ -13,14 +13,14 @@ use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use fileserver::Groups;
+use fileserver::{GROUPS_MAX, Groups};
 use libr9::{Error, File, Forked, KEEPER, KEYS, NAMESPACE, USERS, Unseen, read_text};
 use password::{Pressed, Typed};
 
 /// The word before a password is asked for.
 const ASKED: &str = "password: ";
 
-/// The most bytes of a list and of a name.
+/// The most bytes of the list of passwords and of a name.
 const LIST_MAX: usize = 1024 * 1024;
 const NAME_MAX: usize = 64;
 
@@ -52,7 +52,7 @@ extern "C" fn main() {
     let is_right = is_right(&name, &typed);
     typed.clear();
     if !is_right {
-        libr9::sleep(PAUSE_MS);
+        pause();
         libr9::eprintln!("{WRONG}");
         libr9::exits(WRONG);
     }
@@ -61,6 +61,14 @@ extern "C" fn main() {
         Ok(ended) if ended.status.is_empty() => libr9::exits(""),
         Ok(ended) => libr9::exits(&format!("{name}: {}", ended.status)),
         Err(err) => libr9::fail("login", err),
+    }
+}
+
+/// Wait for [`PAUSE_MS`], also if notes come, which end a sleep.
+fn pause() {
+    let end = libr9::nsec() + PAUSE_MS as i64 * 1_000_000;
+    while let left @ 1.. = end - libr9::nsec() {
+        libr9::sleep(left as u64 / 1_000_000 + 1);
     }
 }
 
@@ -120,11 +128,27 @@ fn check(name: &str, password: &[u8]) -> Result<bool, (String, Error)> {
     for list in [USERS, KEYS] {
         libr9::check_list(list)?;
     }
-    let read = |path: &str| read_text(path, LIST_MAX).map_err(|err| (path.into(), err));
-    let users = Groups::new(&read(USERS)?).map_err(|err| (USERS.into(), err.into()))?;
-    let is_right = password::check(&read(KEYS)?, name, password);
+    let read = |path: &str, max| read_text(path, max).map_err(|err| (path.into(), err));
+    let users =
+        Groups::new(&read(USERS, GROUPS_MAX + 1)?).map_err(|err| (USERS.into(), err.into()))?;
+    let is_right = password::check(&read(KEYS, LIST_MAX)?, name, password);
     let is_right = is_right.map_err(|err| (name.into(), err.into()))?;
-    Ok(is_right & users.has_line(name) & fileserver::is_user(name) & (name != KEEPER))
+    if !(is_right & users.has_line(name) & fileserver::is_user(name) & (name != KEEPER)) {
+        return Ok(false);
+    }
+    let home = libr9::home_of(name);
+    let is_theirs = |stat: libr9::OwnedStat| stat.is_dir() && stat.uid == name;
+    if !libr9::path_stat(&home).is_ok_and(is_theirs) && !is_owner(name)? {
+        return Err((home, "isn't there: newuser makes it".into()));
+    }
+    Ok(true)
+}
+
+/// Whether `name` owns the disk, and so gets in without a home.  Nobody else does, as `newuser` lets who has none
+/// write beside the homes for a moment, and must have nobody at work then who came in as that user.
+fn is_owner(name: &str) -> Result<bool, (String, Error)> {
+    let root = libr9::path_stat("/n/disk").map_err(|err| ("/n/disk".into(), err))?;
+    Ok(root.uid == name)
 }
 
 /// Have this process be the shell of `name`, in their home if they have one.

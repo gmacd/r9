@@ -43,6 +43,16 @@ There is room for 256 open files.
 One user can have half of them, and all users three quarters: the rest is for
 .B adm
 and the owner of the root.
+A file that is open twice counts twice.
+Each open file, bind and current directory also takes one of 4096 places, which are shared out the same way:
+.L "too many fids"
+says that they are taken.
+As everybody can become
+.BR none ,
+who counts as a user, one person can take all that the others may have.
+With
+.B -a
+there are no such limits.
 .TP
 .BI -s " name"
 Post it with this name, and not with the last two parts of the file's path, such as

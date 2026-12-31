@@ -261,6 +261,9 @@ pub(super) fn keep_memory(pid: Pid) {
 fn step_back(pid: Pid, membership: Membership) -> Option<(Arc<Space>, bool)> {
     with_table(|table| {
         let idx = table.slot_of(pid).expect("space: process has no slot");
+        if membership == Membership::Left {
+            stop::leave_others(table, idx);
+        }
         table.procs[idx].membership = membership;
         let space = table.is_alone(idx).then(|| table.procs[idx].space.clone())??;
         let is_kept = |other| table.is_member_beside(other, idx, Membership::Kept);

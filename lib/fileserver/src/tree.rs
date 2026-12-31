@@ -61,7 +61,8 @@ pub trait Tree {
         Ok(())
     }
 
-    /// How many open files there is room for.
+    /// How many fids may have a file open.  The server counts a file once for each of them, also where the tree
+    /// has one place for all.
     fn open_max(&self) -> usize {
         crate::NFID
     }

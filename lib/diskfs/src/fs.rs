@@ -57,8 +57,7 @@ pub const ERR_LOST_GROUPS: &str = "/adm/users: not used, as the disk is damaged 
 pub const ERR_OLD_GROUPS: &str = "/adm/users: can't be read now, so no change of it counts";
 
 /// The error for a list that was put aside for a new one, which has not come yet.
-pub const ERR_ASIDE_GROUPS: &str = "/adm/users: put aside for a new one that didn't come: -r gives \
-    it back";
+pub const ERR_ASIDE_GROUPS: &str = "/adm/users: put aside by a cut: diskfs -r gives it back";
 
 /// The bits of a mode that let others than the owner write a file.
 const OTHERS_WRITE: u32 = 0o022;
