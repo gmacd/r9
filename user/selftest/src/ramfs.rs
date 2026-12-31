@@ -147,6 +147,11 @@ fn check_exclusive() {
     let make = || File::create(path, libr9::OWRITE | libr9::OEXCL, 0o600);
     let first = make().unwrap_or_else(|err| libr9::fail(path, err));
     expect(first.write(b"mine").is_ok(), "the write of a lock failed");
+    let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err));
+    let files = String::from_utf8(read_file(&format!("/proc/{own}/fd"))).unwrap_or_default();
+    let line = files.lines().find(|line| line.ends_with(path)).unwrap_or_default();
+    let iounit = line.split_whitespace().rev().nth(2);
+    expect(iounit == Some("8168"), "a mounted file has another iounit");
     expect(make().is_err_and(|err| err == *"file already exists"), "a lock was made twice");
     expect(read_file(path) == b"mine", "a refused create emptied the file");
     expect(libr9::remove(path) && make().is_ok(), "a lock was not made again");

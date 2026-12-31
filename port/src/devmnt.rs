@@ -98,7 +98,7 @@ use crate::dev::{
 use crate::lock::IrqLock;
 use crate::qlock::QLock;
 use crate::sleep::{Rendez, Wait};
-use crate::syscall::{IOUNIT, ORCLOSE, OTRUNC, bounce_buffer};
+use crate::syscall::{IOUNIT, OEXCL, ORCLOSE, OTRUNC, bounce_buffer};
 
 /// The error string for a request on a connection that has closed or failed.
 pub const ERR_HUNGUP: &str = "mount connection closed";
@@ -1166,9 +1166,9 @@ impl Dev for Mount {
         Ok(0)
     }
 
-    /// The Chan is the same one, unless the server says that the file it opened is another than the
-    /// one walked to, as one that makes something at each open does.  The Chan has the qid of that
-    /// then, and the fid.
+    /// The Chan is the same one, unless the server gives another qid for the file it opened than the
+    /// walk did, as one that makes something at each open does, and one that raises the version of a
+    /// file it empties.  The new Chan has that qid and the fid.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         let mounted = Mounted::of(&chan)?;
         let mode = open_mode(mode, chan.qid().is_dir())?;
@@ -1179,7 +1179,7 @@ impl Dev for Mount {
             _ => None,
         })?;
         mounted.file.iounit.store(iounit, Ordering::Relaxed);
-        if is_dir || qid.path == chan.qid().path || !chan.set_gone() {
+        if is_dir || qid == chan.qid() || !chan.set_gone() {
             return Ok(chan);
         }
         chan.sibling(Node { qid, private: Private::Mount(mounted) }, chan.name())
@@ -1189,11 +1189,12 @@ impl Dev for Mount {
     /// server makes the new file's.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
         let text = core::str::from_utf8(name).map_err(|_| ERR_BADPATH)?;
-        let mode = open_mode(mode, perm & ninep::DMDIR != 0)?;
+        let is_dir = perm & ninep::DMDIR != 0;
+        let mode = open_mode(mode & !OEXCL, is_dir)?;
         let (new, _) = Mounted::of(dir)?.walk(&[])?;
         let request = T::Create { fid: new.file.fid, name: text, perm, mode };
         let created = new.session.request(&request, 0, |reply| match reply {
-            R::Create { qid, iounit } => Some((qid, iounit)),
+            R::Create { qid, iounit } if qid.is_dir() == is_dir => Some((qid, iounit)),
             _ => None,
         });
         let (qid, iounit) = created.inspect_err(|_| new.clunk())?;

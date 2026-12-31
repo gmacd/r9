@@ -14,6 +14,8 @@ prints its arguments with blanks between them, and a newline, which
 .B -n
 leaves out.
 It does so in one write, as files that take commands need it.
+.L "echo -n"
+tells the file that nothing is written, which means something to some.
 .SH EXAMPLES
 .TP
 .L "echo kill >/proc/12/ctl"

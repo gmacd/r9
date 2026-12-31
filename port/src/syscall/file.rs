@@ -411,7 +411,7 @@ pub(super) fn pipe(buf: u64) -> u64 {
 /// that many bytes, which callers that need more loop over.  The whole
 /// buffer is checked writable before the device is read, so a bad pointer
 /// loses nothing.  A read of nothing asks only the server of a mounted file, and
-/// doesn't look at `buf`; the device fills a kernel buffer from [`bounce_buffer`]
+/// doesn't look at `buf` or wait for a turn; the device fills a kernel buffer from [`bounce_buffer`]
 /// and the call copies what it read out.
 pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     let len = transfer_len(len);
@@ -438,8 +438,10 @@ pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
         Err(err) => return failed(err),
     };
     let own = offset as i64 == -1;
-    let read = chan.for_process(|| {
-        if own { chan.read_next(&mut iobuf) } else { chan.read_at(offset, &mut iobuf) }
+    let read = chan.for_process(|| match own {
+        true if len > 0 => chan.read_next(&mut iobuf),
+        true => chan.read_at(chan.offset(), &mut iobuf),
+        false => chan.read_at(offset, &mut iobuf),
     });
     let n = match read {
         Ok(n) => n,

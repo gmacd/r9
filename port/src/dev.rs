@@ -20,7 +20,7 @@ use crate::chan::{Chan, Node, Private, Qid};
 use crate::proc::{Maker, User};
 use crate::shared::Shared;
 use crate::sleep::Wait;
-use crate::syscall::{ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
+use crate::syscall::{OEXCL, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The most bytes a path holds: the limit the open path enforces.
 pub const PATH_MAX: usize = 256;
@@ -251,19 +251,20 @@ pub trait Made {
 /// Put `new` in a free one of the first `places` of `table`, or fail with `full`.  One of the same name
 /// is an error, unless the host's owner makes `new` and somebody else made the other: that is taken
 /// out and returned, to drop after the hold of the table.  So nobody can keep a name from the host's
-/// owner, however often they make it.
+/// owner, however often they make it.  When `is_exclusive` nobody's is taken.
 pub fn put_made<T: Made>(
     table: &mut [Option<T>],
     places: usize,
     new: T,
     full: &'static str,
+    is_exclusive: bool,
 ) -> crate::Result<Option<T>> {
     let same = |slot: &&mut Option<T>| {
         slot.as_ref().is_some_and(|other| other.name().as_str() == new.name().as_str())
     };
     if let Some(slot) = table.iter_mut().find(same) {
         let is_others = slot.as_ref().is_some_and(|other| other.owner() != Owner::Host);
-        let is_taken = is_others && new.owner() == Owner::Host;
+        let is_taken = is_others && new.owner() == Owner::Host && !is_exclusive;
         return if is_taken { Ok(slot.replace(new)) } else { Err(ERR_EXISTS) };
     }
     *table[..places].iter_mut().find(|slot| slot.is_none()).ok_or(full)? = Some(new);
@@ -364,7 +365,9 @@ pub trait Dev: Sync {
     /// `perm`, where [`DMDIR`](ninep::DMDIR) asks for a directory, and return
     /// a Chan for it, made with [`Chan::child`] and open with `mode`.  The
     /// state of `dir` stays its own, so the new Chan needs another.  Fails
-    /// with [`ERR_EXISTS`] when the directory holds the name.
+    /// with [`ERR_EXISTS`] when the directory holds the name.  Only a device with an
+    /// [`is_made`](Dev::is_made) has to look at [`OEXCL`](crate::syscall::OEXCL) in `mode`, and
+    /// takes the name from nobody then.
     fn create(
         &self,
         _dir: &Chan,
@@ -720,7 +723,7 @@ pub fn create(dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Ar
     let dev = DEVICES[dir.dev()].dev;
     check(dev, dir.qid(), 2)?;
     let made = dev.create(dir, name, mode, perm)?;
-    made.set_open(mode);
+    made.set_open(mode & !OEXCL);
     Ok(made)
 }
 

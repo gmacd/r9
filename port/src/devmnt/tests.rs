@@ -2063,3 +2063,50 @@ fn a_dead_session_hangs_up() {
     assert!(dev::write(&theirs, 0, b"x").is_err());
     drop((ours, session));
 }
+
+/// Where the server opens another file, whichever allocation fails, each fid is clunked once.
+#[test]
+fn an_open_of_another_file_without_memory_leaves_no_fid() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let made = Qid { path: 77, version: 3, ty: 0 };
+    answer_with(
+        &conn,
+        |request| matches!(request, T::Open { .. }),
+        move |tag| encoded(tag, &R::Open { qid: made, iounit: 100 }),
+    );
+    let op = || open(&root, "f300", OREAD).map(|file| assert_eq!(file.qid(), made));
+    for failing in 0.. {
+        let opened = without_allocation(failing, op);
+        assert_eq!(server(&conn, |server| server.live()), 1);
+        if opened.is_ok() {
+            assert!(failing > 1, "hardly an allocation");
+            break;
+        }
+        assert_eq!(opened, Err(ERR_NOMEM), "with allocation {failing} failing");
+        assert_eq!(with_allocations(failing, op), Err(ERR_NOMEM));
+        assert_eq!(server(&conn, |server| server.live()), 1);
+    }
+    drop(root);
+    assert_over(conn);
+}
+
+/// The Chan has the version that the open gives too.
+#[test]
+fn an_open_may_give_another_version() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let walked = walk(&root, "f300").expect("it is there");
+    let made = Qid { version: walked.qid().version + 7, ..walked.qid() };
+    answer_with(
+        &conn,
+        |request| matches!(request, T::Open { .. }),
+        move |tag| encoded(tag, &R::Open { qid: made, iounit: 100 }),
+    );
+    let file = dev::open(walked, OWRITE | crate::syscall::OTRUNC).expect("it opens");
+    assert_eq!(file.qid(), made);
+    drop((file, root));
+    assert_over(conn);
+}

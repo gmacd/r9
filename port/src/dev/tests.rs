@@ -352,3 +352,45 @@ fn the_owner_finds_a_place_when_others_took_all() {
     }
     reset_for_test();
 }
+
+/// Of two users that make one name with [`OEXCL`](crate::syscall::OEXCL) only one succeeds, the
+/// host's owner too, wherever the other cuts in.
+#[test]
+fn an_exclusive_create_is_one_users() {
+    let _lock = lock_for_test();
+    let names = [("/srv/post", OWRITE, 0o600), ("#g/segment", OREAD, ninep::DMDIR | 0o700)];
+    let mut both = std::vec::Vec::new();
+    for (path, mode, perm) in names {
+        for after in 0.. {
+            reset_for_test();
+            drop(run_for_test("owner"));
+            let owner = crate::proc::up().expect("it runs");
+            let ns = namespace::boot().expect("there is memory");
+            let anns = run_as("ann");
+            let ann = crate::proc::up().expect("it runs");
+            let run = |pid| crate::mach::mach().current.store(pid, Ordering::Relaxed);
+            run(owner);
+            let mode = mode | crate::syscall::OEXCL;
+            let theirs = std::rc::Rc::new(core::cell::Cell::new(None));
+            let told = std::rc::Rc::clone(&theirs);
+            let other = move || {
+                crate::mach::mach().current.store(ann, Ordering::Relaxed);
+                told.set(Some(namespace::create(&anns, path.as_bytes(), mode, perm)));
+                crate::mach::mach().current.store(owner, Ordering::Relaxed);
+            };
+            let op = || namespace::create(&ns, path.as_bytes(), mode, perm);
+            let (ours, cut) = crate::arch::preempt_after(after, other, op);
+            let theirs = theirs.take().expect("the other ran");
+            if ours.is_ok() && theirs.is_ok() {
+                both.push((path, after));
+            }
+            drop((ours, theirs));
+            let _ = namespace::remove(&ns, path.as_bytes());
+            if !cut {
+                break;
+            }
+        }
+    }
+    reset_for_test();
+    assert_eq!(both, [], "both made it");
+}

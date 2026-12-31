@@ -1850,3 +1850,35 @@ fn whatever_is_written_has_one_answer() {
         }
     }
 }
+
+/// Only the root of a new window's tree is called `/`: its files, and the directories of windows in the
+/// tree of all, have their own names.
+#[test]
+fn only_a_root_is_called_slash() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    let all = client.attach("").unwrap();
+    for (fid, (from, names)) in
+        (500..).zip([(root, &["label"][..]), (all, &["1"][..]), (all, &["1", "label"][..])])
+    {
+        client.walk_as(from, fid, names).unwrap();
+        let name = client.call(&T::Stat { fid }).unwrap();
+        assert_eq!(name, names[names.len() - 1].as_bytes());
+    }
+}
+
+/// A read of nothing is answered at once for the files of the window system's own processes too, and
+/// for those that wait for a press.
+#[test]
+fn a_read_of_nothing_never_waits_beside_the_windows() {
+    let mut client = Client::new();
+    let all = client.attach("").unwrap();
+    let mut fids = vec![FRAME];
+    for name in ["sweep", "pick", "drag", "hidden", "groups"] {
+        fids.push(client.open(all, name, OREAD).unwrap());
+    }
+    for fid in fids {
+        let out = client.send(9, &T::Read { fid, offset: 0, count: 0 });
+        assert_eq!(replies(&out), [(9, R::Read { data: b"" })], "{fid}");
+    }
+}

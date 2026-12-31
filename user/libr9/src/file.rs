@@ -83,26 +83,29 @@ impl File {
     }
 
     /// Write all of `bytes` at once, after buffered output.  A note that the program
-    /// handles does not end this.  That there are none is told to the server of a mounted file too.
+    /// handles does not end this.
     pub fn write(&self, bytes: &[u8]) -> Result<(), Error> {
         output::flush();
-        self.write_at_once(bytes, -1)
+        write_whole(self.0, bytes, -1)
     }
 
     /// Write all of `bytes` at `offset` at once, after buffered output.
     pub fn write_at(&self, bytes: &[u8], offset: i64) -> Result<(), Error> {
         output::flush();
-        self.write_at_once(bytes, offset)
+        write_whole(self.0, bytes, offset)
     }
 
-    fn write_at_once(&self, bytes: &[u8], offset: i64) -> Result<(), Error> {
-        while bytes.is_empty() {
-            match syscall::pwrite(self.0, bytes, offset).ok_or_else(last_error) {
+    /// Tell the server of the file that nothing is written, after buffered output.  Some files take
+    /// that for a message: the `data` of a window of `acme` loses the text at its address.  The
+    /// other calls that write make no request for no bytes, as a text in pieces may have an empty one.
+    pub fn write_nothing(&self) -> Result<(), Error> {
+        output::flush();
+        loop {
+            match syscall::pwrite(self.0, b"", -1).ok_or_else(last_error) {
                 Err(err) if err == ERR_INTERRUPTED && !crate::note::is_overdue() => {}
                 done => return done.map(drop),
             }
         }
-        write_whole(self.0, bytes, offset)
     }
 
     /// Move to `offset`, counted from where [`SEEK_SET`](crate::SEEK_SET) or the

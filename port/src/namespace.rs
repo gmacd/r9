@@ -526,7 +526,6 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 /// is what the device says of it.
 pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
     let is_new = mode & OEXCL != 0;
-    let mode = mode & !OEXCL;
     let missing = match lookup(ns, path, true) {
         Ok(_) if is_new => return Err(dev::ERR_EXISTS),
         Ok(chan) if dev::is_for_device(&chan) => dev::ERR_EXISTS,
