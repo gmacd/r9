@@ -1420,7 +1420,8 @@ fn a_new_version_starts_again() {
     client.attach("").unwrap();
 }
 
-/// What no file here can do is refused, and leaves the fids as they were.
+/// What no file here can do is refused, and leaves the fids as they were.  A wstat that changes
+/// nothing can be done.
 #[test]
 fn what_the_files_cannot_do_is_refused() {
     let mut client = Client::new();
@@ -1433,6 +1434,9 @@ fn what_the_files_cannot_do_is_refused() {
     let wanted = Stat { name: "other", ..Stat::unchanged() };
     let wstat = T::Wstat { fid: root, stat: wanted };
     assert_eq!(client.call(&wstat).unwrap_err(), "permission denied");
+    let nothing = |fid| T::Wstat { fid, stat: Stat::unchanged() };
+    assert_eq!(client.call(&nothing(root)), Ok(vec![]));
+    assert_eq!(client.call(&nothing(90)).unwrap_err(), "unknown fid");
     client.get(root, "label").unwrap();
     for spec in ["", "new"] {
         assert_eq!(client.attach_as(root, spec).unwrap_err(), "fid in use");
@@ -1440,6 +1444,21 @@ fn what_the_files_cannot_do_is_refused() {
     let label = client.open(root, "label", OREAD).unwrap();
     assert_eq!(client.call(&T::Open { fid: label, mode: OREAD }).unwrap_err(), "fid already open");
     client.read(label).unwrap();
+}
+
+/// A read of nothing is answered at once, also where others wait.
+#[test]
+fn a_read_of_nothing_never_waits() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    for name in ["fb", "fbctl", "mouse", "kbd", "cons", "text", "snarf", "label", "wctl"] {
+        let fid = client.open(root, name, OREAD).unwrap();
+        if ["mouse", "kbd"].contains(&name) {
+            client.drain(fid);
+        }
+        let out = client.send(9, &T::Read { fid, offset: 0, count: 0 });
+        assert_eq!(replies(&out), [(9, R::Read { data: b"" })], "{name}");
+    }
 }
 
 /// Only a version may have no tag, and one that isn't known starts nothing.

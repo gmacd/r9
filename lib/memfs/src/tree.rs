@@ -7,7 +7,7 @@ use fileserver::{
     Attributes, By, ERR_GONE, ERR_ISDIR, ERR_NOMEM, FID_COST, Id, Name, Table, reserve_one, shrink,
     trim,
 };
-use ninep::{DMDIR, Qid, Stat};
+use ninep::{DMAPPEND, DMDIR, DMEXCL, DMTMP, Qid, Stat};
 
 use crate::budget::Budget;
 
@@ -29,8 +29,11 @@ pub(crate) const NODE_COST: usize = 512;
 
 const _: () = assert!(4 * (size_of::<(Id, Node)>() + size_of::<Id>()) <= NODE_COST);
 
-/// The mode bits a file can have besides [`DMDIR`].
+/// The permissions of a file.
 const PERMS: u32 = 0o777;
+
+/// The mode bits a file can have besides [`DMDIR`].
+const MODES: u32 = PERMS | DMAPPEND | DMEXCL | DMTMP;
 
 pub(crate) const ERR_NOENT: &str = "file does not exist";
 pub(crate) const ERR_EXISTS: &str = "file already exists";
@@ -290,7 +293,7 @@ impl fileserver::Tree for Tree {
     /// [`DMDIR`].
     fn create(&mut self, dir: Id, name: &str, mode: u32, by: By<'_>) -> Result<Id, &'static str> {
         self.check_new_name(dir, name)?;
-        if mode & !(DMDIR | PERMS) != 0 {
+        if mode & !(DMDIR | MODES) != 0 {
             return Err(ERR_BADMODE);
         }
         reserve_one(self.node_mut(dir)?.files_mut()?)?;
@@ -365,9 +368,14 @@ impl fileserver::Tree for Tree {
     }
 
     /// Write all of `data` to the file `id` at `offset`, with zeros before it
-    /// when that is past the end.  Writing nothing changes nothing.
+    /// when that is past the end, or at the end of one with [`DMAPPEND`], whatever `offset` is.
+    /// Writing nothing changes nothing.
     fn write(&mut self, id: Id, offset: u64, data: &[u8], by: By<'_>) -> Result<(), &'static str> {
-        let start = usize::try_from(offset).map_err(|_| ERR_FILEMAX)?;
+        let node = self.node(id)?;
+        let start = match node.mode & DMAPPEND != 0 {
+            true => node.bytes()?.len(),
+            false => usize::try_from(offset).map_err(|_| ERR_FILEMAX)?,
+        };
         let end = start.checked_add(data.len()).filter(|&end| end <= FILE_MAX);
         let end = end.ok_or(ERR_FILEMAX)?;
         if data.is_empty() {
@@ -397,9 +405,8 @@ impl fileserver::Tree for Tree {
         self.stat_of(id)?.encode(buf)
     }
 
-    /// Make the changes `wanted` has over [`Stat::unchanged`]: the name, the
-    /// permissions, the time of the last
-    /// write, and the length of a file.  Any other is refused, and then nothing changes.  A file that has been removed has no name to change.
+    /// Make the changes `wanted` has over [`Stat::unchanged`]: the name, the mode but for
+    /// [`DMDIR`], the time of the last write, and the length of a file.  Any other is refused, and then nothing changes.  A file that has been removed has no name to change.
     fn wstat(&mut self, id: Id, wanted: &Stat<'_>, by: By<'_>) -> Result<(), &'static str> {
         const KEEP: Stat<'static> = Stat::unchanged();
         let node = self.node(id)?;
@@ -408,7 +415,7 @@ impl fileserver::Tree for Tree {
         if *wanted != allowed {
             return Err(ERR_FIXED);
         }
-        if wanted.mode != KEEP.mode && (wanted.mode ^ node.mode) & !PERMS != 0 {
+        if wanted.mode != KEEP.mode && (wanted.mode ^ node.mode) & !MODES != 0 {
             return Err(ERR_BADMODE);
         }
         let had = node.name.len();

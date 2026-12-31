@@ -28,6 +28,8 @@ pub fn check(own: u64) {
     check_remove();
     check_large_file();
     check_replace();
+    check_new_file();
+    check_exclusive();
     check_replace_bound();
     check_cat();
     check_exec();
@@ -137,6 +139,36 @@ fn check_replace() {
     }
     expect(libr9::path_remove("/tmp/dir").is_ok(), "a directory was replaced");
     expect(libr9::remove(path), "the remove of a replaced file failed");
+}
+
+/// A file that is made for exclusive use, or with `OEXCL`, is one program's.
+fn check_exclusive() {
+    let path = "/tmp/lock";
+    let make = || File::create(path, libr9::OWRITE | libr9::OEXCL, 0o600);
+    let first = make().unwrap_or_else(|err| libr9::fail(path, err));
+    expect(first.write(b"mine").is_ok(), "the write of a lock failed");
+    expect(make().is_err_and(|err| err == *"file already exists"), "a lock was made twice");
+    expect(read_file(path) == b"mine", "a refused create emptied the file");
+    expect(libr9::remove(path) && make().is_ok(), "a lock was not made again");
+    expect(libr9::remove(path), "the remove of a lock failed");
+}
+
+/// What is saved has the mark for temporary files until it has its name, and the mode of the old
+/// file then.
+fn check_new_file() {
+    let path = "/tmp/marked";
+    write_file(path, b"old");
+    let mode = |path: &str| libr9::path_stat(path).map_or(0, |stat| stat.mode);
+    let is_set = libr9::path_wstat(path, &Stat { mode: 0o640, ..Stat::unchanged() }).is_ok();
+    expect(is_set, "the mode was not set");
+    let new = libr9::NewFile::beside(path).unwrap_or_else(|err| libr9::fail(path, err));
+    expect(new.write(b"new").is_ok(), "the write of a new file failed");
+    let made = new.file().stat().map_or(0, |stat| stat.mode);
+    expect(made == libr9::DMTMP | 0o640, "a new file has not the mark");
+    expect(mode(path) == 0o640 && read_file(path) == b"old", "the old file is not whole");
+    expect(new.finish().is_ok() && read_file(path) == b"new", "the new file has not the name");
+    expect(mode(path) == 0o640, "the mode was not kept");
+    expect(libr9::remove(path), "the remove of a saved file failed");
 }
 
 /// Where a file is bound to another, or a directory to another, a file takes no other's place, and

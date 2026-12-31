@@ -391,6 +391,24 @@ fn data_is_read_and_written_at_the_address() {
     assert_eq!(client.cat(&format!("{dir}/addr")).unwrap(), format!("{:>11} {:>11} ", 2, 2));
 }
 
+/// A write of nothing to the data takes away the text at the address, and one to the body or the tag
+/// changes nothing.
+#[test]
+fn a_write_of_nothing_deletes_at_the_address() {
+    for name in ["data", "xdata"] {
+        let (mut client, id) = Client::with_file("one two three\n");
+        client.echo("/two /", &format!("{}/addr", id.0)).unwrap();
+        for other in ["body", "tag"] {
+            let fid = client.open(&format!("{}/{other}", id.0), OWRITE).unwrap();
+            client.write(fid, "").unwrap();
+        }
+        assert_eq!(client.user.body(id), "one two three\n");
+        let fid = client.open(&format!("{}/{name}", id.0), OWRITE).unwrap();
+        client.write(fid, "").unwrap();
+        assert_eq!(client.user.body(id), "one three\n", "{name}");
+    }
+}
+
 /// The address moves with its text, and with a second window when the first is closed.
 #[test]
 fn the_address_stays_at_its_text() {
@@ -731,7 +749,8 @@ fn both_windows_of_a_text_have_its_events() {
     assert_eq!(client.ask_as(700, &request), []);
 }
 
-/// What no file here can do is refused, and leaves the fids as they were.
+/// What no file here can do is refused, and leaves the fids as they were.  A wstat that changes
+/// nothing can be done.
 #[test]
 fn what_the_files_cannot_do_is_refused() {
     let (mut client, _) = Client::with_file("");
@@ -745,6 +764,9 @@ fn what_the_files_cannot_do_is_refused() {
     refused(&mut client, &create, "permission denied");
     let wanted = Stat { name: "other", ..Stat::unchanged() };
     refused(&mut client, &T::Wstat { fid: 0, stat: wanted }, "permission denied");
+    let nothing = |fid| T::Wstat { fid, stat: Stat::unchanged() };
+    assert_eq!(client.ask(&nothing(0)), Reply::Done);
+    refused(&mut client, &nothing(90), "unknown fid");
     let index = client.open("index", OREAD).unwrap();
     refused(&mut client, &T::Open { fid: index, mode: OREAD }, "fid already open");
     fn walk<'a>(fid: u32, newfid: u32, names: &[&'a str]) -> T<'a> {

@@ -366,6 +366,10 @@ pub const OCEXEC: u64 = 32;
 /// device whose files cannot be removed refuses it.
 pub const ORCLOSE: u64 = 64;
 
+/// The `create` flag that has the call fail when the file is there, and not open it.  Of several
+/// programs that make one file with it only one succeeds.
+pub const OEXCL: u64 = 0x1000;
+
 /// The `seek` position that measures from the start of the file.
 pub const SEEK_SET: u64 = 0;
 

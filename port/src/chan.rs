@@ -414,6 +414,11 @@ impl Chan {
         })
     }
 
+    /// Whether this is a file, and no directory, that a mounted server has.
+    pub(crate) fn is_served(&self) -> bool {
+        self.dev() == crate::dev::MOUNT && !self.qid().is_dir()
+    }
+
     /// The lock the reads at the Chan's own offset take turns on.
     #[cfg(test)]
     pub(crate) fn turns(&self) -> &QLock<()> {

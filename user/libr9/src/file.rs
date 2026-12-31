@@ -83,15 +83,25 @@ impl File {
     }
 
     /// Write all of `bytes` at once, after buffered output.  A note that the program
-    /// handles does not end this.
+    /// handles does not end this.  That there are none is told to the server of a mounted file too.
     pub fn write(&self, bytes: &[u8]) -> Result<(), Error> {
         output::flush();
-        write_whole(self.0, bytes, -1)
+        self.write_at_once(bytes, -1)
     }
 
     /// Write all of `bytes` at `offset` at once, after buffered output.
     pub fn write_at(&self, bytes: &[u8], offset: i64) -> Result<(), Error> {
         output::flush();
+        self.write_at_once(bytes, offset)
+    }
+
+    fn write_at_once(&self, bytes: &[u8], offset: i64) -> Result<(), Error> {
+        while bytes.is_empty() {
+            match syscall::pwrite(self.0, bytes, offset).ok_or_else(last_error) {
+                Err(err) if err == ERR_INTERRUPTED && !crate::note::is_overdue() => {}
+                done => return done.map(drop),
+            }
+        }
         write_whole(self.0, bytes, offset)
     }
 

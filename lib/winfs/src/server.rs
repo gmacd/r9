@@ -352,8 +352,8 @@ impl<M: Memory> Server<M> {
         });
     }
 
-    /// The reply to `request`, or none when it waits.  What a read gives is put in `data`,
-    /// and replies to others that waited go to `out`.
+    /// The reply to `request`, or none when it waits.  A read of nothing never does, and changes
+    /// nothing.  What a read gives is put in `data`, and replies to others that waited go to `out`.
     fn answer<'a>(
         &mut self,
         tag: u16,
@@ -371,10 +371,15 @@ impl<M: Memory> Server<M> {
             T::Flush { oldtag } => self.flush(oldtag, out),
             T::Walk { fid, newfid, ref names } => self.walk(fid, newfid, names.as_slice())?,
             T::Open { fid, mode } => self.open(fid, mode)?,
+            T::Wstat { fid, stat } if stat == Stat::unchanged() => {
+                self.fid(fid)?;
+                R::Wstat
+            }
             T::Create { .. } | T::Wstat { .. } => return Err(ERR_PERM),
             T::Read { fid, offset, count } => {
                 let count = count.min(max_data(self.msize as u32)) as usize;
                 match self.open_fid(fid, OWRITE)?.node {
+                    _ if count == 0 => return Ok(Some(R::Read { data })),
                     Node::Link(Link::Frame) if self.pace.is_some() => return Err(ERR_INUSE),
                     Node::Link(Link::Frame) => {
                         self.pace = Some(tag);

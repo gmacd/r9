@@ -638,6 +638,39 @@ fn seek_end(fd: u64, offset: i64) -> u64 {
     dispatch(SEEK, [fd, offset as u64, SEEK_END, 0, 0, 0], 0)
 }
 
+/// A read and a write of nothing of a mounted file are asked of the server, whose error is the
+/// call's, wherever the buffer is.  Those of a directory are not, nor those of a kernel's file.
+#[test]
+fn an_empty_transfer_is_the_servers() {
+    in_a_process(|page, conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let file = path_call(page, OPEN, b"/bin/f300", [ORDWR, 0]);
+        let dir = path_call(page, OPEN, b"/bin", [OREAD, 0]);
+        let own = path_call(page, CREATE, b"/env/x", [ORDWR, 0o600]);
+        let empty = |call, fd| {
+            let before = count_sent(conn);
+            let result = dispatch(call, [fd, 0, 0, u64::MAX, 0, 0], 0);
+            (result, count_sent(conn) - before)
+        };
+        for (call, kind) in [(PREAD, 116), (PWRITE, 118)] {
+            assert_eq!(empty(call, own), (0, 0));
+            assert_eq!(empty(call, file), (0, 1));
+            assert_eq!(sent_after(conn, count_sent(conn) - 1)[0][4], kind);
+        }
+        assert_eq!(empty(PREAD, dir), (0, 0));
+        server(conn, |server| {
+            server.script = Some(std::boxed::Box::new(|tag, request| {
+                let is_moved = matches!(request, T::Read { .. } | T::Write { .. });
+                is_moved.then(|| encoded(tag, &R::Error { name: "not nothing" }))
+            }));
+        });
+        for call in [PREAD, PWRITE] {
+            failed_with(empty(call, file).0, "not nothing");
+        }
+        assert_eq!(dispatch(SEEK, [file, 0, SEEK_CUR, 0, 0, 0], 0), 0);
+    });
+}
+
 /// A seek from the end asks the server how long the file is, each time, and one that
 /// fails, for the server or for where it goes, leaves the offset.  A directory's
 /// server is not asked.

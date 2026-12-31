@@ -15,7 +15,7 @@ use std::vec::Vec;
 
 use fileserver::*;
 use ninep::msg::{NOFID, NOTAG, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, R, T, VERSION};
-use ninep::{DMAPPEND, DMDIR, Stat};
+use ninep::{DMDIR, Stat};
 
 use super::serve;
 use crate::budget::*;
@@ -90,7 +90,7 @@ fn a_create_refuses_bad_names_and_modes_and_makes_nothing() {
         client.refused(create(name, 0o644, OREAD), ERR_BADNAME);
     }
     client.refused(create("f", 0o644, OREAD), ERR_EXISTS);
-    client.refused(create("g", DMAPPEND | 0o644, OREAD), ERR_BADMODE);
+    client.refused(create("g", 0x0100_0000 | 0o644, OREAD), ERR_BADMODE);
     client.refused(create("g", 0o644, 0x80), ERR_OPENMODE);
     client.refused(create("g", DMDIR | 0o755, OWRITE), ERR_ISDIR);
     assert_eq!(client.server.usage(), (2, 2, ROOT_COST + NODE_COST + 1 + 2 * FID_COST));
