@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 acme = { path = "../../lib/acme" }
+argon2 = { version = "=0.6.0", default-features = false }
 fileserver = { path = "../../lib/fileserver" }
 input = { path = "../../lib/input" }
 libr9 = { path = "../libr9" }

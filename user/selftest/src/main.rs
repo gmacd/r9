@@ -61,6 +61,7 @@ mod inspect;
 mod interrupt;
 mod menus;
 mod notes;
+mod passwords;
 mod ramfs;
 mod saves;
 mod scripts;
@@ -433,6 +434,7 @@ fn check_all() {
     interrupt::check();
     notes::check(own);
     commands::check();
+    passwords::check();
     diskfs::check();
     shell::check();
     scripts::check();
