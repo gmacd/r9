@@ -68,6 +68,16 @@ pub fn end() {
     wait_for_servers(&[]);
 }
 
+/// Mount a new `ramfs` on `/tmp`, with its root open to all as [`check_owner`] leaves it,
+/// for a slice of the checks that one boot runs apart.  The pid of the process that runs
+/// the checks is the baseline, so that [`end`] waits for this part's server alone.
+pub fn mount() {
+    watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
+    run("/boot/bin/ramfs", &["/tmp"], "");
+    let changes = libr9::Stat { mode: libr9::DMDIR | 0o777, ..libr9::Stat::unchanged() };
+    libr9::path_wstat("/tmp", &changes).unwrap_or_else(|err| libr9::fail("/tmp", err));
+}
+
 /// The byte at `at` of a file made from `seed`.
 fn pattern(at: usize, seed: usize) -> u8 {
     ((at + seed) % 251) as u8

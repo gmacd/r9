@@ -17,7 +17,7 @@ nowarn cargo xtask clippy --arch x86-64
 nowarn cargo xtask clippy --arch riscv64
 nowarn cargo xtask test
 # One after another: side by side three of ten rounds failed on a busy host.
-machines=$(ls spike/boot-expect | sed -n 's/\.txt$//p' | sed 's/^virt-selftest$/virt/; /^virt-typed$/d')
+machines=$(ls spike/boot-expect | sed -n 's/\.txt$//p')
 [ -n "$machines" ]
 for m in $machines; do
     run spike/boot-check.sh "$m"

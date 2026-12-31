@@ -1,0 +1,83 @@
+!!the keyboard isn't quiet
+!!doesn't refuse a descriptor
+!!configuration is odd
+main9: started
+gic: self-test ok
+timer: self-test ok
+usb: xhci 1.00 on pci, 64 slots, 8 ports
+cpu 1: up
+cpu 2: up
+cpu 3: up
+cpus: self-test ok, 4 run
+r9 from the Internet
+console: ready
+sched: self-test ok
+sleep: self-test ok
+qlock: self-test ok
+preempt: self-test ok
+addrspace: self-test ok
+fork: self-test ok
+text: self-test ok
+neighbours: self-test ok
+user: self-test ok
+call: self-test ok
+memory: self-test ok
+crowd: self-test ok, 4 cpus ran processes
+speed: 4 processes compute for
+usb: 10000 commands ok, each by an interrupt
+init: starting rc
+hello from bind
+unmount:  /bin: bad path
+usage: bind [-abc] new old
+usage: bind [-abc] new old
+usage: bind [-abc] new old
+usage: bind [-abc] new old
+usage: unmount [new] old
+usage: unmount [new] old
+usage: unmount [new] old
+unmount: /bin: not mounted
+usage: mount [-a|-b] [-c] servefile old [spec]
+usage: mount [-a|-b] [-c] servefile old [spec]
+usage: mount [-a|-b] [-c] servefile old [spec]
+mount: /dev/null /tmp: cannot mount that file
+0c.03.30 1b36/000d
+input: ok
+disk: none
+, a keyboard
+usb: ok
+fbtext: ok
+fbflip: 30 frames
+flip: ok
+attached screen: ok
+windows: ok
+screentest: drew 1024x768
+statuses: ok
+cons: pid ok
+cons: time ok
+cons: claim ok
+selftest: echoes each line until ^D
+ping
+echo: ping
+wrong\0010 \0010\0010 \0010\0010 \0010\0010 \0010\0010 \0010pg\0010 \0010ing
+cons: line ok
+cons: end of file ok
+cons: type ^C, ^U, ^D, s, h, backspace and return in raw mode
+!sh
+cons: type xy, backspace and return
+xy\0010 \0010
+cons: type vw, backspace and return
+vw\0010 \0010
+cons: raw mode ok
+typed
+cons: type half and return
+half
+cons: type the digits and return in raw mode
+^C
+input: typing ok
+cons: type gone and ^C
+gone^C
+cons: interrupt ok
+selftest: ok
+!init: rc ended
+init: exited: init: halt
+init: all memory was given back

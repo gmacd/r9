@@ -35,6 +35,10 @@
 //!
 //! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
 //! the root of a disk that is mounted.
+//!
+//! The checks are long, and one boot need not take them all: `selftest core`, `selftest
+//! diskfs`, `selftest modules`, `selftest texts` and `selftest tail` each run one slice of
+//! them, in the order [`check_all`] gives, so that no one boot is longer than the limit.
 
 #![no_std]
 #![no_main]
@@ -311,6 +315,14 @@ const ECHO_PREFIX: &[u8] = b"echo: ";
 /// What the child that runs the checks exits with when all is well.
 const ALL_WELL: &str = "well";
 
+/// The names of the slices of the checks that one boot can run, so that no one boot takes
+/// more than the time limit: each is a run of the checks in [`check_all`]'s order.
+const CORE: &str = "core";
+const DISKFS: &str = "diskfs";
+const MODULES: &str = "modules";
+const TEXTS: &str = "texts";
+const TAIL: &str = "tail";
+
 /// How often, and how long after one another in milliseconds, a look is taken for what the
 /// checks left behind.
 const LEFT_TRIES: usize = 500;
@@ -350,7 +362,17 @@ extern "C" fn main() {
         }
         _ => {}
     }
-    if let Some(dir) = libr9::flags().operands().next() {
+    let part = match libr9::args().nth(1) {
+        Some(CORE) => Some(CORE),
+        Some(DISKFS) => Some(DISKFS),
+        Some(MODULES) => Some(MODULES),
+        Some(TEXTS) => Some(TEXTS),
+        Some(TAIL) => Some(TAIL),
+        _ => None,
+    };
+    if part.is_none()
+        && let Some(dir) = libr9::flags().operands().next()
+    {
         commands::check_in(dir);
         libr9::println!("selftest: commands ok in {dir}");
         return;
@@ -364,7 +386,37 @@ extern "C" fn main() {
                 let _ = libr9::close(fd);
             }
             libr9::path_chdir("/").unwrap_or_else(|err| libr9::fail("/", err));
-            check_all()
+            // The whole run and every slice of it goes on from any note except an interrupt,
+            // as [`notes::go_on`] says, so that a note on the way of a check, such as a write
+            // on a pipe that has closed, does not end the check or a child of it.
+            notes::go_on();
+            match part {
+                Some(CORE) => {
+                    check_core();
+                    ramfs::end();
+                }
+                Some(DISKFS) => {
+                    ramfs::mount();
+                    check_diskfs();
+                    ramfs::end();
+                }
+                Some(MODULES) => {
+                    ramfs::mount();
+                    check_modules();
+                    ramfs::end();
+                }
+                Some(TEXTS) => {
+                    ramfs::mount();
+                    check_texts();
+                    ramfs::end();
+                }
+                Some(TAIL) => {
+                    ramfs::mount();
+                    check_tail()
+                }
+                _ => check_all(),
+            }
+            libr9::exits(ALL_WELL)
         }
         Ok(libr9::Forked::Parent(_)) => {}
         Err(err) => libr9::fail("fork", err),
@@ -412,14 +464,19 @@ fn left_behind(posts: &[String]) -> Option<String> {
     find()
 }
 
-/// Run every check, the last of them the fork test.  Each child of the fork test goes on
-/// from the call that made it, so the call site is the child's role: the first
-/// fork's child exits `one`, the second's `two`, the third's runs the
-/// third child, the fourth's the fourth; the maker goes on to the next
-/// fork and, having made all four, collects them.
+/// Run every check, the parts in their order, the last of them the fork test.
 fn check_all() {
+    check_core();
+    check_diskfs();
+    check_modules();
+    check_texts();
+    check_tail();
+}
+
+/// The checks of the kernel's own calls and of the commands: files, descriptors, the
+/// heap, time, preemption, processes, the ramfs, interrupts, notes, and the commands.
+fn check_core() {
     libr9::println!("selftest: hello");
-    notes::go_on();
     check_files();
     check_brk();
     check_heap();
@@ -440,7 +497,16 @@ fn check_all() {
     notes::check(own);
     commands::check();
     passwords::check();
+}
+
+/// The check of `diskfs`.
+fn check_diskfs() {
     diskfs::check();
+}
+
+/// The checks of what a shell and the kernel's modules need: `rc`, scripts, segments,
+/// crashes, stacks, forks, threads, users, saves, and the plumber.
+fn check_modules() {
     shell::check();
     scripts::check();
     segments::check();
@@ -451,6 +517,11 @@ fn check_all() {
     users::check();
     saves::check(false);
     plumbing::check();
+}
+
+/// The checks of texts, of inspecting a process, and of stopping, breaking, stepping,
+/// tracing, a broken process and the vectors.
+fn check_texts() {
     texts::check();
     inspect::check();
     stops::check();
@@ -459,6 +530,14 @@ fn check_all() {
     traces::check();
     broken::check();
     vectors::check();
+}
+
+/// The checks of the name space, of the devices and of the screen, the last of them the
+/// fork test.  Each child of the fork test goes on from the call that made it, so the
+/// call site is the child's role: the first fork's child exits `one`, the second's `two`,
+/// the third's runs the third child, the fourth's the fourth; the maker goes on to the
+/// next fork and, having made all four, collects them.
+fn check_tail() -> ! {
     check_namespace();
     check_watchdog();
     check_pci();

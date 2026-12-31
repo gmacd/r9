@@ -179,6 +179,9 @@ fn check_none() {
     expect(is_ready, "nothing to hide");
     write_file("/tmp/owners", b"");
     expect(libr9::path_chdir("/boot/rc").is_ok(), "no /boot/rc");
+    // The check runs in a fresh boot name space, whose /bin is empty until init or none binds the
+    // boot programs there; the rc below looks for cat, echo, test and pwd on its path, . and /bin.
+    expect(libr9::path_bind("/boot/bin", "/bin", libr9::MREPL).is_ok(), "no /bin for rc");
     let script = "echo `{cat /dev/user} $user $home $path $service; cat
         for(i in /env/secret /fd/40 /mnt/motd /tmp/owners) if(test -e $i) echo $i
         echo made >/tmp/f; cat /tmp/f; test -w /dev/time || echo no; pwd";

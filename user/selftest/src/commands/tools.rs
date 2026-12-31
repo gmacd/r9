@@ -151,6 +151,7 @@ fn check_cmp() {
     cmp(&["a", "none"]).expect_error("", "cmp: none: file does not exist\n", "open");
     cmp(&["-s", "a", "none"]).expect_error("", "", "open");
     misused("cmp", "[-lLs] file1 file2 [offset1 [offset2]]", &[&[], &["a"], &["a", "b", "x"]]);
+    leave("/tmp/cmp");
     libr9::println!("cmp: ok");
 }
 
