@@ -104,7 +104,7 @@
 - A real block device or card, a mounted one, and QEMU itself holding an image.
 - The time that the reads in r9 take.
 
-My worktree is removed; it held no tracked changes, and nothing that I started still runs. My cases are in `/home/dev/code/r9/m20-t9/target/scratch/review/`: `tests/t.rs`, `src/lib.rs`, `out.txt` and `strace.txt`. `out.txt` is without the last case, `closed_and_forged`, which I added later. The paths in `Cargo.toml` point at the removed worktree. I had read the commit's code before I wrote the cases, but not `tests/handover.rs`.
+My worktree is removed; it held no tracked changes, and nothing that I started still runs. My cases are in `m20-t9/target/scratch/review/`: `tests/t.rs`, `src/lib.rs`, `out.txt` and `strace.txt`. `out.txt` is without the last case, `closed_and_forged`, which I added later. The paths in `Cargo.toml` point at the removed worktree. I had read the commit's code before I wrote the cases, but not `tests/handover.rs`.
 
 ## What was done (by the author)
 

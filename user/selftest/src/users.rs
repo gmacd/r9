@@ -4,7 +4,7 @@
 use alloc::format;
 use alloc::string::String;
 
-use libr9::{Error, File, Forked, ORDWR, OREAD, OWRITE, RFENVG, RFFDG, RFNAMEG, RFPROC};
+use libr9::{Error, File, Forked, ORDWR, OREAD, OWRITE, RFENVG, RFFDG, RFNAMEG, RFPROC, Stat};
 
 use super::harness::{capture, expect, write_file};
 use super::windows::wait_quietly;
@@ -169,7 +169,7 @@ fn check_processes(user: &File) {
 }
 
 /// `none` runs a command as `none`, with its input and output and nothing else that its caller has: no
-/// variable, no open file and no mount.  It can write its `/tmp`, which isn't the caller's.
+/// variable, open file or mount of those here.  It can write its `/tmp`, which isn't the caller's.
 fn check_none() {
     const KEPT: u64 = 40;
     let own = File::open("/boot/lib/motd", OREAD).and_then(|file| file.dup_to(KEPT));
@@ -200,6 +200,59 @@ fn check_none() {
     capture("/boot/bin/none", &args, b"").expect_error("/boot/lib\n", &both, "");
     let ran = capture("/boot/bin/none", &["-n", "/tmp/no", "/boot/bin/echo", "a"], b"");
     ran.expect_error("", "none: /tmp/no: file does not exist\n", "file does not exist");
+
+    in_child(OWN, || {
+        let given =
+            File::open("/tmp/owners", OREAD).unwrap_or_else(|err| libr9::fail("given", err));
+        write_file("/dev/user", b"none");
+        let change = Stat { mode: 0o666, ..Stat::unchanged() };
+        let is_refused = !libr9::fwstat(given.fd(), &change);
+        expect(is_refused && libr9::last_error() == ERR_PERM, "none changed a file it was given");
+    });
+    in_child(OWN, || {
+        write_file("/dev/user", b"ann");
+        capture("/boot/bin/ramfs", &["/tmp"], b"").expect_ok("");
+        check_own_change();
+    });
+    check_own_change();
+    let ended = interrupt(&["sleep", "4321"], "/bin/sleep 4321");
+    expect(ended == "interrupted", "an interrupt doesn't end what none runs");
+}
+
+/// Whoever opened a file on a mount of their own changes its mode and its length by the descriptor, and
+/// so does a child that got it.
+fn check_own_change() {
+    let path = "/tmp/changed";
+    write_file(path, b"longer");
+    let file = File::open(path, OREAD).unwrap_or_else(|err| libr9::fail(path, err));
+    let change = |mode, length| {
+        let change = Stat { mode, length, ..Stat::unchanged() };
+        file.wstat(&change).unwrap_or_else(|err| libr9::fail("a change by a descriptor", err));
+        let stat = libr9::path_stat(path).unwrap_or_else(|err| libr9::fail(path, err));
+        let is_so = (stat.mode & 0o777, stat.length) == (mode, length);
+        expect(is_so, "a change by a descriptor isn't there");
+    };
+    change(0o600, 4);
+    in_child(0, || change(0o640, 2));
+}
+
+/// Have `none` run `args`, send an interrupt to its own note group once a process has the arguments
+/// `command`, and return the status that it ends with when that process has gone.
+fn interrupt(args: &[&str], command: &str) -> String {
+    let child = libr9::fork(RFPROC | RFFDG | libr9::RFNOTEG);
+    let Forked::Parent(pid) = child.unwrap_or_else(|err| libr9::fail("none", err)) else {
+        libr9::exec("/boot/bin/none", args);
+        libr9::exits("not run")
+    };
+    let runs = || {
+        let all = libr9::processes().unwrap_or_default();
+        all.iter().any(|one| read(&format!("/proc/{}/args", one.pid)).trim_end() == command)
+    };
+    expect(wait_quietly(runs), "none doesn't run its command");
+    write_file(&format!("/proc/{pid}/notepg"), b"interrupt");
+    let ended = libr9::wait().unwrap_or_else(|err| libr9::fail("none", err));
+    expect(ended.pid == pid && !runs(), "none ended before its command");
+    ended.status.as_str().into()
 }
 
 /// Post a pipe for this user and one for everybody, and make a segment.

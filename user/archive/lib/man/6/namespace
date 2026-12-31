@@ -19,8 +19,8 @@ the files of the kernel in
 and nothing else.
 .PP
 Each line is a command.
-Empty lines and those that start with
-.L #
+Empty lines, and those whose first character but for blanks is
+.LR # ,
 do nothing.
 .TP
 .BI "bind \fR[\fP-abc\fR]\fP " "new old"

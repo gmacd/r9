@@ -24,12 +24,13 @@ who owns nothing and can read only what everybody can.
 Without a command it runs
 .LR "rc -i" .
 .PP
-The command gets nothing of its caller's but the descriptors 0 to 2, the current directory if that
-is there for
+The command gets nothing of its caller's but the descriptors 0 to 2, and the current directory if
+that is there for
 .B none
-too, and the note group, so that
-.L ^C
-ends it.
+too.
+Interrupts from the console are passed on to it, and
+.I none
+ends with its status.
 Its environment has only
 .LR user ,
 .LR home ,
@@ -61,14 +62,25 @@ Without this they are passed over.
 .IR ramfs (4),
 .IR namespace (6)
 .SH BUGS
-The command can read what is typed at its console for as long as it runs, also when it goes on in the
-background.
+For as long as the command or something that it started runs, it can read what is typed at its console,
+keep the console raw, and take
+.L ^C
+for itself.
+What it started in a note group of its own isn't ended by
+.LR ^C .
+For what isn't trusted at all there is a window.
 .PP
 In a window
 .B /dev/cons
 is the console of the machine, as the window's files are its owner's.
 Descriptors 0 to 2 are the window.
 .PP
-Programs that
-.I none
-runs in one shell can look at each other.
+The arguments of all programs can be read by everybody in
+.BR /proc ,
+and
+.B none
+can use up memory and processes, but for those that are kept for the host's owner.
+.PP
+.L ^C
+reaches the command only if the host's owner runs
+.IR none .

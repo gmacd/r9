@@ -71,13 +71,12 @@ fn a_damaged_line_lets_nobody_in() {
         with(":8:1:1:", ":65537:1:1:"),
         with(":8:1:1:", ":4294967295:4294967295:1:"),
         with(":0707", ":07g7"),
-        with(":0707", ":é7"),
-        with("\n", ""),
+        with(":0707", ":é07"),
     ]
     .iter()
-    .filter(|bad| *bad != line)
     .chain([&(String::from(line) + ":"), &(String::from(line) + "0"), &(keys.clone() + &keys)])
     {
+        assert_ne!(bad, line);
         assert_eq!(check(bad, "ann", b"correct horse"), Ok(false), "{bad}");
     }
 }
@@ -96,8 +95,16 @@ fn a_bad_password_or_name_is_refused() {
         assert_eq!(set("", name, password, SALT, CHEAP), Err(error));
     }
     assert!(set("", "ann", &[b'x'; LEN_MAX], SALT, CHEAP).is_ok());
-    let none = Cost { kilobytes: 0, ..CHEAP };
-    assert_eq!(set("", "ann", b"long enough", SALT, none), Err(ERR_COST));
+    for cost in [
+        Cost { kilobytes: 7, ..CHEAP },
+        Cost { kilobytes: 64 * 1024 + 1, ..CHEAP },
+        Cost { passes: 0, ..CHEAP },
+        Cost { passes: 17, ..CHEAP },
+        Cost { lanes: 0, ..CHEAP },
+        Cost { lanes: 5, kilobytes: 64, ..CHEAP },
+    ] {
+        assert_eq!(set("", "ann", b"long enough", SALT, cost), Err(ERR_COST), "{cost:?}");
+    }
 }
 
 /// The usual cost can be read back, and each thing that goes into a salt changes it.

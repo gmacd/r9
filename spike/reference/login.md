@@ -32,6 +32,7 @@ A line is a command with arguments, with blanks and tabs between them. Empty lin
 **r9**
 - `bind`, `mount`, `unmount`, `cd`, `clear` and `.` are there. `-C`, `import` and `chdev` aren't: there is no cache, no network and no such device. A line that isn't known is an error that is said, with the file and the number of the line: it is a mistake, and no missing server.
 - A line that fails is passed over, and `-d` says why. But what `none` and `login` are for must not hang on a line that failed: see below.
+- Words are apart by blanks and tabs only.
 - `.` goes at most four files deep.
 - A server is only used if `open_post` trusts it.
 
@@ -42,12 +43,13 @@ A line is a command with arguments, with blanks and tabs between them. Empty lin
 **r9**
 - The environment is empty but for `user`, `home`, `path` and `service`: the owner's variables can have what isn't for others. Plan 9 keeps them.
 - All descriptors but 0 to 2 are closed. Those can be files of the owner's, as whoever types the command chose them.
-- The process stays in its note group. In one of its own a `^C` wouldn't reach it, and if it took the console for that group, a script that runs `none` couldn't be interrupted after it, as only a shell's prompt takes the console back. The price: programs that `none` runs in one shell are in one group and can look at each other. A note still goes to processes of the sender's user only.
+- The kernel gives the command a note group of its own when it becomes `none`, so that two programs of `none` can't look at each other. `none` itself waits as its caller, in the caller's group, passes interrupts and hangups on, and ends with the command's status. The kernel lets only the host's owner do that. For other users who run `none` this is open until they can log in (T10).
+- A program can still write `notegroup` to `consctl` and so take `^C` from a script that ran it, until the next prompt of the shell.
 - `/tmp` is a `ramfs` that the command starts as `none`, and the home.
-- The file is `/boot/lib/namespace` by that path, as `/lib` can be bound to anything.
+- The file is `/boot/lib/namespace` by that path, as `/lib` is a union. The caller can have bound something over `/boot` too. That gives only another name space and not the owner's rights, as the lines are done as `none`. A name of the root device by `#` would avoid it, but r9 has none. `ramfs` is looked up in the new name space, where nothing is bound over `/boot`.
 - The command keeps the console, and with it can read what is typed there: the page says so.
-- The order: open the file; new descriptors and environment; an empty name space; close the rest; become `none`; do the lines, so that each mount is `none`'s; run the command.
-- If any step up to `none` fails, or the process can still see a mount of the owner's, nothing is run.
+- The order: open the file; a child; new descriptors and environment; an empty name space; close the rest; become `none`; do the lines, so that each mount is `none`'s; run the command.
+- If any step up to `none` fails, or the start of `ramfs`, nothing is run.
 
 ## login
 
@@ -56,7 +58,7 @@ A line is a command with arguments, with blanks and tabs between them. Empty lin
 **r9**
 - The password is checked against `/adm/keys` by the program itself, which must run as the host's owner. Others get an error at once, before they are asked.
 - It asks for the name if none is given.
-- An unknown name, and one without a password, cost as much time as a wrong password and give the same answer. Then it waits two seconds and asks again. `^C` and Delete begin again.
+- An unknown name, and one without a password, cost as much time as a wrong password of the usual cost and give the same answer. Then it waits two seconds and asks again. `^C` and Delete begin again.
 - The password is wiped, and is never in an argument, a variable or a message.
 - `none`, `adm` and names that aren't in `/adm/users` can't log in.
 - After that all is as for `none`, with the name in its place, the descriptors 0 to 2 opened anew from `/dev/cons`, and `rc -l` in the home.

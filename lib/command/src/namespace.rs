@@ -37,6 +37,9 @@ pub enum Step {
     Read(String),
 }
 
+/// What is between words, and at the end of a line that was made elsewhere.
+const BLANKS: [char; 3] = [' ', '\t', '\r'];
+
 const ERR_QUOTE: &str = "a quote has no end";
 const ERR_COMMAND: &str = "unknown command";
 const ERR_FLAG: &str = "unknown flag";
@@ -49,7 +52,7 @@ pub fn parse(
     line: &str,
     value: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Step>, &'static str> {
-    if line.trim_start().starts_with('#') {
+    if line.trim_start_matches(BLANKS).starts_with('#') {
         return Ok(None);
     }
     let mut words = words(line, value)?.into_iter().peekable();
@@ -57,6 +60,9 @@ pub fn parse(
     let mut how = How::default();
     if ["bind", "mount"].contains(&&command[..]) {
         while let Some(flags) = words.next_if(|word| word.len() > 1 && word.starts_with('-')) {
+            if flags == "--" {
+                break;
+            }
             for flag in flags.chars().skip(1) {
                 match flag {
                     'a' => how.is_after = true,
@@ -90,10 +96,10 @@ pub fn parse(
 /// The words of `line`, with the values of variables, which are never split, and without quotes.
 fn words(line: &str, value: impl Fn(&str) -> Option<String>) -> Result<Vec<String>, &'static str> {
     let mut words = Vec::new();
-    let mut rest = line.trim_start();
+    let mut rest = line.trim_start_matches(BLANKS);
     while !rest.is_empty() {
         let mut word = String::new();
-        while let Some(first) = rest.chars().next().filter(|c| !c.is_whitespace()) {
+        while let Some(first) = rest.chars().next().filter(|c| !BLANKS.contains(c)) {
             rest = &rest[first.len_utf8()..];
             match first {
                 '\'' => loop {
@@ -105,7 +111,7 @@ fn words(line: &str, value: impl Fn(&str) -> Option<String>) -> Result<Vec<Strin
                     rest = after;
                 },
                 '$' => {
-                    let is_end = |c: char| c.is_whitespace() || "/.!'$".contains(c);
+                    let is_end = |c: char| BLANKS.contains(&c) || "/.!'$".contains(c);
                     let (name, after) = rest.split_at(rest.find(is_end).unwrap_or(rest.len()));
                     word += &value(name).unwrap_or_default();
                     rest = after;
@@ -114,7 +120,7 @@ fn words(line: &str, value: impl Fn(&str) -> Option<String>) -> Result<Vec<Strin
             }
         }
         words.push(word);
-        rest = rest.trim_start();
+        rest = rest.trim_start_matches(BLANKS);
     }
     Ok(words)
 }
@@ -147,6 +153,7 @@ mod tests {
             ("bind /boot/bin /bin", bind(How::default(), "/boot/bin", "/bin")),
             (" \tbind  -a\t/rc/bin   /bin \r", bind(how(true, false, false), "/rc/bin", "/bin")),
             ("bind -bc a b", bind(how(false, true, true), "a", "b")),
+            ("bind -a -- -b -c", bind(how(true, false, false), "-b", "-c")),
             ("bind -b -c a b", bind(how(false, true, true), "a", "b")),
             ("bind -c /usr/$user/tmp /tmp", bind(how(false, false, true), "/usr/ann/tmp", "/tmp")),
             ("mount -c /srv/disk /n/disk", mount(how(false, false, true), None)),
@@ -164,7 +171,7 @@ mod tests {
         }
     }
 
-    /// The value of a variable is one word, whatever it has, and nothing in it is looked at again.
+    /// The value of a variable is one word, whatever it has, with its blanks, quotes and `$`.
     #[test]
     fn variables_and_quotes_make_no_other_words() {
         for (word, wanted) in [
@@ -173,6 +180,7 @@ mod tests {
             ("$user$user/x", "annann/x"),
             ("$nothing", ""),
             ("x$", "x"),
+            ("a\u{a0}b\u{b}", "a\u{a0}b\u{b}"),
             ("'a b'", "a b"),
             ("'it''s'c", "it'sc"),
             ("'$user'", "$user"),

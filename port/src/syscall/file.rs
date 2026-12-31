@@ -174,9 +174,13 @@ pub(super) fn wstat(path: u64, len: u64, buf: u64, buflen: u64) -> u64 {
 
 /// Change the stat of the file the descriptor `fd` names to the record of
 /// `buflen` bytes at `buf`, and return 0 or [`ERR`].  The mode the descriptor was
-/// opened with does not matter: whether the caller may is the server's to say.
+/// opened with does not matter: whether the caller may is the server's to say, once
+/// [`check_change`](crate::devmnt::check_change) has let it ask.
 pub(super) fn fwstat(fd: u64, buf: u64, buflen: u64) -> u64 {
-    change_stat(buf, buflen, || crate::proc::current_fds().ok_or(crate::dev::ERR_BADFD)?.get(fd))
+    change_stat(buf, buflen, || {
+        let chan = crate::proc::current_fds().ok_or(crate::dev::ERR_BADFD)?.get(fd)?;
+        crate::devmnt::check_change(&chan).map(|()| chan)
+    })
 }
 
 /// Change the stat of the file `find` gives to the record of `len` bytes at `buf`,

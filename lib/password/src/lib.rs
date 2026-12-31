@@ -54,6 +54,15 @@ pub struct Cost {
     pub lanes: u32,
 }
 
+impl Cost {
+    /// Whether a line may ask for it.
+    fn is_allowed(self) -> bool {
+        (1..=LANES_MAX).contains(&self.lanes)
+            && (8 * self.lanes..=MEMORY_MAX).contains(&self.kilobytes)
+            && (1..=PASSES_MAX).contains(&self.passes)
+    }
+}
+
 /// The cost of new passwords.
 pub const COST: Cost = Cost { kilobytes: 19 * 1024, passes: 2, lanes: 1 };
 
@@ -65,7 +74,8 @@ struct Key {
 }
 
 /// Whether `password` is that of `name` in the list `keys`.  It takes as long for a name that has none
-/// as for one with a password of the usual [`COST`].
+/// as for one with a password of the usual [`COST`]; one with a password of an older cost can be told
+/// from it.  `password` is the caller's to wipe.
 pub fn check(keys: &str, name: &str, password: &[u8]) -> Result<bool, &'static str> {
     let mut lines = keys.lines().filter(|line| is_of(line, name));
     let key = lines.next().filter(|_| lines.next().is_none()).and_then(Key::parse);
@@ -77,7 +87,8 @@ pub fn check(keys: &str, name: &str, password: &[u8]) -> Result<bool, &'static s
     Ok(core::hint::black_box(differs) == 0 && is_known)
 }
 
-/// The list `keys` with `password` as that of `name`, in place of one that was there.
+/// The list `keys` with `password` as that of `name`, in place of one that was there.  Whether there is
+/// such a user is for the caller to know.
 pub fn set(
     keys: &str,
     name: &str,
@@ -94,6 +105,9 @@ pub fn set(
         len if len > LEN_MAX => return Err(ERR_LONG),
         _ if password.iter().any(u8::is_ascii_control) => return Err(ERR_CONTROL),
         _ => {}
+    }
+    if !cost.is_allowed() {
+        return Err(ERR_COST);
     }
     let hash = hash_of(password, &salt, cost)?;
     let mut list = remove(keys, name);
@@ -117,7 +131,8 @@ pub fn remove(keys: &str, name: &str) -> String {
 }
 
 /// A salt of what differs from one time to the next, such as the clock's ticks and the list itself.  It
-/// needn't be secret, but no two passwords should have the same.
+/// needn't be secret, but no two passwords should have the same.  The password must not be among it: this
+/// is quick, and would let somebody try passwords without the cost.
 pub fn salt(parts: &[&[u8]]) -> Result<[u8; SALT_LEN], &'static str> {
     let mut all = Vec::new();
     for part in parts {
@@ -135,6 +150,7 @@ fn is_of(line: &str, name: &str) -> bool {
     line.split(':').next() == Some(name)
 }
 
+/// The hash.  Its working memory, from which a password could be tried at less cost, is wiped.
 fn hash_of(
     password: &[u8],
     salt: &[u8; SALT_LEN],
@@ -149,6 +165,8 @@ fn hash_of(
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into_with_memory(password, salt, &mut hash, &mut blocks[..])
         .map_err(|_| ERR_COST)?;
+    blocks.fill(Block::default());
+    core::hint::black_box(&blocks);
     Ok(hash)
 }
 
@@ -156,18 +174,14 @@ impl Key {
     fn parse(line: &str) -> Option<Key> {
         let mut fields = line.split(':').skip(1);
         fields.next().filter(|&kind| kind == KIND)?;
-        let mut number = |most: u32| {
+        let mut number = || {
             let field = fields.next()?;
             let is_plain = field.bytes().all(|byte| byte.is_ascii_digit());
-            field.parse().ok().filter(|number| is_plain && (1..=most).contains(number))
+            field.parse().ok().filter(|_| is_plain)
         };
-        let (kilobytes, passes, lanes) =
-            (number(MEMORY_MAX)?, number(PASSES_MAX)?, number(LANES_MAX)?);
-        if kilobytes < 8 * lanes {
-            return None;
-        }
+        let cost = Cost { kilobytes: number()?, passes: number()?, lanes: number()? };
         let key = Key {
-            cost: Cost { kilobytes, passes, lanes },
+            cost: Some(cost).filter(|cost| cost.is_allowed())?,
             salt: parse_hex(fields.next()?)?,
             hash: parse_hex(fields.next()?)?,
         };

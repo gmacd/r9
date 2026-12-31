@@ -90,7 +90,7 @@
 
 No QEMU, gate, clippy or board. No real device, so `O_EXCL`, EBUSY and a card that is changed are by reading and knowledge. `diskfs -o` and the selftest were only read. The larger tables of `t.rs` weren't run again on 1eab81bd, which changes only the counting there.
 
-My worktree is removed, with no tracked changes. The cases are in `/home/dev/code/r9/m20-t9/target/scratch/review3/tests/`: `three.rs`, `device.rs` and `lost.rs` are new. `out3.txt` beside them is the first run, on 0bfd1680, in which `room_all` stopped on a mistake in my test; its corrected results are only in this report. The paths point at the removed worktree.
+My worktree is removed, with no tracked changes. The cases are in `m20-t9/target/scratch/review3/tests/`: `three.rs`, `device.rs` and `lost.rs` are new. `out3.txt` beside them is the first run, on 0bfd1680, in which `room_all` stopped on a mistake in my test; its corrected results are only in this report. The paths point at the removed worktree.
 
 ## What was done (by the author)
 

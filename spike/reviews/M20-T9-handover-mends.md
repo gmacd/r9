@@ -71,7 +71,7 @@ Would I type them on my only card? Not yet. With finding 1 mended and these line
 
 No QEMU, gate, clippy or board. No real block device, so EBUSY wasn't seen. The change in the selftest was only read. `lib/password` wasn't looked at.
 
-My worktree is removed, with no tracked changes. The cases are in `/home/dev/code/r9/m20-t9/target/scratch/review2/`: `tests/two.rs` is new, `tests/t.rs` is the earlier one, and the output is in `out2.txt`. The paths in `Cargo.toml` point at the removed worktree.
+My worktree is removed, with no tracked changes. The cases are in `m20-t9/target/scratch/review2/`: `tests/two.rs` is new, `tests/t.rs` is the earlier one, and the output is in `out2.txt`. The paths in `Cargo.toml` point at the removed worktree.
 
 ## What was done (by the author)
 

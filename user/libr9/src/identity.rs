@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// How a name space is made, unless a program is told otherwise.  It is in the boot archive by its
-/// own place there, as anything may be bound to other names.
+/// own place there, as `/lib` is a union.
 pub const NAMESPACE: &str = "/boot/lib/namespace";
 
 /// The most bytes of such a file, and how deep files can name others.
@@ -23,7 +23,7 @@ const DEPTH: usize = 4;
 const FIRST_CLOSED: u64 = 3;
 
 /// Have this process be `user`, whose home is `home`, with a name space by the lines of `file`.  Only
-/// descriptors 0 to 2 and the note group stay.  It goes back to its directory if there is one of that
+/// descriptors 0 to 2 stay, and it has a new note group.  It goes back to its directory if there is one of that
 /// name and the lines go nowhere else, and otherwise to `/`.
 ///
 /// A line that fails is passed over, and said only if `is_told`, so that one file serves machines that

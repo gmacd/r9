@@ -739,6 +739,14 @@ period, the next tick comes at once, but how much is left varies, so that doesn'
 - The user gets `nologin`, as there is no password yet that they could type.
 - It can be done on the host because the card is in use whenever r9 runs from it. There a wrong name could hit another disk. So a device must be a whole disk that can be taken out, an SD card or one that Linux calls removable, not mounted, with the partitions of r9's card, and `--write` wants its size. The files that would be closed are counted by directory first, as some are the user's.
 
+## 103. A file isn't changed through a descriptor that another user's mount gave
+
+2026-12-31, M20-T9.
+
+- `none cmd <file` gives the command a descriptor of a file that its owner opened. The mode of the open limits reading and writing, but not a change of the file's mode, name or length: the server does that for the user of the mount. A reader's program changed all three.
+- The kernel now refuses that call on a descriptor of a mounted file, unless the process has the user who made the mount, or is the host's owner's. No message of 9P changes.
+- By a path it stays as before: whoever has a mount of another's in their name space does all there as that user. `none` and `login` have none.
+
 ## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before
 
 2026-12-30, S-91. The server kept one block of the bitmap and read all else again for each message: 540 reads of the card to save 2.7 KB over a file, of ten different blocks. The cache

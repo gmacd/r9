@@ -11,6 +11,19 @@ opt-level = 1
 [profile.test]
 opt-level = 0
 
+# A password costs too much without this.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.test.package.argon2]
+opt-level = 3
+
+[profile.test.package.blake2]
+opt-level = 3
+
 [profile.release]
 panic = "abort"
 debug = "line-tables-only"

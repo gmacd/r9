@@ -96,6 +96,7 @@ use crate::dev::{
     ERR_NOMEM, ERR_SERVER, Owner,
 };
 use crate::lock::IrqLock;
+use crate::proc::User;
 use crate::qlock::QLock;
 use crate::sleep::{Rendez, Wait};
 use crate::syscall::{IOUNIT, ORCLOSE, OTRUNC, bounce_buffer};
@@ -190,9 +191,11 @@ pub struct Mounted {
 
 /// One file of a session: its fid, the most bytes the server said one read or
 /// write of it takes or 0, what a directory has read ahead, and the next file
-/// whose clunk waits when this one's does.
+/// whose clunk waits when this one's does.  `user` is who mounted it, for whom the server does all
+/// that is asked by way of the fid.
 struct File {
     fid: u32,
+    user: User,
     iounit: AtomicU32,
     listing: QLock<Listing>,
     next: IrqLock<Option<Arc<File>>>,
@@ -482,10 +485,11 @@ impl Session {
         self.tag_wait.wakeup();
     }
 
-    /// A new file, not known to the server yet.
-    fn new_file(self: &Arc<Self>) -> crate::Result<Mounted> {
+    /// A new file, not known to the server yet, of a mount of `user`'s.
+    fn new_file(self: &Arc<Self>, user: User) -> crate::Result<Mounted> {
         let file = Arc::try_new(File {
             fid: self.new_fid()?,
+            user,
             iounit: AtomicU32::new(0),
             listing: QLock::new(Listing::new()),
             next: IrqLock::new("fid", None),
@@ -956,8 +960,8 @@ pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     let (start, end) = name.get_mut(..len).ok_or(ERR_LONGNAME)?.split_at_mut(ROOT_NAME.len());
     start.copy_from_slice(ROOT_NAME);
     end.copy_from_slice(aname.as_bytes());
-    let root = Session::on(conn)?.new_file()?;
     let user = crate::proc::user();
+    let root = Session::on(conn)?.new_file(user)?;
     let request = T::Attach { fid: root.file.fid, afid: NOFID, uname: user.as_str(), aname };
     let qid = root.make(&request, |reply| match reply {
         R::Attach { qid } => Some(qid),
@@ -965,6 +969,20 @@ pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     })?;
     let node = Node { qid, private: Private::Mount(root) };
     Chan::root(dev::MOUNT, dev::new_instance(), node, &name[..len])
+}
+
+/// Fail if the server would change the file for somebody else than the running process's user.  A
+/// descriptor can come from one who only meant the file to be read, and the server doesn't know that.
+/// The host's owner may all the same.
+pub fn check_change(chan: &Chan) -> crate::Result<()> {
+    match Mounted::of(chan) {
+        Ok(mounted)
+            if mounted.file.user != crate::proc::user() && !crate::proc::is_host_owner() =>
+        {
+            Err(dev::ERR_PERM)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The connection and the `aname` that [`attach`] made `chan` of, or `None` for any other Chan.
@@ -997,7 +1015,7 @@ impl Mounted {
     /// Walk from this file to a new one by `names`, and give it with the qid of
     /// the last name.
     fn walk(&self, names: &[&str]) -> crate::Result<(Mounted, Option<Qid>)> {
-        let new = self.session.new_file()?;
+        let new = self.session.new_file(self.file.user)?;
         let request =
             T::Walk { fid: self.file.fid, newfid: new.file.fid, names: Names::new(names)? };
         let qid = new.make(&request, |reply| match reply {

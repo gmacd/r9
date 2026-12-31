@@ -682,10 +682,15 @@ fn a_mount_says_whose_it_is() {
     let mut roots = Vec::from([mount(&conn)]);
     for name in ["ann", "none"] {
         let user = crate::proc::User::new(name.as_bytes()).expect("a name");
+        assert!(check_change(&roots[0]).is_ok() == (name == "ann"));
         crate::proc::become_user(user).expect("it may");
         roots.push(mount(&conn));
     }
-    drop(open(&roots[0], "f1", OREAD).expect("it opens"));
+    let files = [0, 1, 2].map(|at| open(&roots[at], "f1", OREAD).expect("it opens"));
+    let may_change = files.each_ref().map(|file| check_change(file).is_ok());
+    assert_eq!(may_change, [false, false, true]);
+    assert_eq!((check_change(&files[0]), check_change(&conn)), (Err(dev::ERR_PERM), Ok(())));
+    drop(files);
     let names = server(&conn, |server| {
         let name = |sent: &Vec<u8>| match T::decode(sent).expect("sent").1 {
             T::Attach { uname, .. } => Some(uname.to_string()),
