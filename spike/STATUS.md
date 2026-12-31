@@ -14,7 +14,7 @@ Updated: 2026-12-30
 | M14, Doom | done |
 | M15, the SD card image | all code is merged. Writing (T3), loss of power (T4) and speed (T5) were tried on the board on 2026-12-30; the speed is below what is wanted (S-91) |
 | M16, Bluetooth | an outline. It needs the board from its first step |
-| M17, debugging | merged. The page of results is on `spike/m17-results` |
+| M17, debugging | done; what it came to is at the end of `milestones/M17.md` |
 | M18, shared memory | in work. Merged: T1 to T3. T4 is in `spike/integrate11` and waits for the board; T5 is reviewed for `spike/integrate12` |
 | M19, everyday tools | in work. Merged: T1 to T4, T6 and T7, so `awk`, `man` and the shell's history, and long argument lists (S-101) and a faster heap for programs (S-81). `tar`, `dircp` and `time` with user and system times too. `bc`, `fmt`, `file` and `ns` are reviewed and come next |
 | M20, users | in work. Merged: T1 to T4 and T6; nothing is refused yet in practice. T5 and T7 are in `spike/integrate11`. Graham reads `reference/what-users-may-not.md` before the round that turns the checks on (T9, T10) |
