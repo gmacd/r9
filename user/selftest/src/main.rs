@@ -316,12 +316,15 @@ const ECHO_PREFIX: &[u8] = b"echo: ";
 const ALL_WELL: &str = "well";
 
 /// The names of the slices of the checks that one boot can run, so that no one boot takes
-/// more than the time limit: each is a run of the checks in [`check_all`]'s order.
+/// more than the time limit: each is a run of the checks in [`check_all`]'s order.  `disk`
+/// is the disk driver checks alone, for a machine that has a disk and runs no other slice
+/// in one boot.
 const CORE: &str = "core";
 const DISKFS: &str = "diskfs";
 const MODULES: &str = "modules";
 const TEXTS: &str = "texts";
 const TAIL: &str = "tail";
+const DISK: &str = "disk";
 
 /// How often, and how long after one another in milliseconds, a look is taken for what the
 /// checks left behind.
@@ -368,6 +371,7 @@ extern "C" fn main() {
         Some(MODULES) => Some(MODULES),
         Some(TEXTS) => Some(TEXTS),
         Some(TAIL) => Some(TAIL),
+        Some(DISK) => Some(DISK),
         _ => None,
     };
     if part.is_none()
@@ -414,6 +418,7 @@ extern "C" fn main() {
                     ramfs::mount();
                     check_tail()
                 }
+                Some(DISK) => disk::check(),
                 _ => check_all(),
             }
             libr9::exits(ALL_WELL)
