@@ -17,19 +17,23 @@ stops the process
 or starts
 .I program
 and stops it before its first instruction.
-Then it reads commands from the standard input, one in a line:
+A program can have several threads, processes that share its memory.
+They stop and go on together, and one of them is the current one.
+Then
+.I db
+reads commands from the standard input, one in a line:
 .TP
 .B stack
-Print a line for each function that the program is in, the newest first, with the file and the line of its call.
+Print a line for each function that the current thread is in, the newest first, with the file and the line of its call.
 .TP
 .B regs
-Print the registers.
+Print the registers of the current thread.
 .TP
 .BI mem " address \fR[\fP words \fR]\fP"
 Print memory in words of 8 bytes, 4 of them if no number is given.
 .TP
 .BI break " address"
-Set a breakpoint: the program stops before it does the instruction there.
+Set a breakpoint: the program stops before any thread does the instruction there.
 Without an address, print the breakpoints.
 .TP
 .BI delete " address"
@@ -40,17 +44,33 @@ Without an address, take all away.
 Do one instruction, or
 .IR count .
 A system call is one, and so is a short sequence that is atomic.
+Only the current thread does it.
+A call that waits for another thread waits until an interrupt.
+When the call is an
+.B exec
+of one thread of several, that thread goes on in its new program, and another is the current one.
 .TP
 .B cont
 Go on, up to a breakpoint, a note or a fault.
 After a fault the program can be looked at, but not go on.
 .TP
+.B threads
+Print a line for each thread: its number, why it is stopped or that it is asleep, and where it is.
+The current one has a
+.LR > .
+.TP
+.BI thread " pid"
+Have that thread be the current one.
+.TP
+.B stacks
+Print the stack of each thread below its line.
+.TP
 .B kill
-End the process, and
+End the program, and
 .IR db .
 .TP
 .B quit
-Take the breakpoints out, have the process go on, and end.
+Take the breakpoints out, have the program go on, and end.
 The end of the input or of the window does the same.
 .PP
 An
@@ -64,6 +84,13 @@ for
 .LR ls::main ,
 is enough when no other function has it.
 .PP
+After a
+.LR cont ,
+the thread that stopped the others is the current one, and each other that came to a breakpoint, or has a note, at the same moment has a line too.
+Lines start with the number of the thread when there are several.
+When the current thread ends, or runs another program, another becomes the current one.
+A fault in one ends all others.
+.PP
 An interrupt stops the program.
 One that is asleep in a system call stops only when that is done.
 Until then its registers and its memory can be read, and a
@@ -73,6 +100,28 @@ or
 waits, and so does
 .L quit
 if there are breakpoints.
+A
+.L cont
+doesn't wait when another thread is stopped.
+From a breakpoint at a system call it has the thread come to the start of that, which
+.L threads
+shows as
+.LR syscall ,
+and the call is done when all go on.
+.PP
+A call of one that is asleep may still finish while all others are stopped, and change memory and the thread's registers, as a
+.B read
+does.
+Registers can be set only once the thread is stopped, so none that were set are lost.
+.PP
+If
+.I db
+is killed the program stays as it is, or stops, with all that its threads start.
+.L "echo startall >/proc/57/ctl"
+has all threads of process 57 go on, and
+.L "echo kill >/proc/57/ctl"
+ends them.
+Breakpoints that were in the memory stay there, and the first thread that comes to one ends the program.
 .SH EXAMPLES
 .TP
 .L "db /bin/ls /tmp"
@@ -84,6 +133,8 @@ Print where process 57 is, and have it go on.
 .SH FILES
 .B /proc/*/ctl
 .br
+.B /proc/*/members
+.br
 .B /proc/*/mem
 .br
 .B /proc/*/regs
@@ -92,7 +143,8 @@ Print where process 57 is, and have it go on.
 .SH SEE ALSO
 .IR broke (1),
 .IR ps (1),
-.IR stack (1)
+.IR stack (1),
+.IR proc (3)
 .SH BUGS
 A program that
 .I db

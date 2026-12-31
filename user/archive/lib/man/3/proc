@@ -1,0 +1,159 @@
+.TH PROC 3
+.SH NAME
+proc \- the processes
+.SH SYNOPSIS
+.B bind '#p' /proc
+.PP
+.B /proc/crash
+.br
+.B /proc/broken
+.br
+.BI /proc/ n /args
+.br
+.BI /proc/ n /ctl
+.br
+.B ...
+.SH DESCRIPTION
+There is a directory for each process, with its number as the name.
+Its user and the host's owner may use all files, and others only
+.BR status ,
+.B args
+and
+.BR ns .
+.TP
+.B status
+The name, the user, the state, the numbers of the process and its parent, and its times in milliseconds.
+.TP
+.B args
+The arguments.
+.TP
+.B ns
+The commands that make its name space.
+.TP
+.B note
+What is written is sent to the process as a note, and to
+.B notepg
+to its whole note group, whose number
+.B noteid
+has.
+.TP
+.B segment
+A line for each segment: its type,
+.L R
+if it is only read, where it starts and ends, and how many have it.
+.TP
+.B members
+The numbers of all processes that share the memory, its own too, in decimal, one in a line, the lowest first.
+An open file is of the memory that the process had at the open.
+It still has the others when that one has ended or runs another program, and is empty when none is left.
+Whoever reads it must be allowed to control all of them.
+.TP
+.B fd
+The current directory, and a line for each open file.
+Before its name the line has the number of the connection that the file is mounted by, or 0.
+The kernel gives each connection another.
+.TP
+.B text
+The file of the program.
+.TP
+.BR regs ", " fpregs ", " mem
+The registers and the memory, by address.
+They can be read while the process is stopped or asleep, and written while it is stopped.
+The text of a program is written only while no processor has any process of
+.BR members .
+.TP
+.B syscall
+The call that a traced process is in, or has just done.
+.TP
+.B ctl
+Reads as the number, and then why the process is stopped:
+.LR stop ,
+.LR hang ,
+.LR breakpoint ,
+.LR step ,
+.LR syscall ,
+.LR "syscall done" ,
+.L note
+and the note,
+.L pending
+if it is to stop, or
+.L broken
+and the reason if it had a fault and is kept.
+.PP
+These messages can be written to
+.BR ctl :
+.TP
+.B kill
+End it, and all that share its memory.
+.TP
+.B stop
+Have it stop, and wait until it is still: stopped, or asleep in a call.
+.TP
+.B waitstop
+Only wait.
+.TP
+.B start
+Have it go on, or take back a stop that has not come yet.
+.TP
+.B startstop
+Have it go on, and wait until it stops at a breakpoint, for a note or after a fault.
+.TP
+.B step
+The same for one instruction, or one system call.
+If that is an
+.B exec
+which leaves others of
+.BR members ,
+the process goes on in its new program, and the write fails with
+.LR "process not stopped" .
+.TP
+.B startsyscall
+The same up to the start of its next system call, and from there to the end of that.
+After a
+.B stopall
+that nobody has taken back, a note stops it on the way, a child of its fork is not traced, and an exec
+that leaves others with the memory ends the trace, as it ends a
+.BR step .
+.TP
+.BR hang ", " nohang
+Have it stop after each exec, or no more.
+.TP
+.BR stopall ", " startall ", " startstopall
+What
+.BR stop ,
+.B start
+and
+.B startstop
+do, for all of
+.BR members .
+A process that is started meanwhile is one of them.
+.B Startstopall
+waits until one stops, stops the others, and returns when all are still.
+If it is interrupted all are to stop, and so is each that one of them starts.
+Whoever writes one of these must be allowed to control all of them, or nothing is done.
+.PP
+A process that is asleep counts as still, also when nothing can interrupt its sleep.
+It may finish its call, which can change its memory and its registers, and stops before its next instruction.
+.PP
+A breakpoint that nobody waits for is a fault, which ends all that share the memory.
+.PP
+.B /proc/crash
+has the last programs that a fault ended;
+.L clear
+written to it forgets them.
+.B /proc/broken
+is how many of them are kept with their memory, and takes another number, up to 8.
+.SH EXAMPLES
+.TP
+.L "echo stopall >/proc/57/ctl"
+Stop process 57 and all that share its memory.
+.TP
+.L "echo startall >/proc/57/ctl"
+Have them go on, also after a debugger that was killed.
+.SH SEE ALSO
+.IR broke (1),
+.IR db (1),
+.IR kill (1),
+.IR ps (1),
+.IR ratrace (1),
+.IR stack (1)

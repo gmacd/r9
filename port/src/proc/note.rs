@@ -414,6 +414,8 @@ enum Next {
 /// [`stop`](super::stop) says, which needs the frame too, and goes on here when it is started.
 /// One that is to go on for one instruction has its return trap after that, and for one that is
 /// traced this CPU keeps that its next call is to [stop](super::calls).
+/// One that is to stop before its first instruction has no frame to stop with yet, so an interrupt
+/// awaits it there.
 /// From here on, time is the program's, and what is at the top of the kernel stack when the
 /// process next sleeps is its registers.
 /// The caller holds no lock, and nothing on its stack that must be released, as
@@ -422,10 +424,10 @@ pub fn before_user(frame: Option<usize>) {
     if up().is_none() {
         return;
     }
-    let (next, steps, traces) = loop {
+    let (next, steps, traces, is_to_stop) = loop {
         match with_me(|proc| {
             let next = next_step(proc, frame.is_some());
-            (next, proc.stops.steps, proc.stops.trace == Trace::ToEntry)
+            (next, proc.stops.steps, proc.stops.trace == Trace::ToEntry, proc.stops.is_asked)
         }) {
             (Next::Stop, ..) => sched(),
             next => break next,
@@ -435,6 +437,9 @@ pub fn before_user(frame: Option<usize>) {
         (Next::End(reason), _) => user_died(reason),
         (Next::Handle(handler, note), Some(frame)) => enter_handler(frame, handler, &note),
         _ => {}
+    }
+    if frame.is_none() && is_to_stop {
+        arch::interrupt_cpu(mach().cpu);
     }
     mach().traces.store(traces, Ordering::Relaxed);
     times::leave_kernel();

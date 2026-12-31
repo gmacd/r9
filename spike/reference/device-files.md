@@ -72,6 +72,7 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 | `ctl` | the process's user | 666 | 660 | yes, and after a wait for a stop |
 | `note`, `notepg` | the process's user | 222 | 220 | yes |
 | `noteid`, `fd`, `segment`, `syscall` | the process's user | 444 | 440 | yes |
+| `members` | the process's user | | 440 | yes, for each process with the memory |
 | `broken` | host | 666 | 644 | |
 | `crash` | host | 666 | 644 | others see only the records of their own processes, so a record has a user. The write is `clear` |
 
@@ -119,7 +120,7 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 - T3: `notegroup N` in `consctl` is refused for a process whose `note` the writer may not open, but for the writer itself. The window system's own `consctl` doesn't ask yet: T8.
 - T3: `crash` and `broken` are checked at the open only, so `login` must close them: T9.
 - T3: nobody looks at the user again after a wait for a stop. A change of user ends the wait with `permission denied`, and one that comes after the process is still tells nothing but that it was.
-- T3: between the check of a write and what it does, the process may get another user. It can only lose rights so: from `ann` to `none`, or from the host's owner to one whose memory stays the host's until the next exec.
+- T3: between the check of a write and what it does, the process may get another user. It can only lose rights so: from `ann` to `none`, or from the host's owner to one whose memory stays the host's until the next exec. But what was asked still happens: a `stop` that comes so leaves a process of `none` stopped, which only the host's owner can start. `stopall` and its like check in the same moment as they act. S-127 has the mend.
 
 ## 6. Attacks to try, by T2 to T4
 
