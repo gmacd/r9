@@ -1036,8 +1036,8 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
 }
 
 /// Copy what `aspace` has at the user address `addr` into `dst`, or give `false` when the range is
-/// not mapped there.  A process may run in the space meanwhile, and write what is copied.  This
-/// leaves loaded what was.  Interrupts are masked for as long as it takes.
+/// not mapped there or is a device's.  A process may run in the space meanwhile, and write what is
+/// copied.  This leaves loaded what was.  Interrupts are masked for as long as it takes.
 pub fn aspace_copy_out(aspace: AddrSpace, addr: usize, dst: &mut [u8]) -> bool {
     // SAFETY: the handle came from aspace_make and has not been freed, and the slice names the
     // bytes this may write for the length of the call.
@@ -1046,7 +1046,8 @@ pub fn aspace_copy_out(aspace: AddrSpace, addr: usize, dst: &mut [u8]) -> bool {
 
 /// Write `src` at the user address `addr` of `aspace`, all in one page, for a debugger.  The page
 /// is the space's own first, as [`own_page`] says, and so is one of text, which no other space sees
-/// the change of.  A process may run in the space meanwhile, unless it is text that is written.
+/// the change of.  A device's memory is refused.  A process may run in the space meanwhile, unless
+/// it is text that is written.
 /// This leaves loaded what was.  Interrupts are masked for as long as it takes.
 pub fn aspace_write(aspace: AddrSpace, addr: usize, src: &[u8]) -> Owned {
     // SAFETY: as for `aspace_copy_in`.
