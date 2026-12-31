@@ -1,10 +1,12 @@
 //! The checks of `plumber` and `plumb`: a message to a reader, to a program that is started for it,
-//! and to nobody, one reader alone, and a second plumber after the first.
+//! and to nobody, one reader alone, and a second plumber after the first or at the same moment.
+//! And what a plumber does when its processes are killed, or the files hang that it looks at.
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
-use libr9::{File, Forked, OREAD, PLUMBER, RFFDG, RFNAMEG, RFPROC};
+use libr9::{File, Forked, OREAD, PLUMBER, Process, RFFDG, RFNAMEG, RFPROC};
 use plumb::Message;
 
 use crate::harness::{capture, expect, read_file, remove_all, try_read_file, write_file};
@@ -14,6 +16,9 @@ const PLUMB: &str = "/boot/bin/plumb";
 const PLUMBERD: &str = "/boot/bin/plumber";
 
 const RULES: &str = "/tmp/plumbing";
+
+/// The processes of a plumber that waits.
+const OWN: usize = 4;
 
 /// The rules: a file goes to `edit`, and `keep` and a word have a program keep that word in a file.
 /// It reads as many bytes as the message for `this` has.
@@ -30,6 +35,15 @@ data matches 'keep ([a-z]+)'
 data set $1
 plumb to out
 plumb client /boot/bin/dd -quiet 1 -if /mnt/plumb/out -of /tmp/kept -bs 24 -count 1
+
+type is text
+data is pour
+plumb start /boot/bin/cat /dev/zero
+
+type is text
+data matches '/tmp/hung/.*'
+arg isfile $0
+plumb to edit
 
 type is text
 data is fail
@@ -50,14 +64,17 @@ pub fn check() {
     expect(again.status == format!("{path} is there already"), "a second plumber runs");
     wait_for_rules();
     in_child(RFFDG | RFNAMEG, check_messages);
+    check_kill_of_a_printer();
     let first = qid(&path);
-    end(&path);
+    end();
     let refused = capture(PLUMB, &["a.rs:1"], b"");
     expect(!refused.status.is_empty(), "a plumber that ended takes a message");
     capture(PLUMBERD, &[RULES], b"").expect_ok("");
     expect(own_post() == path && qid(&path) != first, "a new post has the qid of an old one");
     wait_for_rules();
-    end(&path);
+    check_end_of_the_reader();
+    check_hung_looks();
+    check_two_starts();
     remove_all(&[&path, RULES, "/tmp/a.rs"]);
     libr9::println!("plumbing: ok");
 }
@@ -93,18 +110,14 @@ fn check_messages() {
         Err(err) => libr9::fail("fork", err),
     };
     until("a port isn't taken", || open().is_err());
-    kill(holder);
+    control(holder, "kill");
     let _ = libr9::wait();
     until("a port stays taken after a kill", || open().is_ok());
 
     capture(PLUMB, &["-n", "-w", "/tmp", "a.rs:7"], b"")
         .expect_ok(&format!("{RULES}:1: fits\nto edit\nattr addr=7\ndata /tmp/a.rs\n"));
-    for (word, why) in
-        [("nothing", "no rule for this message"), ("b.rs:1", "no rule for this message")]
-    {
-        let errors = format!("plumb: plumber: {why}\n");
-        capture(PLUMB, &["-w", "/tmp", word], b"").expect_error("", &errors, why);
-    }
+    check_nothing_takes("nothing");
+    check_nothing_takes("b.rs:1");
     capture(PLUMB, &["-w", "/", "keep", "this"], b"").expect_ok("");
     until("a program didn't get its message", || {
         let kept = libr9::path_stat("/tmp/kept").is_ok().then(|| read_file("/tmp/kept"));
@@ -113,6 +126,104 @@ fn check_messages() {
     remove_all(&["/tmp/kept"]);
     capture(PLUMB, &["fail"], b"").expect_ok("");
     until("a program that can't run isn't in the log", || log().contains("/bin/nothing: "));
+}
+
+/// A program is killed with its group in the middle of what it prints, and the plumber goes on.
+fn check_kill_of_a_printer() {
+    for _ in 0..3 {
+        capture(PLUMB, &["pour"], b"").expect_ok("");
+        let printer = || all().into_iter().find(|process| process.name == "cat");
+        until("a program isn't started", || printer().is_some());
+        libr9::sleep(50);
+        let pid = printer().map_or(0, |process| process.pid);
+        let group = File::open(&format!("/proc/{pid}/notepg"), libr9::OWRITE);
+        let killed = group.and_then(|group| group.write(b"kill"));
+        killed.unwrap_or_else(|err| libr9::fail("cat", err));
+        until("a program goes on after a kill", || printer().is_none());
+        check_nothing_takes("nothing");
+    }
+}
+
+/// When a file server has stopped, the looks at its files are no more than four processes, also
+/// after they were killed.  They end when it goes on.
+fn check_hung_looks() {
+    const HUNG: &str = "/tmp/hung";
+    capture("/boot/bin/mkdir", &[HUNG], b"").expect_ok("");
+    in_child(RFFDG | RFNAMEG, || {
+        capture("/boot/bin/ramfs", &[HUNG], b"").expect_ok("");
+        let servers = all().into_iter().filter(|process| process.name == "ramfs");
+        let server = servers.map(|process| process.pid).max().unwrap_or(0);
+        capture(PLUMBERD, &[RULES], b"").expect_ok("");
+        wait_for_rules();
+        control(server, "stop");
+        for _ in 0..2 {
+            for _ in 0..6 {
+                match libr9::fork(RFPROC | RFFDG) {
+                    Ok(Forked::Child) => {
+                        let why = "the plumber's look at the files takes too long";
+                        let errors = format!("plumb: plumber: {why}\n");
+                        capture(PLUMB, &["/tmp/hung/x"], b"").expect_error("", &errors, why);
+                        libr9::exits("")
+                    }
+                    Ok(Forked::Parent(_)) => {}
+                    Err(err) => libr9::fail("fork", err),
+                }
+            }
+            for _ in 0..6 {
+                let is_told = libr9::wait().is_ok_and(|ended| ended.status.is_empty());
+                expect(is_told, "a message for a server that hangs");
+            }
+            expect(plumbers().len() <= OWN + 4, "too many looks at files that hang");
+        }
+        control(server, "start");
+        until("a look goes on when the server does", || plumbers().len() == OWN);
+        check_nothing_takes("nothing");
+        end();
+    });
+    remove_all(&[&own_post(), HUNG]);
+}
+
+/// The plumber ends when the process does that takes its requests, and nobody waits for ever.  It
+/// is the only one that another waits for, and so has a parent.
+fn check_end_of_the_reader() {
+    let own = plumbers();
+    let is_own = |pid| own.iter().any(|process| process.pid == pid);
+    let mut readers = own.iter().filter(|process| is_own(process.parent));
+    let (Some(reader), None) = (readers.next(), readers.next()) else {
+        return expect(false, "which process takes the requests is not clear");
+    };
+    control(reader.pid, "kill");
+    until("a plumber without requests goes on", || plumbers().is_empty());
+}
+
+/// Of two that are started at the same moment one stays, also when there is a post of one that
+/// ended.
+fn check_two_starts() {
+    for _ in 0..4 {
+        for _ in 0..2 {
+            match libr9::fork(RFPROC | RFFDG) {
+                Ok(Forked::Child) => {
+                    capture(PLUMBERD, &[RULES], b"");
+                    libr9::exits("")
+                }
+                Ok(Forked::Parent(_)) => {}
+                Err(err) => libr9::fail("fork", err),
+            }
+        }
+        for _ in 0..2 {
+            let _ = libr9::wait();
+        }
+        until("two plumbers run", || plumbers().len() == OWN);
+        own_post();
+        check_nothing_takes("nothing");
+        end();
+    }
+}
+
+fn check_nothing_takes(data: &str) {
+    let why = "no rule for this message";
+    let errors = format!("plumb: plumber: {why}\n");
+    capture(PLUMB, &["-w", "/tmp", data], b"").expect_error("", &errors, why);
 }
 
 /// The rules are read after the command has ended.
@@ -141,22 +252,24 @@ fn qid(path: &str) -> u64 {
     libr9::path_stat(path).unwrap_or_else(|err| libr9::fail(path, err)).qid.path
 }
 
-/// End the plumber, all of whose processes have its name.
-fn end(path: &str) {
-    let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
-    let own = processes.iter().filter(|process| process.name.contains("plumber"));
-    expect(own.map(|process| kill(process.pid)).count() == 2, "a plumber has not two processes");
-    until("a plumber that was killed serves", || {
-        if let Ok(Forked::Child) = libr9::fork(RFPROC | RFFDG | RFNAMEG) {
-            libr9::exits(if libr9::mount_plumber_at(path).is_ok() { "served" } else { "" })
-        }
-        libr9::wait().is_ok_and(|ended| ended.status.is_empty())
-    });
+/// End the plumber, which keeps its post.
+fn end() {
+    until("a plumber has other processes", || plumbers().len() == OWN);
+    plumbers().iter().for_each(|process| control(process.pid, "kill"));
+    until("a plumber goes on after a kill", || plumbers().is_empty());
 }
 
-fn kill(pid: u64) {
+fn all() -> Vec<Process> {
+    libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err))
+}
+
+fn plumbers() -> Vec<Process> {
+    all().into_iter().filter(|process| process.name == "plumber").collect()
+}
+
+fn control(pid: u64, message: &str) {
     let control = File::open(&format!("/proc/{pid}/ctl"), libr9::OWRITE);
-    let _ = control.and_then(|control| control.write(b"kill"));
+    let _ = control.and_then(|control| control.write(message.as_bytes()));
 }
 
 /// Wait up to ten seconds until `is_so`, and else print what the plumber says.

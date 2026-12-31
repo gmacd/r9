@@ -5,6 +5,7 @@ use std::string::{String, ToString};
 use std::vec::Vec;
 use std::{format, vec};
 
+use fileserver::Live;
 use fileserver::LiveServer;
 use ninep::msg::{NOFID, Names, ORDWR, OREAD, OTRUNC, OWRITE, R, T, VERSION, message_len};
 use ninep::{DMDIR, DMEXCL, Stat};
@@ -507,8 +508,15 @@ fn looks_that_hang() {
     }
     assert_eq!(client.settle(), []);
     assert_eq!(client.runs.len(), 1);
+    client.looks = Some(vec![]);
+    assert_eq!(client.write(29, 10, &packed("", "x.rs")), []);
+    assert_eq!(client.looks, Some(vec![]));
+    assert_eq!(client.tick(2 * LOOK_MAX), [late(29)]);
+    for id in core::mem::take(&mut client.killed) {
+        client.plumber.gone(id);
+    }
     assert_eq!(client.write(30, 11, &packed("", "x.rs")), []);
-    let id = client.looks.replace(vec![]).unwrap()[1];
+    let id = client.looks.replace(vec![]).unwrap()[0];
     client.plumber.looked(id, b"");
     assert_eq!(client.settle(), [(30, error(ERR_CHILD))]);
 }
@@ -671,4 +679,160 @@ fn answers() {
     for bad in ["", "1\n", "x\na", "-1\n", "3\nfoo", "18446744073709551615\na", "2\nno1\na1\nb"] {
         assert_eq!(Answer::parse(bad.as_bytes()), None, "{bad:?}");
     }
+}
+
+/// A look begins as soon as there is room, after a close, after a time, and after the end of one
+/// that was killed.
+#[test]
+fn looks_that_wait_for_others() {
+    let mut client = Client::new(RULES);
+    client.looks = Some(vec![]);
+    for fid in 10..16 {
+        client.open(fid, "send", OWRITE);
+        assert_eq!(client.write(fid as u16, fid, &packed("", "x.rs")), []);
+    }
+    client.looks = Some(vec![]);
+    assert_eq!(client.ask(1, &T::Clunk { fid: 10 }).len(), 2);
+    assert_eq!((client.looks.as_ref().unwrap().len(), client.killed.len()), (0, 1));
+    client.plumber.gone(client.killed[0]);
+    client.settle();
+    assert_eq!(client.looks.as_ref().unwrap().len(), 1);
+}
+
+/// Each port has its own readers, and what one leaves is kept whoever has another open.
+#[test]
+fn ports_have_nothing_in_common() {
+    let mut client = Client::new(RULES);
+    client.open(2, "edit", OREAD);
+    client.open(3, "man", OREAD);
+    client.send_to("edit", "one");
+    assert_eq!(client.read(9, 3, 0, 9), []);
+    assert_eq!(client.next(2), "one");
+    client.ask(8, &T::Flush { oldtag: 9 });
+    client.send_to("man", "two");
+    client.close(3);
+    client.open(3, "man", OREAD);
+    assert_eq!(client.next(3), "two");
+}
+
+/// Messages that are kept, and whom they are for, stay when there are new rules.
+#[test]
+fn new_rules_while_messages_wait() {
+    let mut client = Client::new(RULES);
+    client.send("x.rs");
+    client.open(5, "rules", OWRITE | OTRUNC);
+    assert_eq!(client.write(5, 5, b"type is text\nplumb to edit\n\n"), [(5, Reply::Wrote)]);
+    client.open(2, "edit", OREAD);
+    assert_eq!(client.next(2), "/w/x.rs");
+    assert_eq!(client.plumber.until(), None);
+}
+
+/// Each trial reads what became of its own message, and nothing after one that is refused.
+#[test]
+fn trials_are_apart() {
+    let mut client = Client::new(RULES);
+    client.open(2, "trial", ORDWR);
+    client.open(3, "trial", ORDWR);
+    client.write(5, 2, &packed("", "x.rs"));
+    client.write(5, 3, &packed("", "a\u{1b}[2J\nto \u{202e}x"));
+    let read = |client: &mut Client, fid| {
+        let Reply::Data(data) = client.only(&T::Read { fid, offset: 0, count: 8000 }) else {
+            panic!("no report")
+        };
+        String::from_utf8(data).unwrap()
+    };
+    assert!(read(&mut client, 2).contains("to edit"));
+    assert!(!read(&mut client, 3).contains("to edit"));
+    client.write(5, 3, &packed("edit", "a\u{1b}[2J\nto \u{202e}x"));
+    assert!(read(&mut client, 3).ends_with("data a\u{fffd}[2J\u{fffd}to \u{fffd}x\n"));
+    assert_eq!(client.write(5, 2, b""), [(5, error(ERR_EMPTY))]);
+    assert_ne!(client.write(5, 2, b"a\n\nw\ntext\n\n1\nx"), [(5, Reply::Wrote)]);
+    assert_eq!(read(&mut client, 2), "");
+}
+
+/// A program that has opened its port counts no more, though it runs on.
+#[test]
+fn programs_that_have_opened_their_ports() {
+    let mut client = Client::new(RULES);
+    for _ in 0..6 {
+        assert_eq!(client.send("x.rs"), Reply::Wrote);
+        client.open(2, "edit", OREAD);
+        client.next(2);
+        client.close(2);
+    }
+    assert_eq!(client.runs.len(), 6);
+}
+
+/// What is kept for ports counts for the limit too.
+#[test]
+fn too_much_that_is_kept() {
+    let rules = ["a", "b", "c"]
+        .map(|port| format!("data is {port}\nplumb to {port}\nplumb client {port}\n\n"));
+    let mut client = Client::new(&rules.concat());
+    client.open(2, "send", OWRITE);
+    let mut sent = 0;
+    for port in ["a", "b", "c"] {
+        client.send(port);
+        let message = packed(port, &"y".repeat(60_000));
+        for _ in 0..31 {
+            let replies = message.chunks(8000).map(|piece| client.write(5, 2, piece)).last();
+            sent += usize::from(replies.unwrap() == [(5, Reply::Wrote)]);
+        }
+    }
+    assert!(client.plumber.queues_len() <= QUEUES_LEN_MAX);
+    assert!((60..75).contains(&sent), "{sent}");
+}
+
+#[test]
+fn a_file_of_rules_with_a_quote_in_its_name() {
+    let mut client = Client::new(RULES);
+    client.files.0.insert("/it's".into(), "type is text\nplumb to other\n".into());
+    client.plumber.load("/it's");
+    client.settle();
+    assert!(client.shown.is_empty(), "{:?}", client.shown);
+    assert_eq!(client.open(2, "other", OREAD), Reply::Done);
+}
+
+#[test]
+fn a_message_without_a_directory() {
+    let mut client = Client::new(RULES);
+    client.open(2, "send", OWRITE);
+    assert_eq!(client.write(5, 2, b"a\n\n\ntext\n\n5\nls(1)"), [(5, Reply::Wrote)]);
+}
+
+/// The tree that is mounted before `/mnt` has the root as `plumb`, and only that.
+#[test]
+fn the_tree_to_mount() {
+    let mut client = Client::new(RULES);
+    let attach = T::Attach { fid: 50, afid: NOFID, uname: "ann", aname: "mnt" };
+    assert_eq!(client.only(&attach), Reply::Done);
+    let walk = |client: &mut Client, newfid, names: &[&str]| {
+        client.only(&T::Walk { fid: 50, newfid, names: Names::new(names).unwrap() })
+    };
+    assert_eq!(walk(&mut client, 51, &["plumb", "one", "edit"]), Reply::Done);
+    assert_eq!(client.only(&T::Open { fid: 51, mode: OREAD }), Reply::Done);
+    assert_eq!(client.open(52, "one/edit", OREAD), error(ERR_IN_USE));
+    assert_eq!(walk(&mut client, 53, &["send"]), error("file does not exist"));
+    assert_eq!(client.only(&T::Open { fid: 50, mode: OREAD }), Reply::Done);
+    let Reply::Data(data) = client.only(&T::Read { fid: 50, offset: 0, count: 8000 }) else {
+        panic!("no directory")
+    };
+    let stat = Stat::decode(&data).unwrap();
+    assert_eq!((stat.name, stat.mode), ("plumb", DMDIR | 0o500));
+    let of = |node| client.plumber.qid(node).path;
+    assert_eq!(stat.qid.path, of(Node::Root));
+    assert_ne!(of(Node::Outer), of(Node::Root));
+}
+
+#[test]
+fn copies_of_the_rules_and_the_log_have_a_limit() {
+    let mut client = Client::new(RULES);
+    for fid in 10..26 {
+        assert_eq!(
+            client.open(fid, if fid % 2 == 0 { "log" } else { "rules" }, OREAD),
+            Reply::Done
+        );
+    }
+    assert_eq!(client.open(26, "log", OREAD), error(ERR_BUSY));
+    assert_eq!(client.open(26, "rules", OREAD), error(ERR_BUSY));
 }

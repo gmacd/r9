@@ -12,11 +12,13 @@
 //! - The first has all of the state and waits for nothing but its pipe, so a file server that
 //!   doesn't answer never holds it up.  [`processes`] has the others.
 //! - One takes the requests for the files from the connection, and passes them on to that pipe.
+//!   Another waits for its end, which is that of the first too.
+//! - One passes on to the log what programs print.
 //! - One at a time for each message, and four at most, looks at the files that rules ask for.
-//! - One for each program that is started waits for its end, and another passes on to the log what
-//!   it prints.
+//! - One for each program that is started waits for its end.
 //!
-//! The end of the first ends its connection with the next request, and what is mounted gives errors.
+//! The end of the first ends its connection with the next request, and what is mounted gives
+//! errors.
 
 #![no_std]
 #![no_main]
@@ -48,11 +50,13 @@ extern "C" fn main() {
     let mut operands = flags.operands();
     let (rules, None) = (operands.next(), operands.next()) else { usage() };
     let rules = rules.map_or_else(default_rules, whole_path);
+    let _ = libr9::on_note(processes::handle);
     let started = libr9::own_user().and_then(|user| {
         remove_ended()?;
         let (server, client) = File::pipe()?;
         let path = post(&client, &user)?;
-        let started = processes::start_first(&server, || serve(&server, &user, &path, &rules));
+        let started =
+            processes::start_first(&server, &path, |events| serve(&server, events, &user, &rules));
         if started.is_err() {
             let _ = libr9::path_remove(&path);
         }
@@ -83,31 +87,57 @@ fn whole_path(path: &str) -> String {
 /// Remove this user's posts whose plumbers have ended, or fail if one runs.
 fn remove_ended() -> Result<(), Error> {
     for path in libr9::plumber_posts()?.0 {
+        let qid = libr9::path_stat(&path)?.qid;
         if processes::is_served(&path)? {
-            return Err(format!("{path} is there already").as_str().into());
+            return Err(is_there(&path));
         }
-        libr9::path_remove(&path)?;
+        if libr9::path_stat(&path)?.qid == qid {
+            libr9::path_remove(&path)?;
+        }
     }
     Ok(())
 }
 
-/// Post `client` by the first name that is free, and return its path.
-fn post(client: &File, user: &str) -> Result<String, Error> {
-    let name = format!("plumb.{user}");
-    let path = format!("/srv/{name}");
-    if libr9::path_stat(&path).is_err() && libr9::post_server(client, &name).is_ok() {
-        return Ok(path);
-    }
-    let name = format!("{name}.{}", libr9::own_pid()?);
-    libr9::post_server(client, &name)?;
-    Ok(format!("/srv/{name}"))
+fn is_there(path: &str) -> Error {
+    format!("{path} is there already").as_str().into()
 }
 
-/// Serve the files on `connection`, which is posted at `path`, until nobody can reach them.
-fn serve(connection: &File, user: &str, path: &str, rules: &str) -> Result<(), Error> {
+/// Post `client`, and return its path.  That has a number only if another user has the name
+/// without, and none is made beside another of this user, whose plumber was started at the same
+/// moment.
+fn post(client: &File, user: &str) -> Result<String, Error> {
+    let path = format!("/srv/plumb.{user}");
+    let Err(err) = post_new(client, &path) else { return Ok(path) };
+    match libr9::path_stat(&path) {
+        Ok(stat) if stat.uid == user => return Err(is_there(&path)),
+        Ok(_) => {}
+        Err(_) => return Err(err),
+    }
+    let path = format!("{path}.{}", libr9::own_pid()?);
+    post_new(client, &path)?;
+    match libr9::plumber_posts()?.0.iter().find(|other| **other != path) {
+        None => Ok(path),
+        Some(other) => {
+            libr9::path_remove(&path)?;
+            Err(is_there(other))
+        }
+    }
+}
+
+/// Post `client` at `path` for mounts, unless there is something.
+fn post_new(client: &File, path: &str) -> Result<(), Error> {
+    let file = File::create(path, libr9::OWRITE | libr9::OEXCL, libr9::DMMOUNT | 0o600)?;
+    let posted = file.write(format!("{}", client.fd()).as_bytes());
+    if posted.is_err() {
+        let _ = libr9::path_remove(path);
+    }
+    posted
+}
+
+/// Serve the files on `connection` until nobody can reach them.
+fn serve(connection: &File, mut events: Events, user: &str, rules: &str) -> Result<(), Error> {
     let mut plumber = Plumber::new(user, Clock::open().now());
     let mut server = LiveServer::new(MSIZE);
-    let mut events = Events::start(connection, path)?;
     let mut replies = Vec::new();
     let mut now = libr9::nsec() / NS_PER_MS;
     plumber.tick(now as u64);
@@ -125,6 +155,9 @@ fn serve(connection: &File, user: &str, path: &str, rules: &str) -> Result<(), E
                 Action::Show(text) => events.show(&text),
             }
         }
+        while let Some(id) = events.gone() {
+            plumber.gone(id);
+        }
         server.answer(&mut plumber, &mut replies);
         processes::write_replies(connection, &mut replies)?;
         if plumber.is_busy() {
@@ -138,7 +171,9 @@ fn serve(connection: &File, user: &str, path: &str, rules: &str) -> Result<(), E
             Event::None => {}
             Event::Request(message) => server.request(message, &mut plumber, &mut replies)?,
             Event::Looked(id, answer) => plumber.looked(id, &answer),
-            Event::Printed(text) => plumber.say(&String::from_utf8_lossy(text)),
+            Event::Printed(text) => {
+                String::from_utf8_lossy(text).lines().for_each(|line| plumber.say(line));
+            }
             Event::Ended(id, status) => plumber.ended(id, &String::from_utf8_lossy(status)),
             Event::End => return Ok(()),
         }

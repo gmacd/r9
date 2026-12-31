@@ -6,7 +6,8 @@
 //!
 //! - [`Action::Look`]: a copy of this process calls [`Plumber::look`], which looks at files, and
 //!   gives what that returns back to the first by [`Plumber::looked`].  It decides nothing.
-//! - [`Action::Kill`]: such a process takes too long, or nobody waits for it any more.
+//! - [`Action::Kill`]: such a process takes too long, or nobody waits for it any more.  It may
+//!   hang all the same, so it counts as one until [`Plumber::gone`] says that it ended.
 //! - [`Action::Run`]: a program is started, whose end is told by [`Plumber::ended`].
 //! - [`Action::Show`]: something went wrong that no writer can be told any more.
 //!
@@ -38,7 +39,7 @@ mod tests;
 pub use files::{Node, State};
 pub use look::World;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -51,7 +52,7 @@ use look::{Answer, Program};
 pub const ERR_LATE: &str = "the plumber's look at the files takes too long";
 pub const ERR_NO_PORT: &str = "no such port";
 pub const ERR_NO_READER: &str = "nobody has the port open";
-pub const ERR_FULL: &str = "who has the port open reads nothing";
+pub const ERR_FULL: &str = "too many messages wait for the port";
 pub const ERR_STARTING: &str = "too many programs are being started";
 pub const ERR_EMPTY: &str = "empty message";
 pub const ERR_BUSY: &str = "too many messages at once";
@@ -72,6 +73,9 @@ const RUNS_MAX: usize = 4;
 /// The most files that are open to send or try a message, and to read a port.
 const SENDERS_MAX: usize = 16;
 const READERS_MAX: usize = 32;
+
+/// The most open files that have a copy of the rules or the log.
+const TEXTS_MAX: usize = 16;
 
 /// The most messages that one reader has not read, or that are kept for a port, and their bytes.
 const QUEUE_MAX: usize = 32;
@@ -155,6 +159,8 @@ pub struct Plumber {
     ports: Vec<Port>,
     opened: BTreeMap<u32, Open>,
     jobs: BTreeMap<u32, Job>,
+    /// The jobs whose looks were to be ended, and haven't yet.
+    ending: BTreeSet<u32>,
     runs: BTreeMap<u32, Run>,
     log: VecDeque<String>,
     actions: Vec<Action>,
@@ -173,6 +179,7 @@ impl Plumber {
             ports: Vec::new(),
             opened: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            ending: BTreeSet::new(),
             runs: BTreeMap::new(),
             log: VecDeque::new(),
             actions: Vec::new(),
@@ -241,6 +248,12 @@ impl Plumber {
         self.begin_looks();
     }
 
+    /// Hear that the look for `id` has ended, which was to be killed.
+    pub fn gone(&mut self, id: u32) {
+        self.ending.remove(&id);
+        self.begin_looks();
+    }
+
     /// Hear that the program `id` ended, with a status that is empty if all went well.
     pub fn ended(&mut self, id: u32, status: &str) {
         let run = self.runs.remove(&id);
@@ -282,7 +295,7 @@ impl Plumber {
     }
 
     fn begin_looks(&mut self) {
-        let running = self.jobs.values().filter(|job| job.is_running).count();
+        let running = self.jobs.values().filter(|job| job.is_running).count() + self.ending.len();
         let waiting =
             self.jobs.iter_mut().filter(|(_, job)| !job.is_running && job.result.is_none());
         for (&id, job) in waiting.take(LOOKS_MAX.saturating_sub(running)) {
@@ -297,6 +310,7 @@ impl Plumber {
             && job.is_running
         {
             job.is_running = false;
+            self.ending.insert(id);
             self.actions.push(Action::Kill(id));
         }
     }
@@ -469,10 +483,14 @@ impl Plumber {
     }
 }
 
+/// The text with a mark for each character that a terminal wouldn't show, or would obey.
+fn visible(text: &str) -> String {
+    text.chars().map(|c| if is_shown(c) { c } else { '\u{fffd}' }).collect()
+}
+
 /// The most of `text` that a line of the log has, without what a terminal wouldn't show.
 fn shown(text: &str) -> String {
-    let mut shown: String =
-        text.chars().map(|c| if is_shown(c) { c } else { '\u{fffd}' }).collect();
+    let mut shown = visible(text);
     let end = (0..=LOG_LINE_MAX.min(shown.len())).rev().find(|&at| shown.is_char_boundary(at));
     shown.truncate(end.unwrap_or(0));
     shown

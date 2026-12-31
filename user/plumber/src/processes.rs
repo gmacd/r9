@@ -2,7 +2,8 @@
 //!
 //! # What the pipe promises
 //!
-//! One write of up to 8 KiB goes in with no other's bytes between its own, so each message is one.
+//! One write of up to 8 KiB goes in whole or not at all, also when the process that writes it is
+//! killed, and with no other's bytes between its own.  So each message is one.
 //! What each begins with says what it is:
 //!
 //! | First byte | Then |
@@ -10,13 +11,15 @@
 //! | `q` | a request of 9P, which has its length |
 //! | `l` | two bytes of length, and what a program printed |
 //! | `e` | the number of a program in four bytes, two bytes of length, and its status |
-//! | `x` | nothing: no request will come any more |
+//! | `x` | nothing: the process that reads the requests has ended |
 //! | 128 to 255 | nothing: the look with this number has an answer |
 //!
-//! A write that is broken off could leave half a message, after which none could be read.  So the
-//! processes that get killed, which are those that look at files, write only one byte there.  Their
-//! answer goes on a pipe of its own, which is read after that byte came.  By then the answer is all
-//! made, and nothing that its writer still does can hang.
+//! An answer can be longer than that, so it goes on a pipe of its own, which is read after its byte
+//! came.  By then it is all made, and nothing that its writer still does can hang.
+//!
+//! The machine has few pipes, and what is started may run for days.  So all programs share one for
+//! what they print.  Its reader goes on when the plumber has ended, as a program would be ended
+//! too by the note for a print that nobody can read.
 //!
 //! The first process has descriptors for `/dev/null` as its standard ones, so that none of its own
 //! has a number that a program it starts wants.
@@ -51,6 +54,15 @@ const REPLY_MAX: u64 = 5000;
 
 /// The milliseconds to the next alarm, if one went off before the read that it was for.
 const AGAIN: u64 = 100;
+
+/// The milliseconds that a plumber may take to say that it is there.
+const SERVED_MAX: u64 = 5000;
+
+/// The milliseconds between looks at whether what was killed has ended.
+const ENDED_AGAIN: u64 = 250;
+
+/// What a mount says when nobody serves any more what is posted.
+const ERR_HUNGUP: &str = "mount connection closed";
 
 /// The most bytes of what a program prints that make one message.
 const PRINTED_MAX: usize = 1024;
@@ -90,12 +102,17 @@ pub struct Events {
     len: usize,
     taken: usize,
     looks: Vec<Look>,
+    /// The looks that were killed, with their pids.
+    killed: Vec<(u32, u64)>,
+    /// Where programs print.
+    output: File,
     token: u8,
     /// Where the plumber is posted.
     post: String,
 }
 
-fn handle(note: &str) -> bool {
+/// What to do with a note, for [`within`] and for ends of pipes that are closed.
+pub fn handle(note: &str) -> bool {
     if note == "alarm" {
         libr9::alarm(if IS_TIMED.load(Ordering::Relaxed) { AGAIN } else { 0 });
         return true;
@@ -114,31 +131,65 @@ fn within<T>(ms: u64, work: impl FnOnce() -> T) -> T {
     result
 }
 
-/// Start the process that does `work`, with the descriptor of `connection`.
+/// Start the first process, which has `connection` and is posted at `post`, and return when it can
+/// do `work`, or with the reason why not.
 pub fn start_first(
     connection: &File,
-    work: impl FnOnce() -> Result<(), Error>,
+    post: &str,
+    work: impl FnOnce(Events) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let (ready, to) = File::pipe()?;
     if let Forked::Parent(_) = libr9::fork(FIRST)? {
-        return Ok(());
+        drop(to);
+        let mut why = [0; PRINTED_MAX];
+        return match ready.read(&mut why)? {
+            0 => Ok(()),
+            len => Err(String::from_utf8_lossy(&why[..len]).as_ref().into()),
+        };
     }
-    let _ = libr9::on_note(handle);
-    let result = use_null(None)
-        .and_then(|()| {
-            close_but(&[connection]);
-            libr9::path_chdir("/")
-        })
-        .and_then(|()| work());
+    let events = use_null(None).and_then(|()| {
+        close_but(&[connection, &to]);
+        core::mem::forget(ready);
+        libr9::path_chdir("/")?;
+        Events::start(connection, post)
+    });
+    let result = match events {
+        Ok(events) => {
+            drop(to);
+            work(events)
+        }
+        Err(err) => {
+            let _ = to.write(err.as_str().as_bytes());
+            Err(err)
+        }
+    };
     libr9::exits(result.err().as_ref().map_or("", Error::as_str))
 }
 
-/// Whether a plumber serves what is posted at `path`.
+/// Whether a plumber serves what is posted at `path`, or an error if that can't be found out.
 pub fn is_served(path: &str) -> Result<bool, Error> {
-    if let Forked::Child = libr9::fork(libr9::RFPROC | libr9::RFNAMEG)? {
-        let mounted = libr9::mount_plumber_at(path);
-        libr9::exits(mounted.err().as_ref().map_or("", Error::as_str))
+    let child = match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG)? {
+        Forked::Parent(pid) => pid,
+        Forked::Child => {
+            let mounted = libr9::mount_plumber_at(path);
+            libr9::exits(mounted.err().as_ref().map_or("", Error::as_str))
+        }
+    };
+    match within(SERVED_MAX, libr9::wait) {
+        Ok(ended) if ended.status.is_empty() => Ok(true),
+        Ok(ended) if ended.status == ERR_HUNGUP => Ok(false),
+        Ok(ended) => Err(format!("{path}: {}", ended.status).as_str().into()),
+        Err(_) => {
+            kill(child);
+            Err(format!("{path} doesn't answer").as_str().into())
+        }
     }
-    Ok(libr9::wait()?.status.is_empty())
+}
+
+/// End the process `pid`, or have it end as soon as what it waits for lets it.
+fn kill(pid: u64) {
+    let control = File::open(&format!("#p/{pid}/ctl"), libr9::OWRITE);
+    let _ = control.and_then(|control| control.write(b"kill"));
 }
 
 /// Have `/dev/null` as the input, and `output` or that as the output and for errors.
@@ -184,13 +235,18 @@ pub fn write_replies(connection: &File, replies: &mut Vec<u8>) -> Result<(), Err
 }
 
 impl Events {
-    /// Start the process that passes on the requests from `connection`.
+    /// Start the processes that pass on the requests from `connection` and what programs print.
     pub fn start(connection: &File, post: &str) -> Result<Events, Error> {
         let (pipe, to) = File::pipe()?;
+        let (printed, output) = File::pipe()?;
+        start(DETACHED, &[&printed, &to], || pass_output(&printed, &to))?;
         start(DETACHED, &[connection, &to], || {
-            let result = pass_requests(connection, &to);
-            to.write(b"x")?;
-            result
+            start(libr9::RFPROC | libr9::RFFDG, &[connection, &to], || {
+                pass_requests(connection, &to)
+            })?;
+            close_but(&[&to]);
+            let _ = libr9::wait();
+            to.write(b"x")
         })?;
         Ok(Events {
             pipe,
@@ -199,6 +255,8 @@ impl Events {
             len: 0,
             taken: 0,
             looks: Vec::new(),
+            killed: Vec::new(),
+            output,
             token: 0,
             post: post.into(),
         })
@@ -209,6 +267,10 @@ impl Events {
         self.bytes.copy_within(self.taken..self.len, 0);
         self.len -= self.taken;
         self.taken = 0;
+        let ms = match (self.killed.is_empty(), ms) {
+            (true, ms) => ms,
+            (false, ms) => Some(ms.map_or(ENDED_AGAIN, |ms| ms.min(ENDED_AGAIN))),
+        };
         let wanted = loop {
             if let Some(wanted) = event_len(&self.bytes[..self.len])?
                 && wanted <= self.len
@@ -272,17 +334,23 @@ impl Events {
         }
     }
 
-    /// End the look for `id`.
+    /// End the look for `id`, which may take until the file server that it waits for answers.
     pub fn kill(&mut self, id: u32) {
         if let Some(at) = self.looks.iter().position(|look| look.id == id) {
             let pid = self.looks.swap_remove(at).pid;
-            let _ = File::open(&format!("#p/{pid}/ctl"), libr9::OWRITE)
-                .and_then(|control| control.write(b"kill"));
+            kill(pid);
+            self.killed.push((id, pid));
         }
     }
 
-    /// Start the program with the arguments `args`, its name first, and have its end told as that of
-    /// `id`.
+    /// A look that was killed and has ended since, each once.
+    pub fn gone(&mut self) -> Option<u32> {
+        let at = self.killed.iter().position(|(_, pid)| libr9::has_ended(*pid))?;
+        Some(self.killed.swap_remove(at).0)
+    }
+
+    /// Start the program with the arguments `args`, its name first, and have its end told as that
+    /// of `id`.
     pub fn run(&self, id: u32, args: &[Vec<u8>]) -> Result<(), Error> {
         let texts = args.iter().map(|arg| core::str::from_utf8(arg));
         let texts: Vec<_> =
@@ -290,9 +358,9 @@ impl Events {
         let (name, args) = texts.split_first().ok_or("no program")?;
         let path = if name.starts_with('/') { String::from(*name) } else { format!("/bin/{name}") };
         let flags = DETACHED | libr9::RFNAMEG | libr9::RFENVG | libr9::RFNOTEG;
-        start(flags, &[&self.to], || {
+        start(flags, &[&self.to, &self.output], || {
             let status = match libr9::mount_plumber_at(&self.post)
-                .and_then(|()| run_to_end(&path, args, &self.to))
+                .and_then(|()| run_to_end(&path, args, &self.output))
             {
                 Ok(status) => status,
                 Err(err) => err.as_str().into(),
@@ -306,9 +374,8 @@ impl Events {
 
     /// Show `text` in a menu of one item, or on the console if there are no windows.
     pub fn show(&self, text: &str) {
-        let has_windows = libr9::path_stat(SERVER).is_ok();
         let _ = start(DETACHED | libr9::RFNOTEG, &[], || {
-            if has_windows {
+            if libr9::path_stat(SERVER).is_ok() {
                 libr9::exec(MENU, &[text]);
             }
             let console = File::open("#c/cons", libr9::OWRITE)?;
@@ -380,23 +447,21 @@ fn pass_requests(connection: &File, to: &File) -> Result<(), Error> {
     }
 }
 
-/// Run a program, pass on what it prints, and return its status.
-fn run_to_end(path: &str, args: &[&str], to: &File) -> Result<String, Error> {
-    let (output, from) = File::pipe()?;
-    start(DETACHED, &[&output, to], || pass_output(&output, to))?;
-    if let Forked::Child = libr9::fork(libr9::RFPROC | libr9::RFFDG)? {
-        if let Err(err) = use_null(Some(&from)) {
+/// Run a program that prints on `output`, and return its status.  A note to its group ends no
+/// other.
+fn run_to_end(path: &str, args: &[&str], output: &File) -> Result<String, Error> {
+    if let Forked::Child = libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNOTEG)? {
+        if let Err(err) = use_null(Some(output)) {
             libr9::exits(err.as_str())
         }
         close_but(&[]);
         libr9::exec(path, args);
         libr9::exits(libr9::last_error().as_str())
     }
-    drop((output, from));
     Ok(libr9::wait()?.status)
 }
 
-/// Pass on what a program prints, for as long as somebody can print there.
+/// Pass on what programs print, for as long as one can print there.  Without a plumber it is lost.
 fn pass_output(output: &File, to: &File) -> Result<(), Error> {
     let mut message = [0; 3 + PRINTED_MAX];
     message[0] = b'l';
@@ -405,7 +470,7 @@ fn pass_output(output: &File, to: &File) -> Result<(), Error> {
             0 => return Ok(()),
             len => {
                 message[1..3].copy_from_slice(&(len as u16).to_le_bytes());
-                to.write(&message[..3 + len])?;
+                let _ = to.write(&message[..3 + len]);
             }
         }
     }

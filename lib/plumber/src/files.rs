@@ -10,8 +10,8 @@ use ninep::{DMDIR, DMEXCL, QTDIR, QTEXCL, Qid, Stat};
 use plumb::{ERR_LONG, ERR_RELATIVE, Reader};
 
 use crate::{
-    ERR_BUSY, ERR_EMPTY, ERR_IN_USE, ERR_USER, Open, Plumber, READERS_MAX, SENDERS_MAX, Task,
-    Writer,
+    ERR_BUSY, ERR_EMPTY, ERR_IN_USE, ERR_USER, Open, Plumber, READERS_MAX, SENDERS_MAX, TEXTS_MAX,
+    Task, Writer,
 };
 
 /// The name of the root in the directory around it.
@@ -280,6 +280,12 @@ impl Live for Plumber {
     }
 
     fn open(&mut self, node: Node, state: &mut State, mode: u8) -> Result<Node, String> {
+        let is_text = |open: &&Open| matches!(open, Open::Rules { .. } | Open::Text(_));
+        if matches!(node, Node::Rules | Node::Log)
+            && self.opened.values().filter(is_text).count() >= TEXTS_MAX
+        {
+            return Err(ERR_BUSY.into());
+        }
         let open = match node {
             Node::Outer | Node::Root | Node::One => return Ok(node),
             Node::Send | Node::Trial => {

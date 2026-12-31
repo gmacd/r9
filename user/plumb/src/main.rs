@@ -1,6 +1,6 @@
 //! Plan 9's `plumb`: send a message to the plumber, which has its rules say who gets it.
-//! `plumb [-n] [-a attributes] [-d port] [-s source] [-t type] [-w directory] text ...`, or with `-i`
-//! and no text all of the input.  The words of the text are joined with blanks.
+//! `plumb [-n] [-a attributes] [-d port] [-s source] [-t type] [-w directory] text ...`, or with
+//! `-i` and no text all of the input.  The words of the text are joined with blanks.
 //!
 //! Without options it is from `plumb`, of the type `text`, and names in it are from the current
 //! directory.  With `-i` it has the attribute `action=showdata`, unless `-a` gives an `action`.

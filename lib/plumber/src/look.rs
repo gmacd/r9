@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use plumb::{FileKind, Host, Message, Place, Rules};
 
-use crate::{ERR_CHILD, Job, Plumber, Task};
+use crate::{ERR_CHILD, Job, Plumber, Task, visible};
 
 /// What rules are said to be in that were written to the file `rules`.
 pub(crate) const RULES: &str = "rules";
@@ -157,6 +157,7 @@ impl Host for Looker<'_> {
 
 impl Looker<'_> {
     fn say(&mut self, line: &str) {
+        let line = visible(line);
         if self.report.len() + line.len() < REPORT_MAX {
             self.report.extend_from_slice(line.as_bytes());
             self.report.push(b'\n');

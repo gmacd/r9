@@ -284,3 +284,24 @@ It ran the first review's rules on 52 of its texts with a pattern matcher of its
 | What wasn't held any more was counted, so good rules were refused | only what is held |
 | `add` told wrong lines for a second write, and ports were lost with new rules | a first line, `only_ports` |
 | 21 of 61 mutations survived | tests for those that matter |
+
+## The review of the plumber (T4)
+
+2026-12-31, by an agent that hadn't seen it, with probes on `virt`. The state machine held up; the processes around it did not. Not fit to merge as it was:
+
+| Finding | What was done |
+|---|---|
+| A program killed with its group while it printed left half a message in the plumber's pipe, which then hung for good | the kernel puts a write of up to 8 KiB in a pipe whole or not at all; a started program has a note group of its own |
+| Looks at a file server that has stopped didn't end when killed, and took all pipes of the machine | they count until they are gone |
+| When the process that takes the requests was killed, every client hung | another waits for its end; a start gives up on a post after 5 s |
+| Two plumbers started at once could both run | a post is made only if there is none, and a number is taken only if another user has the name |
+| Any failed mount counted as a plumber that had ended, whose post was removed | only a closed connection does |
+| A program that printed after the plumber's end was ended by a note | what programs print is read until the last of them ends |
+| Each running program cost a pipe | one for all |
+| `trial` gave control characters as they were | marks, as in `log` |
+| The command said success when the plumber failed at its start | it waits until that is over |
+| 42 of 79 mutations survived | tests for those that matter |
+
+Left as it is: between the look at a dead post and its removal another plumber can post there. Its post is removed then, and it ends, as nobody can reach it; the other one stays.
+
+What users can see of each other: the arguments of a program are public in `/proc`, so a text that a rule gives to a program can be read there by others.

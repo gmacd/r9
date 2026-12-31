@@ -316,10 +316,12 @@ The line that is told is the one with the fault, and for a whole set its first. 
 - A child matches each message: it alone looks for files and reads rules. **It gives back what the message became and what would be started, and does nothing itself.** The write to `send` waits for that (`Outcome::Waits`).
 - **The plumber decides**, as only it knows whether a port is open or *starting*. Then a second kind of child starts the program, which the limit of 2 seconds doesn't touch, waits for its end and tells the status. So two clicks start one editor.
 - The children are processes with a memory of their own, though r9 can share it now: one that hangs in a mount would hold up the end of the whole plumber else.
-- After 2 seconds the sender gets `the plumber's look at the files takes too long`. The child is killed. At most 4 children match at once. Messages wait for one that is free, for the same 2 seconds from their write on, so with 4 that are stuck each is refused with that reason.
+- After 2 seconds the sender gets `the plumber's look at the files takes too long`. The child is killed. At most 4 children match at once. **One that was killed counts until it is really gone**: a child that waits for a file server which answers nothing can't end, and holds one of the machine's 32 pipes. Messages wait for one that is free, for the same 2 seconds from their write on, so with 4 that are stuck each is refused with that reason.
 - **Where it is mounted**: the tree `mnt` of the post has one directory, `plumb`, and is mounted before `/mnt`, so that this keeps what else it has: `mount -b /srv/plumb.ann /mnt mnt`. The child that starts a program does that first, in a name space of its own, so that the program can open its port. The plumber itself never has that mount.
 - **What the plumber waits for** is one pipe. A process passes on the requests of its connection, and those that started a program tell its end and what it prints. For limits of time the read of that pipe has an alarm.
-- **A child that looks at files can be killed in the middle of a write**, which would leave half a message in that pipe. So it writes only one byte there, and its answer on a pipe of its own, which the plumber reads after that byte. No file has these pipes, so nobody else can answer.
+- **A message in that pipe is one write of at most 8 KiB, which the kernel puts in whole or not at all**, so a kill can't leave a half one, after which none could be read. An answer can be longer, so a child writes one byte there, and its answer on a pipe of its own, which the plumber reads after that byte. No file has these pipes, so nobody else can answer.
+- Another process waits for the end of the one that takes the requests, and tells it; the plumber ends then, and who waits for it gets an error.
+- All programs that are started print on one pipe. Its reader goes on when the plumber has ended, since a program whose print nobody can read gets a note that ends it.
 - For rules a child gives back the files that it read, by name, within the limits of 7.3, and the plumber reads the rules in them; so a trial can name file and line.
 
 **The files**, in a tree that only the owner can attach:
@@ -351,7 +353,7 @@ The line that is told is the one with the fault, and for a whole set its first. 
 - What the last reader leaves unread when it closes goes back to what is kept, for the same 30 seconds, and a message that was read in part is given from its start.
 - At most 4 programs are being started at once: one counts until it opened its port, ended, or 30 seconds are over, so a page that stays open doesn't count for long. `/dev/null` is their input, and what they print goes to `log`.
 
-**Limits**: 16 half messages, 64 ports, 32 readers, 4 MiB for all that is kept.
+**Limits**: 16 half messages, 64 ports, 32 readers, 16 open files of `rules` and `log`, whose text each has as it was at the open, 4 MiB for all that is kept.
 
 ### 7.5 Its place in `/srv`
 
