@@ -104,3 +104,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-109 | Another user who makes names in a loop still keeps windows away | open |
 | S-120 | A write to the SD controller's clock register could be lost while the card's clock is slow | open, never seen |
 | S-121 | A program can't ask how much memory is free | open |
+| S-123 | A test of the TFTP server failed when its thread was late | closed |
