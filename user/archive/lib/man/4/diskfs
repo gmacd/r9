@@ -82,9 +82,9 @@ One that is there gets a new name, which is printed, and only the user can read 
 The disk is repaired first, and isn't served meanwhile or after.
 Copy it before.
 If the power goes in the middle, the same command does the rest.
-When all is done
+When nothing is left to do
 .B -o
-says that 0 files would be given and closed.
+says that all is done.
 An
 .B /adm
 that is there says nothing by itself, as it may be an old one.

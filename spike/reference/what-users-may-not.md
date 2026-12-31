@@ -31,13 +31,16 @@ What does change for you:
 
 ## The step for your card
 
-Your files are `none`'s today, and the directories are open to everybody. One command gives the whole card to you. You type it on the PC, as r9 uses the card whenever it runs from it. Do it right before the first start of the r9 that checks permissions, and start no older r9 on the card afterwards: that checks nothing, so anybody could change the owners again.
+Your files are `none`'s today, and the directories are open to everybody. One command gives the whole card to you. You type it on the PC, as r9 uses the card whenever it runs from it. **Not yet:** a new r9 comes as an image of the whole card today, and writing that loses all files on it. How the r9 that checks permissions gets onto your card without that comes with M20-T10, and these steps are for that day. If you want a new image and no old files, you don't need them.
+
+Do it right before the first start of the r9 that checks permissions, and start no older r9 on the card afterwards: that checks nothing, so anybody could change the owners again.
 
 1. Halt r9, put the card into the PC, and find its name, as `checkpoints/S-69.md` says: it must be the card of 16039018496 bytes. Below it is `/dev/sdX`.
-2. Copy it, with the `dd` that is there.
-3. `cargo build -p xtask`, and then `sudo target/debug/xtask give r9 /dev/sdX`. The `sudo` is needed because a card belongs to root. This changes nothing. It prints the size, which must be that of step 1, how many files would become yours, how many others can write now, and under which name an `/adm` that is there would be kept.
-4. `sudo target/debug/xtask give --write r9 /dev/sdX` does it.
-5. Take the card out, put it in again, and type the command of step 3 once more. It must say that it would give 0 files and close 0, and name no old `/adm`. Then all is on the card.
+2. If the PC has mounted a part of the card by itself, unmount it with `sudo umount /dev/sdX1`, and don't eject it. A command that says `Device or resource busy` wants that.
+3. Copy the card with the `dd` that is there, twice: one copy to keep, and one to try steps 4 and 5 on, with its path in place of `/dev/sdX`, and then step 4 again.
+4. `cargo build -p xtask`, and then `sudo target/debug/xtask give r9 /dev/sdX`. The `sudo` is needed because a card belongs to root. This changes nothing. It prints the size, which must be that of step 1, how much of it is for the files of r9, which must be less than the 512 MiB that you copied, how many files would become yours, how many others can write now, and under which name an `/adm` that is there would be kept.
+5. `sudo target/debug/xtask give --write r9 /dev/sdX` does it.
+6. Take the card out, put it in again, unmount it as in step 2, and type the command of step 4 once more. It must say `all is done`. If it doesn't, do step 5 again.
 
 What it does:
 
@@ -48,4 +51,4 @@ What it does:
 - If the power goes in the middle, or it ends with an error, type the same command again. If the card is too full, it says so before it changes anything.
 - Done again later it does all of it again: passwords and groups that you have set since are then in `/adm.old` or `/adm.old1`, and no longer count.
 
-It refuses a card that is mounted on the PC. It can't see that QEMU has an image open, so don't use it on one that runs. On the copy you can try it first, without `sudo`. In r9 `diskfs -o` and `diskfs -O` do the same to a disk that isn't in use.
+It refuses a card that is mounted on the PC. It can't see that QEMU has an image open, so don't use it on one that runs. In r9 `diskfs -o` and `diskfs -O` do the same to a disk that isn't in use.

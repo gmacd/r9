@@ -734,7 +734,7 @@ period, the next tick comes at once, but how much is left varies, so that doesn'
 
 - The plan was to close the directories. The files are closed too: one that others can write, such as a script in `/bin`, is as good a way in as a directory. No mode of before meant anything, so nothing is lost but the bit itself, which `chmod` sets again.
 - The new `/adm` is made as `/adm.new` and gets its name last, in one write. So once the old one is aside, a disk that was cut has no `/adm`, and the same command ends the work.
-- An `/adm` that is there proves nothing. It may be an old one that the step hasn't reached, and an older r9, which serves with `-a`, lets anybody change the owners afterwards. No sign on the disk can change that. What shows that the step is done is a second look: 0 files to give, and 0 to close. It goes through all inodes, so `init` can't do it at each start (T10).
+- An `/adm` that is there proves nothing. It may be an old one that the step hasn't reached, and an older r9, which serves with `-a`, lets anybody change the owners afterwards. No sign on the disk can change that. What shows that the step is done is a second look, which then says `all is done`: each file is the user's and closed, and `/adm` is just what the step makes. It goes through all inodes, so `init` can't do it at each start (T10).
 - An `/adm` that is there becomes `/adm.old`, 700, as it may hold passwords. One that has only what the step itself writes is removed: that is what a cut leaves, and a second run.
 - The user gets `nologin`, as there is no password yet that they could type.
 - It can be done on the host because the card is in use whenever r9 runs from it.

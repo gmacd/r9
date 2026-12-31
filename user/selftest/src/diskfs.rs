@@ -196,9 +196,7 @@ fn check_users() {
     }
     capture(DISKFS, &["-O", "r9", IMAGE], b"").expect_ok(&say("gave", "closed", "made", ""));
     capture(DISKFS, &["-o", "r9", IMAGE], b"").expect_ok(&format!(
-        "diskfs: {IMAGE}: would give 0 of 7 files and directories to r9\n\
-         diskfs: {IMAGE}: would close 0 of them that others could write\n\
-         diskfs: {IMAGE}: would make /adm new, with r9 as the owner of the machine\n{end}"
+        "diskfs: {IMAGE}: all is done: 7 files and directories are r9's, and /adm is right\n"
     ));
     as_ann("-s", || {
         for name in ["own", "shared", "open", "new", "adm/users", "adm/owner", "adm/keys"] {

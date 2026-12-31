@@ -160,14 +160,15 @@ fn hand_over(file: &str, user: &str, is_done: bool) -> Result<(), Error> {
         checked => checked.map(|_| false)?,
     };
     let mut fs = Fs::mount(disk)?;
-    let does =
+    let mut does =
         if is_done { fs.hand_over(user, Clock::open().now())? } else { fs.plan_hand_over(user)? };
     let start = format!("diskfs: {file}: ");
     if needs_repair {
         libr9::println!("{start}would repair the file system first, which may change the numbers");
     }
+    does.is_complete &= !needs_repair;
     libr9::print!("{}", does.describe(&start, user, is_done));
-    if !is_done {
+    if !is_done && !does.is_complete {
         libr9::println!("{start}nothing is changed: copy the disk, then -O does it");
     }
     Ok(())

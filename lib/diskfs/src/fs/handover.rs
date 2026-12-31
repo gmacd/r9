@@ -43,13 +43,14 @@ pub const ERR_NO_ROOM: &str = "too full: the new /adm takes up to 6 blocks and 4
 
 /// The error for a root in which two files have one name, of those that this step uses.
 pub const ERR_TWO_NAMES: &str = "two files in the root have one name that begins with adm: serve the \
-    disk with -a and remove one";
+    disk with -a and rename one";
 
 /// The error for a disk on which all names for the old `/adm` are taken.
 pub const ERR_NAMES: &str = "all names from adm.old to adm.old999 are taken: remove one";
 
 /// The error for a disk that isn't as it was written.
-pub const ERR_NOT_GIVEN: &str = "a file is still another user's, or open to others";
+pub const ERR_NOT_GIVEN: &str = "the disk isn't right after it was written: a file \
+    is another user's or open to others, or /adm isn't what it should be";
 
 /// What [`Fs::hand_over`] does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,6 +61,9 @@ pub struct HandOver {
     pub others: usize,
     /// How many of them others could write, by their modes.
     pub open: usize,
+    /// Whether nothing of this is left to do: no file is another's or open to others, and `/adm` is just
+    /// what this makes.
+    pub is_complete: bool,
     /// The new name of the `/adm` that was there, unless there was nothing of anybody's in it.
     pub old: Option<String>,
 }
@@ -67,6 +71,12 @@ pub struct HandOver {
 impl HandOver {
     /// What was done for `user`, or would be, in lines that begin with `start`.
     pub fn describe(&self, start: &str, user: &str, is_done: bool) -> String {
+        if self.is_complete && !is_done {
+            let files = self.files;
+            return format!(
+                "{start}all is done: {files} files and directories are {user}'s, and /adm is right\n"
+            );
+        }
         let [gave, closed, made] = match is_done {
             true => ["gave", "closed", "made"],
             false => ["would give", "would close", "would make"],
@@ -89,6 +99,8 @@ type Text = (&'static str, String, u32);
 struct Found {
     /// The `/adm` that is there, and whether that has only what this writes.
     adm: Option<(Id, bool)>,
+    /// Whether that is whole, and `adm`'s with the right modes.
+    is_made: bool,
     /// A new directory that was begun, and the name for this one.
     begun: Option<Id>,
     unfinished: String,
@@ -136,7 +148,7 @@ impl<D: Device> Fs<D> {
         self.check_given(user, &own)?;
         self.rename(own[0], GROUPS[0], by)?;
         let is_whole = self.look_up(GROUPS[0])? == Some(own[0])
-            && self.find_own(own[0], user, &mut Vec::new())?
+            && self.is_made(own[0], user)?
             && matches!(self.find_groups()?, (Some(_), true));
         if is_whole { Ok(plan) } else { Err(ERR_NOT_GIVEN) }
     }
@@ -167,6 +179,8 @@ impl<D: Device> Fs<D> {
         if free < FILES_WANTED || blocks < wanted {
             return Err(ERR_NO_ROOM);
         }
+        plan.is_complete =
+            found.is_made && found.begun.is_none() && (plan.others, plan.open) == (0, 0);
         plan.old = found.adm.filter(|&(_, is_own)| !is_own).map(|_| found.old.clone());
         Ok((found, plan))
     }
@@ -177,6 +191,10 @@ impl<D: Device> Fs<D> {
         let adm = match self.look_up(GROUPS[0])? {
             Some(id) => Some((id, self.find_own(id, user, &mut own)?)),
             None => None,
+        };
+        let is_made = match adm {
+            Some((id, true)) => self.is_made(id, user)?,
+            _ => false,
         };
         let (mut begun, mut unfinished) = (None, None);
         for name in names(UNFINISHED) {
@@ -198,35 +216,67 @@ impl<D: Device> Fs<D> {
             }
         }
         let (unfinished, old) = (unfinished.ok_or(ERR_NAMES)?, old.ok_or(ERR_NAMES)?);
-        Ok(Found { adm, begun, unfinished, old, own, has_place })
+        let has_place = has_place || begun.is_some() || adm.is_some_and(|(_, is_own)| is_own);
+        Ok(Found { adm, is_made, begun, unfinished, old, own, has_place })
     }
 
     /// Fail if two entries of the root have one name that begins as [`GROUPS`] does, which no change of
-    /// a file makes, and give whether there is a place for one more name.
+    /// a file makes, and give whether there is a place for one more name.  One in a block without names
+    /// doesn't count, as the block may not be there.
     fn look_at_root(&mut self) -> Result<bool, &'static str> {
         let root = self.read_inode(ROOT_INO)?;
         let mut has_place = false;
-        for at in 0..blocks_in(root.length) * SLOTS {
-            let Some(entry) = self.read_entry(&root, at)? else {
-                has_place = true;
-                continue;
-            };
-            let name = entry.name();
-            if name.starts_with(GROUPS[0])
-                && self.find(&root, Want::Name(name))?.entry.is_none_or(|(first, _)| first != at)
-            {
-                return Err(ERR_TWO_NAMES);
+        for block in 0..blocks_in(root.length) {
+            let mut names = 0;
+            for at in block * SLOTS..(block + 1) * SLOTS {
+                let Some(entry) = self.read_entry(&root, at)? else { continue };
+                names += 1;
+                let name = entry.name();
+                if name.starts_with(GROUPS[0])
+                    && self
+                        .find(&root, Want::Name(name))?
+                        .entry
+                        .is_none_or(|(first, _)| first != at)
+                {
+                    return Err(ERR_TWO_NAMES);
+                }
             }
+            has_place |= (1..SLOTS).contains(&names);
         }
         Ok(has_place)
     }
 
     /// The file `name` of the root, if there is one.
     fn look_up(&mut self, name: &str) -> Result<Option<Id>, &'static str> {
-        match self.walk(ROOT, name) {
+        self.look_in(ROOT, name)
+    }
+
+    fn look_in(&mut self, dir: Id, name: &str) -> Result<Option<Id>, &'static str> {
+        match self.walk(dir, name) {
             Err(ERR_NOENT) => Ok(None),
             id => id.map(Some),
         }
+    }
+
+    /// Whether `dir`, which has nothing but what this writes, has all of it for `user`, as `adm`'s and
+    /// with the modes that this gives.
+    fn is_made(&mut self, dir: Id, user: &str) -> Result<bool, &'static str> {
+        let mut is_right = self.is_keepers(dir, DMDIR | 0o755)?;
+        for (name, text, mode) in texts(user) {
+            let Some(id) = self.look_in(dir, name)? else { return Ok(false) };
+            let mut data = [0; 128];
+            let len = self.read(id, 0, &mut data)?;
+            is_right &= data[..len] == *text.as_bytes() && self.is_keepers(id, mode)?;
+        }
+        Ok(is_right)
+    }
+
+    /// Whether the file is `adm`'s in each way, with just this mode.
+    fn is_keepers(&mut self, id: Id, mode: u32) -> Result<bool, &'static str> {
+        let (_, inode) = self.inode(id)?;
+        let is_whose =
+            [inode.uid, inode.gid, inode.muid].iter().all(|name| name.as_str() == KEEPER);
+        Ok(is_whose && inode.mode == mode)
     }
 
     /// Whether `dir` is a directory with nothing but what this writes, for `user` or whoever its file of
@@ -243,7 +293,8 @@ impl<D: Device> Fs<D> {
             Err(_) => 0,
         };
         let named = core::str::from_utf8(&data[..named]).ok().and_then(|text| text.split_once(' '));
-        let texts = texts(named.map_or(user, |(name, _)| name));
+        let named = named.map(|(name, _)| name).filter(|name| fileserver::is_user(name));
+        let texts = texts(named.unwrap_or(user));
         let mut found = Vec::new();
         found.push(ino);
         for at in 0..blocks_in(inode.length) * SLOTS {

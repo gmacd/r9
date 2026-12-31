@@ -359,8 +359,10 @@ pub fn give(image: &Path, user: &str, is_done: bool, out: &mut impl Write) -> Re
     let mut fs = Fs::mount(disk).map_err(named)?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as u32;
     let does = if is_done { fs.hand_over(user, time) } else { fs.plan_hand_over(user) };
-    write!(out, "{}", does.map_err(named)?.describe(&start, user, is_done))?;
-    if !is_done {
+    let mut does = does.map_err(named)?;
+    does.is_complete &= found.repairable == 0;
+    write!(out, "{}", does.describe(&start, user, is_done))?;
+    if !is_done && !does.is_complete {
         writeln!(out, "{start}nothing is changed: copy the disk, then --write does it")?;
     }
     Ok(())
@@ -593,7 +595,11 @@ mod tests {
             assert_eq!(done.split_once(' ').unwrap().1, plan.splitn(3, ' ').nth(2).unwrap());
         }
         assert!(check(image, false).0.unwrap().ends_with("nothing wrong"));
-        assert!(say(false).unwrap().contains("\nwould give 0 of 1 files"));
+        assert!(
+            say(false)
+                .unwrap()
+                .ends_with("all is done: 1 files and directories are ann's, and /adm is right\n")
+        );
         let mut fs = Fs::mount(Image::new(File::open(image).unwrap()).unwrap()).unwrap();
         let adm = fs.walk(ROOT, "adm").unwrap();
         let owner = fs.walk(adm, "owner").unwrap();

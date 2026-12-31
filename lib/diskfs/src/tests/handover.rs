@@ -92,7 +92,8 @@ fn assert_given(fs: &mut Fs<Disk>, want: &Files) {
             assert_eq!(stat.mode & 0o022, 0, "{path}");
         });
     }
-    let groups = fs.new_groups().unwrap().expect("they are read");
+    let mut started = Fs::mount(fs.dev.clone()).unwrap();
+    let groups = started.new_groups().unwrap().expect("they are read");
     assert!(groups.has_leader("adm", "adm") && groups.has_leader(USER, USER));
     assert!(!groups.has_leader("adm", USER) && !groups.has_member("adm", USER));
     for group in ["adm", USER] {
@@ -109,7 +110,10 @@ fn a_disk_is_given_whole() {
     fs.dev.log = Some(Vec::new());
     let plan = fs.plan_hand_over(USER).unwrap();
     assert_eq!(fs.dev.log.take(), Some(vec![]));
-    assert_eq!(plan, HandOver { files: files.len() + 1, others: 6, open: 6, old: None });
+    assert_eq!(
+        plan,
+        HandOver { files: files.len() + 1, others: 6, open: 6, is_complete: false, old: None }
+    );
     let modes = |fs: &mut Fs<Disk>| {
         let mut mode = |path: &String| {
             let id = find(fs, path);
@@ -123,7 +127,10 @@ fn a_disk_is_given_whole() {
     let closed: Vec<_> = before.iter().map(|mode| mode.map(|mode| mode & !0o022)).collect();
     assert_eq!(modes(&mut fs), closed);
     let after = fs.plan_hand_over(USER).unwrap();
-    assert_eq!(after, HandOver { files: files.len() + 1, others: 0, open: 0, old: None });
+    assert_eq!(
+        after,
+        HandOver { files: files.len() + 1, others: 0, open: 0, is_complete: true, old: None }
+    );
 }
 
 /// No `/adm` from before counts, whatever its owners and modes say.  It is kept for the user alone,
@@ -222,6 +229,9 @@ fn a_cut_in_a_hand_over_does_no_harm() {
             repair_disk(&mut now).unwrap();
             let mut now = Fs::mount(now).unwrap();
             let files = all_files(&mut now);
+            if now.plan_hand_over(USER).unwrap().is_complete {
+                assert_given(&mut now, &want);
+            }
             if files.contains_key("/adm") && files != before {
                 assert_given(&mut now, &want);
             }
@@ -246,12 +256,93 @@ fn a_cut_in_a_hand_over_does_no_harm() {
     }
 }
 
+/// Only a disk with the whole `/adm` that this makes is said to be done.
+#[test]
+fn a_disk_that_is_not_done_is_not_said_to_be() {
+    let is_complete = |fs: &mut Fs<Disk>| fs.plan_hand_over(USER).unwrap().is_complete;
+    let mut fs = new_fs(200);
+    set(&mut fs, ROOT, USER, DMDIR | 0o755);
+    assert!(!is_complete(&mut fs), "there is no /adm");
+    hand(&mut fs).unwrap();
+    assert!(is_complete(&mut fs));
+    let disk = fs.dev.clone();
+    type Change = fn(&mut Fs<Disk>);
+    let changes: [Change; 9] = [
+        |fs| {
+            let id = find(fs, "/adm");
+            set(fs, id, "adm", DMDIR | 0o777);
+        },
+        |fs| {
+            let id = find(fs, "/adm");
+            set(fs, id, "eve", DMDIR | 0o755);
+        },
+        |fs| {
+            let id = find(fs, "/adm/keys");
+            set(fs, id, "adm", 0o644);
+        },
+        |fs| {
+            let id = find(fs, "/adm/keys");
+            fs.remove(id, BY).unwrap();
+        },
+        |fs| {
+            for name in ["owner", "users"] {
+                let id = find(fs, &format!("/adm/{name}"));
+                fs.set_len(id, 0, BY).unwrap();
+                set(fs, id, "adm", 0o644);
+            }
+        },
+        |fs| {
+            for (name, text) in [
+                ("owner", "r9:eve:eve\n3:x nologin\n"),
+                ("users", "1:adm:adm:\n2:r9:eve:eve\n3:x:r9:eve:eve\n3:x:\n"),
+            ] {
+                let id = find(fs, &format!("/adm/{name}"));
+                fs.set_len(id, 0, BY).unwrap();
+                fs.write(id, 0, text.as_bytes(), BY).unwrap();
+                set(fs, id, "adm", 0o644);
+            }
+        },
+        |fs| {
+            let id = add(fs, "more", b"");
+            set(fs, id, "eve", 0o644);
+        },
+        |fs| {
+            let id = add(fs, "more", b"");
+            set(fs, id, USER, 0o664);
+        },
+        |fs| {
+            let id = fs.create(ROOT, "adm.new", DMDIR | 0o755, BY).unwrap();
+            set(fs, id, "adm", DMDIR | 0o755);
+        },
+    ];
+    for (at, change) in changes.iter().enumerate() {
+        let mut fs = Fs::mount(disk.clone()).unwrap();
+        change(&mut fs);
+        set(&mut fs, ROOT, USER, DMDIR | 0o755);
+        assert!(!is_complete(&mut fs), "change {at}");
+        hand(&mut fs).unwrap();
+        assert!(is_complete(&mut fs), "change {at}");
+    }
+    let mut fs = Fs::mount(disk).unwrap();
+    assert!(!fs.plan_hand_over("ann").unwrap().is_complete);
+}
+
 /// A disk that is nearly full is refused before anything is written, or else can always be ended,
 /// also for another user, and also when the root has to grow by a block of pointers.
 #[test]
 fn a_cut_on_a_full_disk_can_be_ended() {
+    for (names, has_old) in [(0, false), (0, true), (1, false), (2, false), (2, true), (3, true)] {
+        cut_when_full(DIRECT * 8 - names, has_old);
+    }
+}
+
+/// Cut the step on disks with ever less room, whose root has `names` names.
+fn cut_when_full(names: usize, has_old: bool) {
     let mut fs = new_fs(400);
-    for at in 0..DIRECT * 8 {
+    if has_old {
+        forge(&mut fs);
+    }
+    for at in 0..names - usize::from(has_old) {
         fs.create(ROOT, &format!("n{at}"), 0o666, BY).unwrap();
     }
     let fill = find(&mut fs, "/n0");
@@ -264,6 +355,7 @@ fn a_cut_on_a_full_disk_can_be_ended() {
     while fs.free_blocks() > 0 {
         let mut now = Fs::mount(fs.dev.clone()).unwrap();
         let before = all_files(&mut now);
+        let before = if has_old { moved(&before, "adm.old") } else { before };
         now.dev.log = Some(Vec::new());
         let result = hand(&mut now);
         let writes = now.dev.log.take().unwrap();
@@ -278,14 +370,14 @@ fn a_cut_on_a_full_disk_can_be_ended() {
                 let mut other = disk.clone();
                 repair_disk(&mut other).unwrap();
                 let mut other = Fs::mount(other).unwrap();
-                assert_eq!(other.hand_over("ann", TIME).map(|does| does.old), Ok(None));
+                other.hand_over("ann", TIME).unwrap();
                 assert!(others(&all_files(&mut other)) == before);
             }
         }
         fs.write(fill, at, &[1; BLOCK], BY).unwrap();
         at += BLOCK as u64;
     }
-    assert!((1..9).contains(&refused));
+    assert!((1..9).contains(&refused), "{names} {refused}");
 }
 
 /// Two entries of one name, as only a change of the disk's own bytes makes, are refused before anything
