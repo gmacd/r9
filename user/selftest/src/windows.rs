@@ -7,6 +7,8 @@ use alloc::vec::Vec;
 
 use libr9::screen::{Flipped, PIXEL_LEN, Pixels, RESIZED, Screen, open_window};
 use libr9::{Dir, Error, File, Forked, ORDWR, OREAD};
+use ninep::msg::{Qids, R, T};
+use ninep::{QTDIR, Qid};
 
 use super::harness::{capture, expect, read_file, try_read_file, try_write_file, write_file};
 use super::interrupt::wait_asleep;
@@ -146,6 +148,7 @@ pub fn check(screen: &Screen) {
     check_resize(&screen);
     check_text_resized(&screen);
     check_flood(&screen);
+    check_note_groups();
     check_interrupt();
     check_burst();
     check_hangup();
@@ -562,6 +565,136 @@ fn check_flood(screen: &Shown) {
     end(&[listener]);
     write_file(&format!("/proc/{flood}/ctl"), b"kill");
     expect(libr9::wait().is_ok(), "the program that prints is lost");
+}
+
+/// A window's notes get to its program, also to that of another user, and to no process that only its
+/// `consctl` names.
+fn check_note_groups() {
+    let start = |spec: &str, user: &str, named: Option<u64>| {
+        let Ok((said, say)) = File::pipe() else { libr9::exits("selftest: no pipe") };
+        let groups = libr9::RFFDG | libr9::RFNAMEG | libr9::RFENVG | libr9::RFNOTEG;
+        let pid = super::notes::child(groups, || {
+            let identity = File::open("/dev/user", ORDWR);
+            let used = File::open("/srv/wsys", ORDWR)
+                .and_then(|server| open_window(&server, spec))
+                .and_then(|()| identity?.write(user.as_bytes()))
+                .and_then(|()| File::open("/dev/cons", OREAD))
+                .and_then(|console| {
+                    let group = named.map_or_else(libr9::own_pid, Ok)?;
+                    let consctl = File::open("/dev/consctl", libr9::OWRITE)?;
+                    consctl.write(format!("notegroup {group}").as_bytes())?;
+                    say.write(b"open")?;
+                    libr9::sleep(100 * PATIENCE_MS as u64);
+                    drop(console);
+                    Ok(())
+                });
+            used.unwrap_or_else(|err| libr9::fail("a window's program", err));
+            libr9::exits("no note came")
+        });
+        drop(say);
+        expect(said.read(&mut [0; 8]) == Ok(4), "a window's program has ended");
+        pid
+    };
+    let owner = libr9::own_user().unwrap_or_else(|err| libr9::fail("/dev/user", err));
+    let is_running = |pid| libr9::process(pid).is_ok_and(|process| process.is_some());
+    let ends = |pid, what: &str| {
+        let ended = libr9::wait().unwrap_or_else(|err| libr9::fail(what, err));
+        if ended.pid != pid || ended.status != "hangup" {
+            let (other, status) = (ended.pid, ended.status);
+            libr9::println!("windows: {other} ended, not {pid}, or not by the note: {status}");
+            expect(false, what);
+        }
+    };
+    let first = start("-r 20 60 100 80", &owner, None);
+    let other = start("-r 200 60 100 80", "none", Some(first));
+    tell("200 60 100 80 ", "wctl", "delete");
+    let (fooled, number) = hold_forged();
+    let forger = start("-r 200 60 100 80", "none", Some(fooled));
+    let stat = with_file("200 60 100 80 ", "cons", libr9::path_stat);
+    expect(number.write(&stat.qid.path.to_le_bytes()).is_ok(), "nobody waits for the number");
+    expect(number.read(&mut [0; 8]) == Ok(4), "the forged file doesn't open");
+    tell("200 60 100 80 ", "wctl", "delete");
+    let last = start("-r 200 200 100 80", "ann", None);
+    tell("200 200 100 80 ", "wctl", "delete");
+    ends(last, "another program than the window's ended, or it did without the note");
+    libr9::sleep(100);
+    expect(is_running(first), "a note reached a process that doesn't use the window");
+    expect(
+        is_running(fooled),
+        "a note reached one that has a file with the number of the window's",
+    );
+    tell("20 60 100 80 ", "wctl", "delete");
+    ends(first, "a window's note doesn't reach its program");
+    for pid in [other, forger, fooled] {
+        write_file(&format!("/proc/{pid}/ctl"), b"kill");
+        expect(libr9::wait().is_ok(), "a program without a window is lost");
+    }
+}
+
+/// A process of the host's owner that waits for a number, and then opens a file with it that a server
+/// of `none`'s has.  It says when that is open.
+fn hold_forged() -> (u64, File) {
+    let Ok((ours, theirs)) = File::pipe() else { libr9::exits("selftest: no pipe") };
+    let groups = libr9::RFFDG | libr9::RFNAMEG | libr9::RFENVG | libr9::RFNOTEG;
+    let pid = super::notes::child(groups, || {
+        let mut path = [0; 8];
+        expect(theirs.read(&mut path) == Ok(8), "no number came");
+        let Ok((wire, end)) = File::pipe() else { libr9::exits("selftest: no pipe") };
+        super::notes::child(groups, || {
+            let _ = File::from_fd(wire.fd()).close();
+            write_file("/dev/user", b"none");
+            forge(&end, u64::from_le_bytes(path));
+            libr9::exits("")
+        });
+        drop(end);
+        let mounted = libr9::path_mount(&wire, "/mnt", libr9::MREPL, None);
+        let file = mounted.and_then(|()| File::open("/mnt/cons", OREAD));
+        let file = file.unwrap_or_else(|err| libr9::fail("/mnt/cons", err));
+        expect(theirs.write(b"open").is_ok(), "nobody waits for the file");
+        libr9::sleep(100 * PATIENCE_MS as u64);
+        drop(file);
+        libr9::exits("no note came")
+    });
+    drop(theirs);
+    (pid, ours)
+}
+
+/// Serve a directory in which each name is a file with the number `path`, until `wire` ends.
+fn forge(wire: &File, path: u64) {
+    let root = Qid { path: 0, version: 0, ty: QTDIR };
+    let file = Qid { path, version: 0, ty: 0 };
+    let (mut request, mut reply) = ([0; 1024], [0; 1024]);
+    let mut have = 0;
+    loop {
+        let len = ninep::msg::message_len(&request[..have]).unwrap_or(usize::MAX);
+        if have < len {
+            match wire.read(&mut request[have..]) {
+                Ok(more @ 1..) => have += more,
+                _ => return,
+            }
+            continue;
+        }
+        let taken = len;
+        let Ok((tag, message)) = T::decode(&request[..len]) else { return };
+        let answer = match message {
+            T::Version { version, .. } => R::Version { msize: 1024, version },
+            T::Attach { .. } => R::Attach { qid: root },
+            T::Walk { names, .. } => {
+                let qids = [file; 1];
+                R::Walk { qids: Qids::new(&qids[..names.as_slice().len().min(1)]).unwrap() }
+            }
+            T::Open { .. } => R::Open { qid: file, iounit: 0 },
+            T::Clunk { .. } => R::Clunk,
+            T::Flush { .. } => R::Flush,
+            _ => R::Error { name: "permission denied" },
+        };
+        let Ok(len) = answer.encode(tag, &mut reply) else { return };
+        if wire.write(&reply[..len]).is_err() {
+            return;
+        }
+        request.copy_within(taken..have, 0);
+        have -= taken;
+    }
 }
 
 /// Write `message` to `file` of the window whose `wctl` starts with `place`.

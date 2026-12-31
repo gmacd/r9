@@ -371,7 +371,7 @@ fn builtins_are_as_the_manual_says() {
         ("fn cd {echo mine}; builtin cd /; pwd; cd", "/\nmine\n", "", ""),
         ("none; echo $status", "file does not exist\n", "rc: none: file does not exist\n", ""),
         ("/bin/echo a", "a\n", "", ""),
-        ("d/in", "", "rc: d/in: exec header invalid\n", "exec header invalid"),
+        ("d/in", "", "rc: d/in: file is not executable\n", "file is not executable"),
         (
             "path=/other; tool; echo $status",
             "",

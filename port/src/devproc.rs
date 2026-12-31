@@ -66,7 +66,8 @@
 //! Whoever reads it must be allowed to control all of them.  `fd`
 //! has the name of the current directory, and then a line for each descriptor: its number, `r`,
 //! `w` or `rw`, the letter of the device, which of its trees the file is in, the file's qid, the
-//! most that one call moves, the offset, and the name.  `text` is the file that the process runs,
+//! most that one call moves, the offset, the number of the connection by which it is mounted, 0 if it
+//! isn't, and the name.  `text` is the file that the process runs,
 //! which its last exec opened; it reads whatever became of the name since.  `ns` has the commands
 //! that make the name space again, as [`Nspace::binds`](crate::namespace::Nspace::binds) says, with
 //! the names as `rc` takes them, and then `cd` and the current directory.  One that is kept after
@@ -140,8 +141,9 @@ const FP_REGISTERS_LEN: usize = size_of::<FpState>();
 /// The most bytes of a line of `segment`, with a count of twenty digits.
 const SEGMENT_MAX: usize = 6 + 1 + 1 + 2 * 17 + 21 + 1;
 
-/// The most bytes of a line of `fd` before the name, with a tree and an offset of twenty digits.
-const DESCRIPTOR_MAX: usize = 3 + 3 + 2 + 21 + " ( )".len() + 16 + 11 + 3 + 6 + 21 + 1;
+/// The most bytes of a line of `fd` before the name, with a tree, an offset and a connection of twenty
+/// digits.
+const DESCRIPTOR_MAX: usize = 3 + 3 + 2 + 21 + " ( )".len() + 16 + 11 + 3 + 6 + 21 + 21 + 1;
 
 /// The bits of a qid path below the pid, which hold the [`File`].
 const FILE_BITS: u32 = 5;
@@ -438,10 +440,11 @@ fn descriptor_text(fd: usize, chan: &Chan) -> Text<DESCRIPTOR_MAX> {
     let Place { dev, instance, qid } = chan.place();
     let letter = dev::DEVICES[dev].letter as char;
     let (path, version, ty, offset) = (qid.path, qid.version, qid.ty, chan.offset());
-    let iounit = crate::devmnt::limit(chan).map_or(IOUNIT, |limit| limit.min(IOUNIT));
+    let connection = devmnt::session_number(chan);
+    let iounit = devmnt::limit(chan).map_or(IOUNIT, |limit| limit.min(IOUNIT));
     Text::format(format_args!(
         "{fd:>3} {access:<2} {letter} {instance:>4} ({path:016x} {version} {ty:02x}) \
-         {iounit:>5} {offset:>8} "
+         {iounit:>5} {offset:>8} {connection:>4} "
     ))
 }
 
@@ -1311,7 +1314,7 @@ mod tests {
         let line = |fd, access, letter, chan: &Chan, offset| {
             let qid = chan.qid();
             format!(
-                "{fd:>3} {access:<2} {letter}    0 ({:016x} {} {:02x})  8192 {offset:>8} {}\n",
+                "{fd:>3} {access:<2} {letter}    0 ({:016x} {} {:02x})  8192 {offset:>8}    0 {}\n",
                 qid.path,
                 qid.version,
                 qid.ty,
@@ -1335,7 +1338,7 @@ mod tests {
 
         let qid = Qid { path: u64::MAX, version: u32::MAX, ty: u8::MAX };
         let wide = Chan::new(dev::DEVICES.len() - 1, qid, b"x").expect("there is memory");
-        assert!(descriptor_text(63, &wide).as_bytes().ends_with(b" 8192        0 "));
+        assert!(descriptor_text(63, &wide).as_bytes().ends_with(b" 8192        0    0 "));
     }
 
     /// `ns` has the binds and the current directory, quoted for `rc`, and reads in pieces.  Nothing

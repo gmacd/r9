@@ -40,6 +40,21 @@ pub fn check(own: u64) {
     check_ends_with_name_space();
     check_posted();
     run("/boot/bin/ramfs", &["/tmp"], "");
+    check_owner();
+}
+
+/// The files belong to who runs `ramfs`, and nobody else makes any there until it is opened for all,
+/// as it is for the checks that follow.
+fn check_owner() {
+    let own = libr9::own_user().unwrap_or_else(|err| libr9::fail("/dev/user", err));
+    let is_right = |mode| {
+        libr9::path_stat("/tmp")
+            .is_ok_and(|stat| (stat.mode & 0o777, &stat.uid, &stat.gid) == (mode, &own, &own))
+    };
+    expect(is_right(0o755), "the root of a ramfs is not its owner's");
+    let changes = libr9::Stat { mode: libr9::DMDIR | 0o777, ..libr9::Stat::unchanged() };
+    libr9::path_wstat("/tmp", &changes).unwrap_or_else(|err| libr9::fail("/tmp", err));
+    expect(is_right(0o777), "the mode of a root did not change");
 }
 
 /// Look only at servers that are younger than the process `own`.
@@ -150,7 +165,7 @@ fn check_exclusive() {
     let own = libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err));
     let files = String::from_utf8(read_file(&format!("/proc/{own}/fd"))).unwrap_or_default();
     let line = files.lines().find(|line| line.ends_with(path)).unwrap_or_default();
-    let iounit = line.split_whitespace().rev().nth(2);
+    let iounit = line.split_whitespace().rev().nth(3);
     expect(iounit == Some("8168"), "a mounted file has another iounit");
     expect(make().is_err_and(|err| err == *"file already exists"), "a lock was made twice");
     expect(read_file(path) == b"mine", "a refused create emptied the file");
@@ -279,11 +294,15 @@ fn check_write_error(path: &str) {
     expect(is_right, "a write error was not the status");
 }
 
-/// A program copied there runs from there.
+/// A program copied there runs from there, once its mode says that it may.
 fn check_exec() {
     let program = read_file("/boot/bin/echo");
     write_file("/tmp/echo", &program);
     expect(read_file("/tmp/echo") == program, "the copy of a program was wrong");
+    let ran = libr9::path_stat("/tmp/echo").map(|stat| stat.mode & 0o777);
+    expect(ran == Ok(0o644), "a file has another mode than its create said");
+    let changes = libr9::Stat { mode: 0o755, ..libr9::Stat::unchanged() };
+    libr9::path_wstat("/tmp/echo", &changes).unwrap_or_else(|err| libr9::fail("/tmp/echo", err));
     run("/tmp/echo", &["ramfs: exec ok"], "");
     expect(libr9::remove("/tmp/echo"), "the remove of a program failed");
 }

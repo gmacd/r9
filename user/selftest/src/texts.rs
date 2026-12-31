@@ -2,7 +2,7 @@
 //! they do shows in what the kernel asks the server of the file: the second to run it reads
 //! less than the first.
 
-use super::harness::{capture, expect, read_file, remove_all, write_file};
+use super::harness::{capture, expect, read_file, remove_all, write_file, write_program};
 use super::interrupt::child;
 use super::notes::collect;
 use super::*;
@@ -84,7 +84,7 @@ impl Teller {
             };
             let read = |buf: &mut [u8]| libr9::read(theirs, buf);
             let write = |buf: &[u8]| libr9::write_all(theirs, buf);
-            if let Ok(tree) = memfs::Tree::new(BUDGET) {
+            if let Ok(tree) = memfs::Tree::new(BUDGET, "none") {
                 let mut server = fileserver::Server::new(tree, || 0);
                 server.set_checks(false);
                 let _ = fileserver::serve_holding(&mut server, tell, read, write);
@@ -180,16 +180,16 @@ fn check_rewritten() {
         let ran = capture(PATH, &[], b"");
         expect(ran.status.starts_with("fault: "), "an old text ran");
     };
-    write_file(PATH, &cat());
+    write_program(PATH, &cat());
     let first = Cat::start(PATH);
-    write_file(PATH, &broken_cat());
+    write_program(PATH, &broken_cat());
     runs_broken();
     first.expect_answer();
 
-    write_file(PATH, &cat());
+    write_program(PATH, &cat());
     let second = Cat::start(PATH);
     remove_all(&[PATH]);
-    write_file(PATH, &broken_cat());
+    write_program(PATH, &broken_cat());
     runs_broken();
     second.end();
     first.end();

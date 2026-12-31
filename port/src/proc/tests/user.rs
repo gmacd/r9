@@ -114,6 +114,17 @@ fn who_shares_a_group_stays_who_they_are() {
     let own = lend(of_a);
     switch_to(a);
     assert_eq!(become_user(user(NOBODY)), Err(ERR_SHARED));
+    for (membership, result) in [
+        (Membership::Kept, Err(ERR_SHARED)),
+        (Membership::Left, Ok(())),
+        (Membership::Full, Err(ERR_SHARED)),
+    ] {
+        with_table(|table| {
+            let b = table.slot_of(b).expect("it lives");
+            table.procs[b].membership = membership;
+        });
+        assert_eq!(become_user(user(NOBODY)), result, "{membership:?}");
+    }
     drop(lend(own));
     assert_eq!(become_user(user(NOBODY)), Ok(()));
     assert_eq!((user_of(a), user_of(b)), (NOBODY.into(), "r9".into()));

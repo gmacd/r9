@@ -403,8 +403,12 @@ impl Shell<'_> {
 
     /// Run the program called `name`.
     pub(super) fn program(&mut self, name: &[u8], arguments: &[Vec<u8>], is_last: bool) -> Run {
-        let Some(path) = self.find(name) else {
-            self.fail(name, &Error::new("file does not exist"));
+        let found = self.find(name);
+        let is_program = !name.contains(&b'/')
+            || found.as_ref().is_some_and(|path| self.machine.is_program(path));
+        let Some(path) = found.filter(|_| is_program) else {
+            let error = self.why_no_program(name);
+            self.fail(name, &error);
             return Ok(());
         };
         if is_last {
@@ -430,6 +434,19 @@ impl Shell<'_> {
             .iter()
             .map(|directory| path_in(directory, name))
             .find(|path| self.machine.is_program(path))
+    }
+
+    /// Why `name` can't be run: there is no such file, or only one without the permission.
+    pub(super) fn why_no_program(&mut self, name: &[u8]) -> Error {
+        let paths = if name.contains(&b'/') {
+            [name.to_vec()].into()
+        } else {
+            let directories = self.variable(b"path").iter();
+            directories.map(|directory| path_in(directory, name)).collect::<Vec<_>>()
+        };
+        let is_there =
+            !name.is_empty() && paths.iter().any(|path| self.machine.exists(path).unwrap_or(false));
+        Error::new(if is_there { "file is not executable" } else { "file does not exist" })
     }
 
     /// Print a command for `-x`.

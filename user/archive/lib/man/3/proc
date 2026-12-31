@@ -50,6 +50,8 @@ Whoever reads it must be allowed to control all of them.
 .TP
 .B fd
 The current directory, and a line for each open file.
+Before its name the line has the number of the connection that the file is mounted by, or 0.
+The kernel gives each connection another.
 .TP
 .B text
 The file of the program.

@@ -6,7 +6,7 @@ use alloc::{format, vec, vec::Vec};
 
 use libr9::{File, Forked, last_error, path_stat};
 
-use crate::harness::{capture, expect, read_file, remove_all, write_file};
+use crate::harness::{capture, expect, read_file, remove_all, write_file, write_program};
 
 const ECHO: &str = "/boot/bin/echo";
 
@@ -40,8 +40,8 @@ pub fn in_child(flags: u64, f: impl FnOnce()) {
 /// `echo` as an interpreter shows what it was given: the script's path as it was typed
 /// and the arguments after it, and a `-n` in the first line comes before them.
 fn check_run() {
-    write_file("/tmp/plain", format!("#!{ECHO}\nnot read\n").as_bytes());
-    write_file("/tmp/flag", format!("#! {ECHO}  -n \n").as_bytes());
+    write_program("/tmp/plain", format!("#!{ECHO}\nnot read\n").as_bytes());
+    write_program("/tmp/flag", format!("#! {ECHO}  -n \n").as_bytes());
     capture("/tmp/plain", &[], b"").expect_ok("/tmp/plain\n");
     capture("/tmp/plain", &["one", "", "two three"], b"").expect_ok("/tmp/plain one  two three\n");
     capture("/tmp/flag", &["one"], b"").expect_ok("/tmp/flag one");
@@ -64,7 +64,7 @@ fn check_refused() {
         ("#!/tmp/none\n", "file does not exist"),
     ];
     for (text, err) in cases {
-        write_file("/tmp/bad", text.as_bytes());
+        write_program("/tmp/bad", text.as_bytes());
         libr9::exec("/tmp/bad", &["one"]);
         expect(last_error() == err, "a bad script gave the wrong error");
     }
@@ -151,7 +151,7 @@ fn check_groups() {
 fn check_union() {
     let made = File::create("/tmp/bin", libr9::OREAD, libr9::DMDIR | 0o755);
     made.map(drop).unwrap_or_else(|err| libr9::fail("/tmp/bin", err));
-    write_file("/tmp/bin/own", format!("#!{ECHO}\n").as_bytes());
+    write_program("/tmp/bin/own", format!("#!{ECHO}\n").as_bytes());
     write_file("/tmp/bin/echo", b"no program");
     in_child(libr9::RFNAMEG, || {
         let bind = |new, how| {

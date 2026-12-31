@@ -18,7 +18,7 @@ const KEEP: Stat<'static> = Stat::unchanged();
 /// Run `f` with a client of each tree.
 macro_rules! both {
     ($f:ident) => {
-        $f(&mut Client::new(memfs::Tree::new(64 << 20).unwrap()));
+        $f(&mut Client::new(memfs::Tree::new(64 << 20, "none").unwrap()));
         $f(&mut Client::new(Disk::formatted(BLOCKS).mount()));
     };
 }

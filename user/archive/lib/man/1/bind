@@ -44,6 +44,7 @@ has, which is most often in
 The
 .I spec
 is the name of a tree, for servers that have several.
+One with a control character in it is refused.
 .PP
 Without a flag the new file takes the place of the old one.
 Two directories can also be one, a union, in which a name is looked for in one after the other.
@@ -78,6 +79,8 @@ first.
 A mount stays with the server that it was made with, also when the name in
 .B /srv
 is another's later.
+It also stays with the user who made it: what a program does there counts as theirs, whoever it runs as
+by then.
 .SH EXAMPLES
 .TP
 .L "bind -b $home/bin/rc /bin"

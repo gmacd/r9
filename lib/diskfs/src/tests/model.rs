@@ -88,7 +88,7 @@ fn answer(server: &mut Server, request: T) -> Answer {
 
 impl Pair {
     fn new(blocks: u32) -> Pair {
-        let mut server = Server::new(Tree::new(512 << 20).unwrap(), || 0);
+        let mut server = Server::new(Tree::new(512 << 20, "none").unwrap(), || 0);
         server.set_checks(false);
         answer(&mut server, T::Version { msize: MSIZE as u32, version: VERSION }).unwrap();
         let attach = T::Attach { fid: ROOT_FID, afid: NOFID, uname: "glenda", aname: "" };

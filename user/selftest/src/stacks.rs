@@ -5,7 +5,7 @@
 use alloc::format;
 
 use super::crashes::{HANDLER_CALL, crash_in_handler};
-use super::harness::{Ran, capture, expect, read_file, remove_all, write_file};
+use super::harness::{Ran, capture, expect, read_file, remove_all, write_file, write_program};
 use super::*;
 
 /// The program that crashes, and where a copy of it is changed.
@@ -92,7 +92,7 @@ fn check_names() -> u64 {
 fn check_files() -> u64 {
     let program = read_file(PROGRAM);
     let make = |bytes: &[u8]| {
-        write_file(COPY, bytes);
+        write_program(COPY, bytes);
         libr9::path_wstat(COPY, &libr9::Stat { mode: 0o755, ..libr9::Stat::unchanged() })
             .unwrap_or_else(|err| libr9::fail(COPY, err));
     };
@@ -121,7 +121,7 @@ fn check_files() -> u64 {
     without(pid, OTHER);
     bind(libr9::path_unmount(None, COPY));
     shows(pid, &["    abort+"]);
-    write_file(COPY, &program);
+    write_program(COPY, &program);
     without(pid, OTHER);
     let again = crash();
     shows(again, &["    abort+"]);
@@ -133,9 +133,9 @@ fn check_files() -> u64 {
     let mut damaged = program;
     let table = damaged.windows(TABLE.len()).rposition(|bytes| bytes == TABLE).unwrap_or(0);
     damaged[table + 40] ^= 1;
-    write_file(COPY, &damaged);
+    write_program(COPY, &damaged);
     without(crash(), "names of the program are damaged");
-    write_file(COPY, &damaged[..table]);
+    write_program(COPY, &damaged[..table]);
     let pid = crash();
     without(pid, "not a program");
     remove_all(&[COPY]);

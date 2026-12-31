@@ -86,9 +86,9 @@ fn check_test() {
     works("touch", &["-t", "10", "a"]);
     works("touch", &["-t", "20", "empty"]);
     works("touch", &["-t", "0", "first"]);
-    let all = "-f a -a -d d -a -s a -a ! -s empty -a -r a -a -x /boot/bin/test \
+    let all = "-f a -a -d d -a -s a -a ! -s empty -a -r a -a -w a -a -x /boot/bin/test \
                -a a -ot empty -a empty -nt a -a a -older 11 -a first -older 0s";
-    let none = "-d a -o -f d -o -e none -o -w a -o -w /boot/bin/test \
+    let none = "-d a -o -f d -o -e none -o -x a -o -w /boot/bin/test \
                 -o a -nt empty -o a -older 10 -o /dev/cons -nt none";
     for (args, status) in [
         (all, ""),
