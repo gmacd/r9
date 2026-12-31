@@ -105,3 +105,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-109 | Another user who makes names in a loop still keeps windows away | done, but for two small points |
 | S-120 | A write to the SD controller's clock register could be lost while the card's clock is slow | open, never seen |
 | S-121 | A program can't ask how much memory is free | open |
+| S-124 | A process whose list of open files is longer than 8 KiB may get no `^C` from its window: it needs about 60 files with names of 70 bytes and more, and none of the window's before them | open, never seen, decision 102 |

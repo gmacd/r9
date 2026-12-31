@@ -44,6 +44,7 @@ has, which is most often in
 The
 .I spec
 is the name of a tree, for servers that have several.
+One with a control character in it is refused.
 .PP
 Without a flag the new file takes the place of the old one.
 Two directories can also be one, a union, in which a name is looked for in one after the other.

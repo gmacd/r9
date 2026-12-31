@@ -513,6 +513,7 @@ dependencies = [
  "libr9",
  "memfs",
  "menu",
+ "ninep",
  "usb",
 ]
 

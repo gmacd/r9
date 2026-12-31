@@ -330,7 +330,7 @@ The first is recommended. The server's own end stays with the server. A server o
 - `diskfs` reads `/adm/users` when it starts, and at a mount when it has changed (done, T7). It uses only a list that nobody but `adm` and the root's owner can change now, by the owners, the modes and who changed it last. That proves nothing for the time before (decision 88). Without the file each user leads their own group, as `ramfs` does, but where others could have removed it nobody leads one.
 - `diskfs -a` checks nothing, to mend a file system, and only the host's owner can start it, as the disk is theirs.
 - `ramfs` keeps the owner, the group and the last writer of each file, and checks permissions (done, T8). Its root is its owner's, 755.
-- `wsys` and `acme`: the files belong to the user who started the server. Others are refused at the attach, and `wsys` sends the notes of a window only to a process that has a file of that window open, whoever it belongs to (done, T8, decision 102). A program that became another user in a window keeps the mount, and with it what the owner can do there, until T9 gives `none` and `login` a new name space. So one user can't take the windows, or the segments of the windows, of another.
+- `wsys` and `acme`: the files belong to the user who started the server. Others are refused at the attach, so one user can't take the windows, or the segments of the windows, of another. `wsys` sends the notes of a window only to a process that has a file of that window open, whoever it belongs to (done, T8, decision 102). A program that became another user in a window keeps the mount, and with it what the owner can do there, until T9 gives `none` and `login` a new name space.
 
 ### 7.6 The start, and a login
 

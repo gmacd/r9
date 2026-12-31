@@ -893,26 +893,45 @@ fn every_request_has_one_answer() {
     }
 }
 
-/// A process has a window's file open if the kernel's line for a descriptor has the file's number and
-/// its name, in a mount.
+/// A process has a window's file open if the kernel's line for a descriptor has the number of that, and
+/// of the server's connection, whatever the file is called there.
 #[test]
 fn a_process_uses_the_window_whose_files_it_has_open() {
-    let line = |letter, path: u64, name| {
-        format!("  0 rw {letter}   12 ({path:016x} 0 00)  8192      345 {name}\n")
+    let mut client = Client::new();
+    let roots = [(); 2].map(|()| with_console(&mut client)[0]);
+    let mut number = |root: u32, name: &str| {
+        let walk = T::Walk { fid: root, newfid: 999, names: Names::new(&[name]).unwrap() };
+        let out = client.send(1, &walk);
+        let R::Walk { qids } = replies(&out)[0].1 else { panic!("there is no such file") };
+        let number = qids.as_slice()[0].path;
+        client.clunk(999);
+        number
     };
-    let cons = line('M', 0x28, "/dev/cons");
-    let files = format!("/usr/ann\n{}{cons}", line('c', 3, "/dev/null"));
-    assert!(crate::has_open(&files, 2));
-    assert!(!crate::has_open(&files, 1) && !crate::has_open(&files, 0x28));
-    assert!(crate::has_open(&line('M', 0x15, "/mnt/wctl"), 1));
-    for other in [
-        String::new(),
-        "/dev/cons\n".into(),
-        line('c', 0x28, "/dev/cons"),
-        line('M', 0x28, "/usr/ann/notes"),
-        line('M', 0x28, "/dev/consctl"),
-        line('M', 0x20, "/mnt/2"),
+    let [cons, wctl] = ["cons", "wctl"].map(|name| number(roots[1], name));
+    let first = number(roots[0], "cons");
+    let line = |connection: u64, path: u64, name| {
+        let letter = if connection == 0 { 'c' } else { 'M' };
+        format!("  5 rw {letter}   12 ({path:016x} 0 00)  8192      345 {connection:>4} {name}\n")
+    };
+    let null = "  0 r  c    0 (0000000000000003 0 00)  8192        0    0 /dev/null\n";
+    for (path, name) in [(cons, "/dev/cons"), (wctl, "/mnt/2/wctl"), (cons, "/tmp/other name")] {
+        let files = format!("/usr/ann\n{null}{}{null}", line(57, path, name));
+        assert!(crate::has_open(&files, 2, 57), "{name}");
+        assert!(!crate::has_open(&files, 1, 57) && !crate::has_open(&files, 3, 57), "{name}");
+        assert_eq!([0, 5, 6].map(|fd| crate::connection(&files, fd)), [None, Some(57), None]);
+    }
+    for (files, what) in [
+        (String::new(), "nothing"),
+        ("/usr/ann\n".into(), "no file"),
+        (line(57, cons, "/dev/cons"), "a directory called like a line"),
+        (format!("/\n{}", line(0, cons, "/dev/cons")), "a device"),
+        (format!("/\n{}", line(57, first, "/dev/cons")), "another window"),
+        (format!("/\n{}", line(58, cons, "/dev/cons")), "another server"),
+        (format!("/\n{}", line(58, cons, "57 /dev/cons 57")), "another server's file of that name"),
+        (format!("/\n{}", line(57, cons & !15, "/mnt/2")), "the directory of the window"),
+        (format!("/\n{}", line(57, 3, "/mnt/mouse")), "a file of no window"),
+        (format!("/\n{}", line(57, cons | 1 << 40, "/dev/cons")), "a number too large"),
     ] {
-        assert!(!crate::has_open(&other, 2), "{other}");
+        assert!(!crate::has_open(&files, 2, 57), "{what}");
     }
 }

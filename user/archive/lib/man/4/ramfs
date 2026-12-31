@@ -28,13 +28,13 @@ Then they can also remove the files of others there.
 If
 .I none
 runs it, the directory is open to everybody from the start.
+Each user leads the group of their own name, and there are no others.
 .PP
 All that comes by one mount is done as the user who mounted, also by a program that has become another
 user since.
 So a login or a program of
 .IR none 's
 needs a mount of its own.
-Each user leads the group of their own name, and there are no others.
 .TP
 .BI -m " megabytes"
 Let them take so much memory, and not 64.

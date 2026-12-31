@@ -57,7 +57,7 @@ mod starter;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
+use alloc::vec;
 
 use libr9::screen::Pixels;
 use libr9::{Error, File, Forked};
@@ -276,6 +276,8 @@ fn pass_on(from: &File, to: &File) -> Result<(), Error> {
 /// name any process there, and this one may send to all.
 fn send_notes(notes: &File) -> Result<(), Error> {
     let own = libr9::file_number(&format!("#p/{}/noteid", libr9::own_pid()?))?;
+    let connection = winfs::connection(&open_files(libr9::own_pid()?)?, notes.fd());
+    let Some(connection) = connection else { return Ok(()) };
     let mut message = [0; 64];
     loop {
         let len = notes.read(&mut message)?;
@@ -286,7 +288,8 @@ fn send_notes(notes: &File) -> Result<(), Error> {
             return Ok(());
         };
         if libr9::file_number(&format!("#p/{pid}/noteid")).is_ok_and(|group| group != own)
-            && window.parse().is_ok_and(|window| uses(pid, window).unwrap_or(false))
+            && let Ok(window) = window.parse()
+            && open_files(pid).is_ok_and(|files| winfs::has_open(&files, window, connection))
         {
             let group = File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE);
             let _ = group.map(|group| group.write(note.as_bytes()));
@@ -294,15 +297,14 @@ fn send_notes(notes: &File) -> Result<(), Error> {
     }
 }
 
-/// Whether the process `pid` has a file of `window` open.
-fn uses(pid: &str, window: u32) -> Result<bool, Error> {
+/// What `/proc` says of the open files of the process `pid`: as much as one read gives, which is of one
+/// moment.  Lines put together from two reads could say what never was.
+fn open_files(pid: impl core::fmt::Display) -> Result<String, Error> {
     let file = File::open(&format!("#p/{pid}/fd"), libr9::OREAD)?;
-    let mut text = Vec::new();
-    let mut piece = [0; 512];
-    while let len @ 1.. = file.read(&mut piece)? {
-        text.extend_from_slice(&piece[..len]);
-    }
-    Ok(winfs::has_open(&String::from_utf8_lossy(&text), window))
+    let mut text = vec![0; 8192];
+    let len = file.read(&mut text)?;
+    let whole = text[..len].iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1);
+    Ok(String::from_utf8_lossy(&text[..whole]).into_owned())
 }
 
 /// End the other processes, three of which may be waiting for what does not come.
@@ -372,7 +374,8 @@ fn serve(connection: File, pixels: Pixels) -> Result<(), &'static str> {
     let pid = libr9::file_number("#c/pid").map_err(|_| "no pid")?;
     let owner = libr9::own_user().map_err(|_| "no user")?;
     let screen = pixels.screen();
-    let server = Server::new(Segments { pid, last: 0 }, screen.width, screen.height, &owner);
+    let memory = Segments { pid, last: 0 };
+    let server = Server::new(memory, screen.width, screen.height, &owner);
     let read = |buf: &mut [u8]| connection.read(buf).ok();
     let write = |buf: &[u8]| connection.write(buf).is_ok();
     let clock = || (libr9::nsec() / 1_000_000) as u32;

@@ -182,8 +182,8 @@ impl Node {
             Node::Shared(Shared::Groups) => (12, 0),
             Node::Links => (1, QTDIR),
             Node::Link(link) => (2 + link as u64, 0),
-            Node::Window(id) => (u64::from(id) << 4, QTDIR),
-            Node::File(id, kind) => (u64::from(id) << 4 | (kind as u64 + 1), 0),
+            Node::Window(id) => (u64::from(id) << KIND_BITS, QTDIR),
+            Node::File(id, kind) => (u64::from(id) << KIND_BITS | (kind as u64 + 1), 0),
         };
         Qid { path, version: 0, ty }
     }
@@ -200,19 +200,35 @@ impl Node {
     }
 }
 
-/// Whether a process has a file of `window` open.  `files` is what its `fd` in `/proc` says.  Whoever
-/// writes to a `consctl` can name any process, and this tells one that uses the window.
-pub fn has_open(files: &str, window: u32) -> bool {
-    files.lines().any(|line| {
-        let mut words = line.split_ascii_whitespace().skip(2);
-        let is_mounted = words.next() == Some("M");
-        let qid = words.nth(1).and_then(|word| word.strip_prefix('('));
-        let path = qid.and_then(|path| u64::from_str_radix(path, 16).ok());
-        let is_named = |name: &str| line.rsplit('/').next() == Some(name);
-        is_mounted
-            && KINDS.iter().any(|&(kind, name, _)| {
-                Some(Node::File(window, kind).qid().path) == path && is_named(name)
-            })
+/// How many low bits of a file's number say which of its window's files it is.
+const KIND_BITS: u32 = 4;
+
+/// The connection and the number of the file of each descriptor in `files`, which is what the `fd` of a
+/// process in `/proc` says.  The connection is 0 for a file that isn't mounted.
+fn mounted(files: &str) -> impl Iterator<Item = (u64, u64, u64)> {
+    files.lines().skip(1).filter_map(|line| {
+        let mut words = line.split_ascii_whitespace();
+        let fd = words.next()?.parse().ok()?;
+        let path = u64::from_str_radix(words.nth(3)?.strip_prefix('(')?, 16).ok()?;
+        Some((fd, words.nth(4)?.parse().ok()?, path))
+    })
+}
+
+/// The number of the connection by which a process has its descriptor `fd`, by its `files` as
+/// [`has_open`] takes them.
+pub fn connection(files: &str, fd: u64) -> Option<u64> {
+    let found = mounted(files).find(|&(other, ..)| other == fd);
+    found.map(|(_, connection, _)| connection).filter(|&connection| connection != 0)
+}
+
+/// Whether a process has a file of `window` open, of the server at the other end of `connection`.
+/// `files` is what its `fd` in `/proc` says.  Whoever writes to a `consctl` can name any process, and
+/// this tells one that uses the window.  A server can give its files any numbers, but the kernel
+/// numbers the connections.
+pub fn has_open(files: &str, window: u32, connection: u64) -> bool {
+    let dir = u64::from(window) << KIND_BITS;
+    mounted(files).any(|(_, by, path)| {
+        by == connection && path != dir && path >> KIND_BITS == u64::from(window)
     })
 }
 
