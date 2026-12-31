@@ -58,7 +58,7 @@
 - The parts of the diff in `diskfs`, `rc` and `port`, beyond the message of `rc`.
 - `uses` reads `/proc/N/fd` in pieces of 512 bytes. A line could be spliced if descriptors change in between. Read, not tried.
 
-Cases, outputs and scripts are in `/home/dev/code/r9/m20-t8/target/scratch/review/mends/`: `out-1.txt` and `out-cases-2.txt` to `out-cases-4.txt` for the cases, `out-selftest-head.txt`, `out-selftest-env.txt` and `out-selftest.txt` for the three selftest runs. My worktree is removed, and no process of mine is left. Nothing was committed or pushed.
+Cases, outputs and scripts are in `m20-t8/target/scratch/review/mends/`: `out-1.txt` and `out-cases-2.txt` to `out-cases-4.txt` for the cases, `out-selftest-head.txt`, `out-selftest-env.txt` and `out-selftest.txt` for the three selftest runs. My worktree is removed, and no process of mine is left. Nothing was committed or pushed.
 
 ## What was done (by the author)
 

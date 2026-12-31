@@ -5,7 +5,7 @@ Verdict: can be merged after finding 1 is mended. That is a text file, not code.
 ## Findings
 
 **1. `spike/reviews/M20-T8-mends.md`: this isn't a review, and what it says of the code is false. To mend before the merge. (read)**
-- Lines 1 to 69 are an agent's compacted session memory: a broken heading, "All user messages", "Pending Tasks", "Current Work", and at line 66 the path of a private transcript under `/home/dev/.claude`. It has no verdict.
+- Lines 1 to 69 are an agent's compacted session memory: a broken heading, "All user messages", "Pending Tasks", "Current Work", and at line 66 the path of a private transcript. It has no verdict.
 - Line 73 says that the number of the server's start is in the upper bits of each file's number. It isn't: `Node::qid` in `lib/winfs/src/server.rs` has only the window and the kind.
 - Line 76 says that pieces of `/proc/N/fd` that don't fit together stay possible. This commit ended that.
 - Mend: replace it with the real findings and verdict of that round, and what was done in 36fb7ec9.
@@ -98,7 +98,7 @@ I had seen the host tests in the diff before I wrote these down, but not the sel
 - I didn't see the selftest fail with the comparison taken out. That is judged by reading.
 - Not run: the rest of the gate (`desktop-check`, `acme-check`, `halt-check`, raspi4b), and dist for x86-64 and riscv64.
 
-I changed nothing in `/home/dev/code/r9/m20-t8`; the test run wrote only to its `target`. My copy (2.1 GB) and the small program are in `/home/dev/code/r9/m20-reader/t8conn` and `/home/dev/code/r9/m20-reader/t8try`, and can be deleted.
+I changed nothing in `m20-t8`; the test run wrote only to its `target`. My copy (2.1 GB) and the small program are in `m20-reader/t8conn` and `m20-reader/t8try`, and can be deleted.
 
 ## What was done (by the author)
 
