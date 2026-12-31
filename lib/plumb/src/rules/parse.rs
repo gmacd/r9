@@ -10,13 +10,24 @@ use super::*;
 use crate::attributes::skip_blanks;
 use crate::{ERR_ZERO, copy, push};
 
-/// The most bytes of all words, with the variables put in.
-const RULES_MAX: usize = 256 << 10;
+/// The most bytes of all words that are held, and [`WORD`] for each.  Those of ports aren't
+/// counted.
+const RULES_MAX: usize = 128 << 10;
+
+/// No less than what a line of rules has besides its words.
+const WORD: usize = 16;
+
+/// The most bytes of all files that are read at once, one that is included again counted again.  It
+/// is enough for all that [`Rules::to_text`] gives.
+pub const FILES_MAX: usize = 2 * RULES_MAX + (16 << 10);
 
 /// How deep files may be nested below the first.
 const DEPTH_MAX: usize = 10;
 
 const PORTS_MAX: usize = 64;
+
+/// The most bytes in the name of a port.
+const PORT_MAX: usize = 64;
 
 /// The files that the plumber has itself, whose names no port can have.
 const TAKEN: [&str; 7] = ["send", "rules", "log", "trial", "one", ".", ".."];
@@ -28,20 +39,28 @@ const DIR: &str = "/lib/plumb/";
 type Include<'a> = &'a mut dyn FnMut(&str) -> Result<Vec<u8>, &'static str>;
 
 impl Rules {
-    /// Add the rules in `text`, which is the file `name`, after those that are there.  With an
-    /// error all stays as it was.  `include` reads the files that are named in it.
-    pub fn add(&mut self, name: &str, text: &[u8], include: Include) -> Result<(), Fault> {
+    /// Add the rules in `text`, which is the file `name` from the line `line` on, after those that
+    /// are there.  With an error all stays as it was.  `include` reads the files that are named in
+    /// it.
+    pub fn add(
+        &mut self,
+        name: &str,
+        line: usize,
+        text: &[u8],
+        include: Include,
+    ) -> Result<(), Fault> {
         let before = [self.files.len(), self.ports.len(), self.sets.len(), self.len];
         let mut variables = Vec::new();
         let copied = self.variables.iter().try_for_each(|(name, value)| {
             let variable = (copy(name)?, copy(value)?);
             push(&mut variables, variable)
         });
-        let start = Place { file: self.files.len(), line: 1 };
-        let mut parser = Parser { rules: self, set: Vec::new(), regexps: Vec::new(), include };
+        let start = Place { file: self.files.len(), line };
+        let mut parser =
+            Parser { rules: self, set: Vec::new(), regexps: Vec::new(), left: FILES_MAX, include };
         let result = copied
             .map_err(|why| (start, why))
-            .and_then(|()| parser.file(name, text, start, 0))
+            .and_then(|()| parser.file(name, text, start, line, 0))
             .and_then(|()| parser.end());
         let Err((place, why)) = result else { return Ok(()) };
         let file = own(self.file(place)).unwrap_or_default();
@@ -64,12 +83,23 @@ struct Parser<'a> {
     /// The rules of the set that is being read.
     set: Vec<Rule>,
     regexps: Vec<Regexp>,
+    /// How many bytes of files can still be read.
+    left: usize,
     include: Include<'a>,
 }
 
 impl Parser<'_> {
-    /// Read `text`, the file `name`, which is included at `from`.
-    fn file(&mut self, name: &str, text: &[u8], from: Place, depth: usize) -> Result<()> {
+    /// Read `text`, the file `name` from the line `first` on, which is included at `from`.
+    fn file(
+        &mut self,
+        name: &str,
+        text: &[u8],
+        from: Place,
+        first: usize,
+        depth: usize,
+    ) -> Result<()> {
+        let left = self.left.checked_sub(name.len() + text.len()).ok_or((from, ERR_RULES))?;
+        self.left = left;
         let file = self.rules.files.len();
         own(name).and_then(|name| push(&mut self.rules.files, name)).map_err(|why| (from, why))?;
         if text.is_empty() {
@@ -77,7 +107,7 @@ impl Parser<'_> {
         }
         let text = text.strip_suffix(b"\n").unwrap_or(text);
         for (i, line) in text.split(|&byte| byte == b'\n').enumerate() {
-            let place = Place { file, line: i + 1 };
+            let place = Place { file, line: first + i };
             self.line(line, place, depth)?;
         }
         Ok(())
@@ -98,7 +128,7 @@ impl Parser<'_> {
                 return Err(at(ERR_DEEP));
             }
             let text = (self.include)(&path).map_err(at)?;
-            return self.file(&path, &text, place, depth + 1);
+            return self.file(&path, &text, place, 1, depth + 1);
         }
         if let Some((name, value)) = assignment(line) {
             self.end()?;
@@ -117,6 +147,7 @@ impl Parser<'_> {
         let value = copy(word.as_text().unwrap_or(b""))?;
         let variables = &mut self.rules.variables;
         if let Some((_, old)) = variables.iter_mut().find(|(known, _)| known == name) {
+            self.rules.len -= old.len() + WORD;
             *old = value;
             return Ok(());
         }
@@ -125,7 +156,7 @@ impl Parser<'_> {
 
     /// Count `word` to the limit of all.
     fn count(&mut self, word: &Word) -> Result<(), &'static str> {
-        self.rules.len += word.len() + 1;
+        self.rules.len += word.len() + WORD;
         if self.rules.len > RULES_MAX { Err(ERR_RULES) } else { Ok(()) }
     }
 
@@ -170,7 +201,9 @@ impl Parser<'_> {
                 _ => Known::All(own),
             };
             let (word, after) = Word::read(rest, known)?;
-            self.count(&word)?;
+            if verb != b"to" {
+                self.count(&word)?;
+            }
             push(&mut words, word)?;
             rest = skip_blanks(after);
             if has_many && words.len() > ARGS_MAX {
@@ -237,7 +270,11 @@ impl Parser<'_> {
     fn port(&mut self, name: &[u8]) -> Result<(), &'static str> {
         let name = core::str::from_utf8(name).map_err(|_| ERR_PORT)?;
         let is_good = |c| is_shown(c) && c != '/' && c != ' ';
-        if name.is_empty() || TAKEN.contains(&name) || !name.chars().all(is_good) {
+        if name.is_empty()
+            || name.len() > PORT_MAX
+            || TAKEN.contains(&name)
+            || !name.chars().all(is_good)
+        {
             return Err(ERR_PORT);
         }
         let ports = &mut self.rules.ports;

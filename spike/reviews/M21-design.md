@@ -269,3 +269,18 @@ By the author, 2026-12-30: all changes are accepted, and `reference/plumber.md` 
 | 11 of 20 mutations of T1 and T3 survived | a test for each |
 
 It ran the first review's rules on 52 of its texts with a pattern matcher of its own: all agree with the tables.
+
+## The review of the rules (T2)
+
+2026-12-31, by an agent that wrote a second parser and matcher from the design alone: 3 million random files of rules gave the same as the code. It found no way for a text to become an argument, an attribute, a program or a file that 7.3 forbids. Not fit to merge as it was:
+
+| Finding | What was done |
+|---|---|
+| A word of 1000 letters before the click was refused as too slow, by the design's own search | the search goes on where a match ended; 7.3 says so |
+| Names of ports with quotes didn't read back | quoted |
+| A message whose attributes grow by quotes couldn't be packed, and went on all the same | refused at the start |
+| Files that include each other 30 times each took time without limit, and so did a word of many variables | all files read are counted, and variables too |
+| 356 MB while a set was tried | the lines are checked at each change |
+| What wasn't held any more was counted, so good rules were refused | only what is held |
+| `add` told wrong lines for a second write, and ports were lost with new rules | a first line, `only_ports` |
+| 21 of 61 mutations survived | tests for those that matter |

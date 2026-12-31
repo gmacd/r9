@@ -1,9 +1,9 @@
 //! Messages between programs, as Plan 9's plumb(6) has them: a text, and what is known of it.
 //!
-//! A packed [`Message`] is six lines and the data.  The lines are who sends it, the port it goes to,
-//! the directory it is from, its type, its [`Attributes`], and the number of bytes of the data.  Only
-//! the data may have newlines, and nothing follows it.  A program that reads a packed message gives
-//! what comes to a [`Reader`], in any pieces.
+//! A packed [`Message`] is six lines and the data.  The lines are who sends it, the port it goes
+//! to, the directory it is from, its type, its [`Attributes`], and the number of bytes of the
+//! data.  Only the data may have newlines, and nothing follows it.  A program that reads a packed
+//! message gives what comes to a [`Reader`], in any pieces.
 //!
 //! What is more strict than in Plan 9, where such messages are read as something else than was
 //! meant:

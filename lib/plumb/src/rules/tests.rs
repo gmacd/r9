@@ -113,13 +113,13 @@ fn no_files(_: &str) -> Result<Vec<u8>, &'static str> {
 
 fn rules(text: &str) -> Rules {
     let mut rules = Rules::default();
-    rules.add("rules", text.as_bytes(), &mut no_files).unwrap_or_else(|fault| panic!("{fault}"));
+    rules.add("rules", 1, text.as_bytes(), &mut no_files).unwrap_or_else(|fault| panic!("{fault}"));
     rules
 }
 
 fn fault(text: &str) -> (usize, &'static str) {
     let mut rules = Rules::default();
-    let fault = rules.add("rules", text.as_bytes(), &mut no_files).expect_err(text);
+    let fault = rules.add("rules", 1, text.as_bytes(), &mut no_files).expect_err(text);
     assert_eq!(fault.file, "rules");
     (fault.line, fault.why)
 }
@@ -354,6 +354,11 @@ fn faults() {
         ("attr add 'a=1 a=2'", ERR_TWICE_ADDED),
         ("attr delete 'a b'", ERR_NAME),
         ("attr delete ''", ERR_NAME),
+        ("attr delete 'a\tb'", ERR_NAME),
+        ("attr add 'a''=1'", ERR_PAIRS),
+        ("1a=x", ERR_RULE),
+        ("plumb start a\u{202e}", ERR_PROGRAM),
+        ("include a\u{202e}", ERR_INCLUDE),
         ("data set $file", ERR_NOT_LOOKED),
         ("data set $dir", ERR_NOT_LOOKED),
         ("data matches '('", "unmatched ("),
@@ -374,7 +379,20 @@ fn faults() {
         let (at, told) = fault(&set(line));
         assert_eq!((at, told), (3, why), "{line}");
     }
-    for port in ["send", "rules", "log", "trial", "one", ".", "..", "''", "a/b", "'a b'", "a\r"] {
+    for port in [
+        "send",
+        "rules",
+        "log",
+        "trial",
+        "one",
+        ".",
+        "..",
+        "''",
+        "a/b",
+        "'a b'",
+        "a\r",
+        "a\u{202e}",
+    ] {
         assert_eq!(fault(&format!("plumb to {port}")), (1, ERR_PORT), "{port}");
     }
     for (text, line, why) in [
@@ -403,9 +421,18 @@ fn faults() {
     let ports = |n: usize| (0..n).map(|n| format!("plumb to p{n}\n")).collect::<String>();
     assert_eq!(fault(&ports(65)), (65, ERR_PORTS));
     rules(&ports(64));
-    let long = format!("x={}\n", "a".repeat(4095));
-    assert_eq!(fault(&long.repeat(65)), (65, ERR_RULES));
-    rules(&long.repeat(64));
+    let long = |n: usize| -> String {
+        (0..n).map(|n| format!("x{n}={}\n", "a".repeat(4096 - 16))).collect()
+    };
+    assert_eq!(fault(&long(33)), (33, ERR_RULES));
+    rules(&long(32));
+    rules(&format!("x={}\n", "a".repeat(4000)).repeat(60));
+    let empty = |n: usize| String::from("x=''\n") + &"type is ''\n".repeat(n) + "plumb to p";
+    assert_eq!(fault(&empty(8192)).1, ERR_RULES);
+    rules(&empty(8191));
+    let variables = |n: usize| format!("data set {}\nplumb start x\n", "$0".repeat(n));
+    assert_eq!(fault(&variables(820)).1, ERR_WORD);
+    rules(&variables(819));
     let word = |n: usize| format!("x={}", "a".repeat(n));
     assert_eq!(fault(&word(4097)), (1, ERR_WORD));
     rules(&word(4096));
@@ -435,6 +462,9 @@ fn sets() {
         ("wdir is /w\nwdir set /v\nplumb to p\nplumb client x $wdir", "p|a b|k=1|client [x] [/v]"),
         ("wdir set v\nplumb to p", "error"),
         ("dst set r\nplumb to p", "r|a b|k=1"),
+        ("src set x\ndata matches .*\nplumb to p", "p|a b|k=1"),
+        ("wdir set ''\nplumb to p", "p|a b|k=1"),
+        ("attr add '\tk=2\tj=3 '\nplumb to p", "p|a b|k=2 j=3"),
         ("attr delete k\nattr delete k\nplumb to p", "p|a b|"),
         ("attr add 'k=2 j=''x '$data' y'' i='\nplumb to p", "p|a b|k=2 j='x a b y' i="),
         ("attr add i=$data$src\nplumb to p", "p|a b|k=1 i='a btest'"),
@@ -442,7 +472,7 @@ fn sets() {
         ("file=test\nsrc is $file\nplumb to p", "p|a b|k=1"),
     ] {
         let mut parsed = Rules::default();
-        let result = parsed.add("rules", text.as_bytes(), &mut no_files);
+        let result = parsed.add("rules", 1, text.as_bytes(), &mut no_files);
         if does == "fault" {
             assert!(result.is_err(), "{text}");
             continue;
@@ -481,7 +511,7 @@ fn a_message_that_names_its_port() {
 /// A click takes the first piece that touches it, from starts before it.
 #[test]
 fn clicks() {
-    let cases: [(&str, &str, &str, Option<&str>); 17] = [
+    let cases: [(&str, &str, &str, Option<&str>); 19] = [
         ("[a-z]+|[0-9]+", "abc123", "3", Some("abc")),
         ("[a-z]+", "ééé abc", "5", Some("abc")),
         ("[a-z]+", "ééé abc", "4", Some("abc")),
@@ -496,7 +526,9 @@ fn clicks() {
         ("x*", "abc", "1", Some("")),
         ("abcd|bc", "abce", "2", Some("bc")),
         ("a[a-z]*", "ab ab", "4", Some("ab")),
-        ("aba", "ababa", "4", Some("aba")),
+        ("aba", "ababa", "4", None),
+        ("a:1|1:2", "a:1:2", "5", None),
+        ("[a-z]+", "abc", "18446744073709551616", Some("abc")),
         (".*", "a\nb", "2", Some("b")),
         ("a\\nb", "a\nb", "2", Some("a\nb")),
     ];
@@ -561,7 +593,7 @@ fn a_click_far_from_the_start() {
     }
 }
 
-/// The piece is the one that a search from every character finds.
+/// The piece is the first of all matches, one after the other, that reaches the click.
 #[test]
 fn random_clicks() {
     let patterns = ["[ab]+", "a|ab|bab", "(a|b)*c", "b.?a", "é+a?", "a$", "^b", "ab*c|b"];
@@ -581,11 +613,15 @@ fn random_clicks() {
         let click = random.below(starts.len() + 2);
         let place = starts[click.min(starts.len() - 1)];
         for regexp in &compiled {
-            let naive = starts
-                .iter()
-                .filter(|&&start| start <= place)
-                .filter_map(|&start| regexp.find_at(&bytes, start))
-                .find(|found| found.start() <= place && place <= found.end());
+            let mut next = Some(0);
+            let matches = core::iter::from_fn(|| {
+                let found = regexp.find_at(&bytes, next?)?;
+                let after = |&at: &usize| Some(at) > next && at >= found.end();
+                next = starts.iter().copied().find(after);
+                Some(found)
+            });
+            let naive = matches.into_iter().find(|found| place <= found.end());
+            let naive = naive.filter(|found| found.start() <= place);
             let found = find_around(regexp, &bytes, place_of(&bytes, click), &mut { u64::MAX });
             assert_eq!(found, Ok(naive), "{seed}");
         }
@@ -601,6 +637,20 @@ fn a_text_that_takes_too_long() {
     assert_eq!(made, format!("error: {ERR_SLOW}"));
 }
 
+/// What patterns that fit have used is counted too.
+#[test]
+fn patterns_that_fit_take_time() {
+    let slow = format!("data matches '{}'\n", "a?".repeat(150)).repeat(200) + "plumb to p";
+    let message = plain(&"a".repeat(150));
+    let mut work = WORK_MAX;
+    let regexp = Regexp::new("a?".repeat(150)).unwrap();
+    regexp.find_within(&message.data, 0, &mut work).unwrap().unwrap();
+    let most = WORK_MAX / (WORK_MAX - work);
+    assert!(most > 1);
+    let made = made(&rules(&slow), &message, &mut World::default());
+    assert_eq!(made.starts_with("error"), most < 200, "{most}");
+}
+
 /// The rules that come with r9 are far from that limit with the longest texts.
 #[test]
 fn long_texts_are_no_trouble() {
@@ -609,6 +659,11 @@ fn long_texts_are_no_trouble() {
         let message = clicked_at(&unit.repeat(60_000 / unit.len()), 30_000);
         let made = self::made(&basic, &message, &mut World::default());
         assert_eq!(made, format!("error: {ERR_NO_RULE}"), "{unit}");
+    }
+    for len in [1000, 4000] {
+        let message = clicked_at(&format!("{},x.rs", "a".repeat(len)), len + 1);
+        let made = self::made(&basic, &message, &mut World::new(&["/w/x.rs"]));
+        assert_eq!(made, "edit|/w/x.rs||client [window] [acme]");
     }
 }
 
@@ -631,8 +686,10 @@ fn names_of_files() {
         ("\u{200e}", ""),
         ("\u{200f}", ""),
         ("\u{202a}", ""),
+        ("\u{202b}", ""),
         ("\u{202e}", ""),
         ("\u{2066}", ""),
+        ("\u{2067}", ""),
         ("\u{2069}", ""),
         ("\u{2070}", "/w/\u{2070}"),
         ("\u{a0}", "/w/\u{a0}"),
@@ -643,15 +700,20 @@ fn names_of_files() {
     }
     let mut world = World::default();
     file.apply(&plain(&"x".repeat(300)), &mut world).unwrap_err();
+    file.apply(&plain(&"x/../".repeat(150)), &mut world).unwrap_err();
+    assert_eq!(core::mem::take(&mut world.asked), ["/w"]);
     let mut message = plain("a");
     message.data = b"a\xff".to_vec();
     file.apply(&message, &mut world).unwrap_err();
     message = plain("a");
-    for wdir in ["", "w", "/w\n", "/\u{202e}"] {
+    for wdir in [&b""[..], b"w", b"/w\n", "/\u{202e}".as_bytes(), b"/w\xff"] {
         message.wdir = wdir.into();
         file.apply(&message, &mut world).unwrap_err();
     }
     assert!(world.asked.is_empty(), "{:?}", world.asked);
+    message.data = b"/a".to_vec();
+    file.apply(&message, &mut world).unwrap_err();
+    assert_eq!(world.asked, ["/a"]);
     let mut world = World::new(&["/w/a/b"]);
     let told = |rules: &Rules, data: &str, world: &mut World| made(rules, &plain(data), world);
     let dir = "arg isfile a/b\nwdir isdir x\narg isdir a\nplumb start x $file $dir";
@@ -673,7 +735,14 @@ fn what_is_too_much() {
         assert_eq!(fit.message.dst, b"q", "{line}");
         assert_eq!(world.missed.len(), 1);
     }
-    let client = rules("type is text\nplumb to p\nplumb client x $data");
+    let rules = self::rules(&format!("src set $data\nplumb to p{second}"));
+    let fit = rules.apply(&plain(&"a".repeat(9000)), &mut World::default()).unwrap();
+    assert_eq!(fit.message.dst, b"q");
+    let quoted: String = (0..850).map(|n| format!("b{n}=x=y ")).collect();
+    let packed = format!("\nq\n\n\n{}\n0\n", &quoted[..quoted.len() - 1]);
+    let message = Message::unpack(packed.as_bytes()).unwrap();
+    assert_eq!(rules.apply(&message, &mut World::default()).unwrap_err(), ERR_LONG);
+    let client = self::rules("type is text\nplumb to p\nplumb client x $data");
     let fit = |len| client.apply(&plain(&"a".repeat(len)), &mut World::default()).unwrap();
     assert!(fit(8191).start.unwrap().args.is_ok());
     let long = fit(8192);
@@ -694,16 +763,35 @@ fn includes() {
         })
     };
     let mut rules = Rules::default();
-    rules.add("top", b"include 'one' # note\ndata set $x\nplumb to p", &mut files).unwrap();
+    rules.add("top", 1, b"include 'one' # note\ndata set $x\nplumb to p", &mut files).unwrap();
     assert_eq!(made(&rules, &plain("a"), &mut World::default()), "p|1|");
     let place = rules.apply(&plain("a"), &mut World::default()).unwrap().place.unwrap();
     assert_eq!((rules.file(place), place.line), ("/lib/plumb/one", 2));
     let before = rules.to_text().unwrap();
-    let fault = rules.add("top", b"plumb to q\n\ninclude /a/bad", &mut files).unwrap_err();
+    let fault = rules.add("top", 1, b"plumb to q\n\ninclude /a/bad", &mut files).unwrap_err();
     assert_eq!(fault.to_string(), format!("/a/bad:3: {ERR_VARIABLE}"));
-    let fault = rules.add("top", b"include /a/deep", &mut files).unwrap_err();
+    let fault = rules.add("top", 1, b"include /a/deep", &mut files).unwrap_err();
     assert_eq!((&fault.file[..], fault.why), ("/a/deep", ERR_DEEP));
     assert_eq!(rules.to_text().unwrap(), before);
+    let mut count = 0;
+    let mut many = |_: &str| {
+        count += 1;
+        Ok(b"include a\n".repeat(30))
+    };
+    let fault = rules.add("top", 1, b"include a", &mut many).unwrap_err();
+    assert!([ERR_DEEP, ERR_RULES].contains(&fault.why));
+    let mut wide = |name: &str| {
+        count += 1;
+        let next = name.len() - "/lib/plumb/".len() + 1;
+        Ok(if next > 9 {
+            vec![]
+        } else {
+            format!("include {}\n", "a".repeat(next)).repeat(30).into()
+        })
+    };
+    let fault = rules.add("top", 1, b"include a", &mut wide).unwrap_err();
+    assert_eq!(fault.why, ERR_RULES);
+    assert!(count < 20_000, "{count}");
     assert_eq!(asked.iter().filter(|name| *name == "/a/deep").count(), 10);
 }
 
@@ -713,30 +801,52 @@ fn rules_are_added_as_a_whole() {
     let mut rules = rules("x=1\n\ndata is a\nplumb to p");
     let before = rules.to_text().unwrap();
     rules
-        .add("more", b"x=2\nplumb to q\n\ndata is b\nplumb to r\n\ndata is $y", &mut no_files)
+        .add("more", 1, b"x=2\nplumb to q\n\ndata is b\nplumb to r\n\ndata is $y", &mut no_files)
         .unwrap_err();
     assert_eq!(rules.to_text().unwrap(), before);
     rules
-        .add("more", b"data is b\ndata set $x\nplumb to q\n\ndata is a\nplumb to r", &mut no_files)
+        .add(
+            "more",
+            1,
+            b"data is b\ndata set $x\nplumb to q\n\ndata is a\nplumb to r",
+            &mut no_files,
+        )
         .unwrap();
     assert_eq!(made(&rules, &plain("b"), &mut World::default()), "q|1|");
     assert_eq!(made(&rules, &plain("a"), &mut World::default()), "p|a|");
     assert_eq!(rules.ports().collect::<Vec<_>>(), ["p", "q", "r"]);
+    assert_eq!(
+        rules.only_ports().unwrap().to_text().unwrap(),
+        b"plumb to p\nplumb to q\nplumb to r\n\n"
+    );
+    let long: String = (0..20).map(|n| format!("y{n}={}\n", "a".repeat(4000))).collect();
+    for _ in 0..3 {
+        rules.add("more", 1, format!("{long}a").as_bytes(), &mut no_files).unwrap_err();
+    }
+    let fault = rules.add("more", 7, b"x=1\ndata is $y", &mut no_files).unwrap_err();
+    assert_eq!((fault.line, fault.why), (8, ERR_VARIABLE));
+    rules.add("more", 1, long.as_bytes(), &mut no_files).unwrap();
 }
 
 /// What is read back is as in Plan 9, but with the variables put in.
 #[test]
 fn rules_are_read_back() {
-    let example = "# mine\n    ed = acme  # x\n    type  is text\n    plumb client window $ed\n    plumb to edit\n";
+    let example = "# mine\n    ed = acme  # x\n    type  is text\n    plumb client window $ed\n\
+            plumb to edit\n";
     let text = "plumb to edit\n\ntype\tis\ttext\nplumb\tto\tedit\nplumb\tclient\twindow acme\n\n";
     assert_eq!(rules(example).to_text().unwrap(), text.as_bytes());
     assert_eq!(Rules::default().to_text().unwrap(), b"\n");
-    let odd = "x='a $data b'\ndata set $data's'\ndata set '#'\ndata set ''\nattr add 'a=''b '$1'c'''\n\
+    let odd = "x='a $data b'\ndata set $data's'\ndata set '#'\ndata set ''\n\
+        attr add 'a=''b '$1'c'''\n\
                data set $x$1$2'0'\nplumb to p\nplumb start x '' '#' $0 'it''s'$data'x'";
-    let back = "plumb to p\n\ndata\tset\t$data's'\ndata\tset\t'#'\ndata\tset\t''\nattr\tadd\t'a=''b '$1'c'''\n\
-                data\tset\t'a $data b'$1$2'0'\nplumb\tto\tp\nplumb\tstart\tx '' '#' $0 'it''s'$data'x'\n\n";
+    let back = "plumb to p\n\ndata\tset\t$data's'\ndata\tset\t'#'\ndata\tset\t''\n\
+        attr\tadd\t'a=''b '$1'c'''\n\
+                data\tset\t'a $data b'$1$2'0'\nplumb\tto\tp\n\
+                plumb\tstart\tx '' '#' $0 'it''s'$data'x'\n\n";
     assert_eq!(text_of(&rules(odd)), back);
-    for text in [BASIC, example, odd] {
+    let ports = "plumb to 'a''b'\nplumb to '$x'\nplumb to '#'\n\ntype is 'a\tb'\nplumb to '#'";
+    let long = format!("x={}\n", "'".repeat(4080)) + &"type is $x\nplumb to p\n\n".repeat(30);
+    for text in [BASIC, example, odd, ports, &long] {
         let once = text_of(&rules(text));
         assert_eq!(text_of(&rules(&once)), once);
     }
@@ -827,7 +937,7 @@ fn random_rules() {
             }
         }
         let mut parsed = Rules::default();
-        if parsed.add("rules", text.as_bytes(), &mut no_files).is_err() {
+        if parsed.add("rules", 1, text.as_bytes(), &mut no_files).is_err() {
             assert_eq!(parsed.to_text().unwrap(), b"\n", "{seed}");
             continue;
         }
@@ -835,7 +945,7 @@ fn random_rules() {
         let back = parsed.to_text().unwrap();
         let mut again = Rules::default();
         again
-            .add("back", &back, &mut no_files)
+            .add("back", 1, &back, &mut no_files)
             .unwrap_or_else(|fault| panic!("{seed}: {fault}\n{text}"));
         assert_eq!(again.to_text().unwrap(), back, "{seed}");
         let message = random.message();
@@ -853,11 +963,13 @@ fn random_rules() {
 /// Without memory rules are refused and stay as they were, and a message fails.
 #[test]
 fn without_memory_for_rules() {
-    let text = "x=1\narg isfile a\ndata matches (.*)\nattr add a=$1$x\ndata set $file\nplumb to p\nplumb client w $0";
+    let text = "x=1\narg isfile a\ndata matches (.*)\nattr add a=$1$x\ndata set $file\n\
+        plumb to p\nplumb client w $0";
     let expected = rules(text).to_text().unwrap();
     for memory in 0.. {
         let mut parsed = Rules::default();
-        let result = with_allocations(memory, || parsed.add("r", text.as_bytes(), &mut no_files));
+        let result =
+            with_allocations(memory, || parsed.add("r", 1, text.as_bytes(), &mut no_files));
         match result {
             Ok(()) => {
                 assert_eq!(parsed.to_text().unwrap(), expected);

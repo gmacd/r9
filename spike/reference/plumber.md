@@ -268,7 +268,7 @@ What a format is exactly, and where Plan 9's two trees differ, is in `plumber-fo
 - `data matches` after a `data set` in the same set;
 - `attr add` whose argument isn't `name=value` pairs, or has a name twice, and `attr delete` of more than one name;
 - an `include` of a name with `/` in it that doesn't begin with one; the same for a program; an empty program;
-- a word with more than 4096 bytes of text, or more than 256 KiB in all words; more than 64 ports; a zero byte;
+- a word of more than 4096 bytes, more than 128 KiB in all words, more than 272 KiB in all files read at once, one that is included twice counted twice; more than 64 ports, or a name of one with more than 64 bytes; a zero byte;
 - a port called `send`, `rules`, `log`, `trial`, `one`, `.` or `..`, an empty one, or one with `/`, a blank or a control character.
 
 The line that is told is the one with the fault, and for a whole set its first. A last line without a newline is read. A comment line ends a set, as there: who puts one in the middle is told that a set has no action.
@@ -284,8 +284,8 @@ The line that is told is the one with the fault, and for a whole set its first. 
 **Matching**
 - Sets are tried in order, each on a copy of the message as it came. A set whose `to` isn't the port that the message names is passed over before all else.
 - Without `click`, and for other fields than the data, a pattern must fit the whole. Patterns are those of `lib/regexp` with its usual options: `.` and `[^...]` take no newline, and `\n` is one, unlike there.
-- With `click`: the starts are the characters from 4096 bytes before the place up to it. From each the leftmost match, and the longest there, is looked for. **The first that contains or touches the place is taken.** `^` fits only at the start of the text or of a line, unlike there.
-- If the match from one start begins later, the search goes on after that place. If there is none, or it begins after the click, it is over. The result is the same.
+- With `click`: the first start is the first character at most 4096 bytes before the place. From there the leftmost match, and the longest there, is looked for. **The first that contains or touches the place is taken.** `^` fits only at the start of the text or of a line, unlike there.
+- **After a match that ends before the click the search goes on where that ended**, at least one character later, unlike there. So pieces don't overlap, and a long word before the click costs little. If a match begins after the click, or there is none, it is over.
 - The click is where the message says it when it comes, whatever a rule does to that attribute.
 - All searches for one message share one limit of 10 million steps, as `find_within` counts them. Beyond it the message is refused: `text takes too long to match`.
 - All `data matches` of a set that used the click must give the same piece.
@@ -318,7 +318,7 @@ The line that is told is the one with the fault, and for a whole set its first. 
 - The children are processes with a memory of their own, though r9 can share it now: one that hangs in a mount would hold up the end of the whole plumber else.
 - After 2 seconds the sender gets `the plumber's look at the files takes too long`. The child is killed. At most 4 children match at once. Messages wait for one that is free, for the same 2 seconds from their write on, so with 4 that are stuck each is refused with that reason.
 - A child mounts the plumber's post on `/mnt/plumb` first, in a name space of its own, as any program does, so that what it starts can open its port. The plumber itself never has that mount.
-- **What the plumber waits for** is one pipe, as in `acme`: a process passes on the requests of its connection, another writes to the pipe at each tenth of a second while something has a limit of time, and each child writes its answer there, in one write with its number in front, or several for a long one. The write end is inherited and in no file, so nobody else can answer. For rules a child gives back the files that it read, by name, at most 256 KiB in all, and the plumber reads the rules in them; so a trial can name file and line.
+- **What the plumber waits for** is one pipe, as in `acme`: a process passes on the requests of its connection, another writes to the pipe at each tenth of a second while something has a limit of time, and each child writes its answer there, in one write with its number in front, or several for a long one. The write end is inherited and in no file, so nobody else can answer. For rules a child gives back the files that it read, by name, within the limits of 7.3, and the plumber reads the rules in them; so a trial can name file and line.
 
 **The files**, in a tree that only the owner can attach:
 
@@ -334,7 +334,7 @@ The line that is told is the one with the fault, and for a whole set its first. 
 - An open of `send`, `trial` or `log` with truncation, as `>` in a shell does it, changes nothing. A port takes none, as it can't be written.
 - An empty write to `send` or `trial` is refused, as it is no message. One to `rules` does nothing. An empty read gives nothing at once and takes no message.
 - What comes after a whole message in one write is an error, and the message isn't sent. Who sends opens `send` anew for each.
-- **`rules`**: `include /usr/ann/lib/plumbing` in one write has the file read and checked as a whole, and that write gets `file:line: reason`. An open that truncates makes a new set of rules, which is in force when the first write after it is good. Sets written by hand are checked at each write, up to the last empty line; what is no whole set at the close is dropped, and `log` says so.
+- **`rules`**: `include /usr/ann/lib/plumbing` in one write has the file read and checked as a whole, and that write gets `file:line: reason`. An open that truncates makes a new set of rules without variables, but with the ports that there are, which is in force when the first write after it is good. Sets written by hand are checked at each write, up to the last empty line; what is no whole set at the close is dropped, and `log` says so.
 - The offset of a write means nothing, nor that of a read, but for `rules`, `log` and a trial's answer. One open file at a time can write `rules`.
 
 **Ports**

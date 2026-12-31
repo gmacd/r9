@@ -6,8 +6,11 @@ use super::{ERR_PAIRS, ERR_QUOTE, ERR_TWICE_ADDED, ERR_VARIABLE, ERR_WORD, Objec
 use crate::attributes::skip_blanks;
 use crate::{ERR_LONG, add, push};
 
-/// The most bytes of text in a word.
+/// The most bytes in a word.
 const WORD_MAX: usize = 4096;
+
+/// What a variable counts as, which is the longest name with its `$`.
+const VARIABLE: usize = 5;
 
 /// A variable that the message gives a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +69,11 @@ enum Piece {
 
 /// An argument: text, no two pieces of which are side by side, and variables.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Word(Vec<Piece>);
+pub(super) struct Word {
+    pieces: Vec<Piece>,
+    /// The bytes of its text, and [`VARIABLE`] for each variable.
+    len: usize,
+}
 
 impl Word {
     /// The word at the front of `line`, and what is after it.
@@ -93,25 +100,20 @@ impl Word {
                 }
                 _ => word.add(&[byte])?,
             }
-            if word.len() > WORD_MAX {
+            if word.len > WORD_MAX {
                 return Err(ERR_WORD);
             }
         }
         if is_quoted { Err(ERR_QUOTE) } else { Ok((word, &line[at..])) }
     }
 
-    /// The bytes of its text.
     pub(super) fn len(&self) -> usize {
-        let len = |piece: &Piece| match piece {
-            Piece::Text(text) => text.len(),
-            Piece::Value(_) => 0,
-        };
-        self.0.iter().map(len).sum()
+        self.len
     }
 
     /// The word if it is only text.
     pub(super) fn as_text(&self) -> Option<&[u8]> {
-        match &self.0[..] {
+        match &self.pieces[..] {
             [] => Some(b""),
             [Piece::Text(text)] => Some(text),
             _ => None,
@@ -119,13 +121,13 @@ impl Word {
     }
 
     pub(super) fn has(&self, special: Special) -> bool {
-        self.0.contains(&Piece::Value(special))
+        self.pieces.contains(&Piece::Value(special))
     }
 
     /// The word with the values that `state` has, which is an error beyond `most` bytes.
     pub(super) fn expand(&self, state: &State, most: usize) -> Result<Vec<u8>, &'static str> {
         let mut to = Vec::new();
-        for piece in &self.0 {
+        for piece in &self.pieces {
             match piece {
                 Piece::Text(text) => add(&mut to, text)?,
                 Piece::Value(special) => state.write(*special, &mut to)?,
@@ -139,11 +141,11 @@ impl Word {
 
     /// Add what reads as this word to `to`.
     pub(super) fn write(&self, to: &mut Vec<u8>) -> Result<(), &'static str> {
-        if self.0.is_empty() {
-            return add(to, b"''");
+        if self.pieces.is_empty() {
+            return write_text(b"", to);
         }
         let mut is_after_value = false;
-        for piece in &self.0 {
+        for piece in &self.pieces {
             match piece {
                 Piece::Value(special) => {
                     add(to, b"$")?;
@@ -151,11 +153,7 @@ impl Word {
                 }
                 Piece::Text(text) => {
                     let goes_on = is_after_value && text[0].is_ascii_alphanumeric();
-                    if goes_on || text.iter().any(|byte| b" \t'$#".contains(byte)) {
-                        quote(text, to)?;
-                    } else {
-                        add(to, text)?;
-                    }
+                    if goes_on { quote(text, to)? } else { write_text(text, to)? }
                 }
             }
             is_after_value = matches!(piece, Piece::Value(_));
@@ -170,11 +168,11 @@ impl Word {
         let mut name = Vec::new();
         let mut value: Option<Word> = None;
         let mut is_quoted = false;
-        for piece in &self.0 {
+        for piece in &self.pieces {
             let text = match piece {
                 Piece::Value(special) => {
                     let value = value.as_mut().ok_or(ERR_PAIRS)?;
-                    push(&mut value.0, Piece::Value(*special))?;
+                    value.add_special(*special)?;
                     continue;
                 }
                 Piece::Text(text) => text,
@@ -217,12 +215,18 @@ impl Word {
         if text.is_empty() {
             return Ok(());
         }
-        if let Some(Piece::Text(last)) = self.0.last_mut() {
+        self.len += text.len();
+        if let Some(Piece::Text(last)) = self.pieces.last_mut() {
             return add(last, text);
         }
         let mut piece = Vec::new();
         add(&mut piece, text)?;
-        push(&mut self.0, Piece::Text(piece))
+        push(&mut self.pieces, Piece::Text(piece))
+    }
+
+    fn add_special(&mut self, special: Special) -> Result<(), &'static str> {
+        self.len += VARIABLE;
+        push(&mut self.pieces, Piece::Value(special))
     }
 
     /// Add the variable `name`, or a `$` if there is no name.
@@ -237,7 +241,7 @@ impl Word {
             return self.add(name);
         }
         if let Some(special) = special {
-            return push(&mut self.0, Piece::Value(special));
+            return self.add_special(special);
         }
         let (_, value) = own.iter().find(|(known, _)| known == name).ok_or(ERR_VARIABLE)?;
         self.add(value)
@@ -263,6 +267,14 @@ fn variable(text: &[u8]) -> &[u8] {
         _ => text.iter().take_while(|byte| byte.is_ascii_alphanumeric()).count(),
     };
     &text[..len]
+}
+
+/// Add what reads as the word `text` to `to`.
+pub(super) fn write_text(text: &[u8], to: &mut Vec<u8>) -> Result<(), &'static str> {
+    if text.is_empty() || text.iter().any(|byte| b" \t'$#".contains(byte)) {
+        return quote(text, to);
+    }
+    add(to, text)
 }
 
 /// Add `text` in quotes to `to`.

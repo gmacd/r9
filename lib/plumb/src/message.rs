@@ -53,6 +53,14 @@ impl Message {
         Ok(packed)
     }
 
+    /// Fail if the six lines are too long, whatever they gain by quotes.
+    pub(crate) fn check_header(&self) -> Result<(), &'static str> {
+        let fields = [&self.src, &self.dst, &self.wdir, &self.kind].map(|field| field.len());
+        let pair = |(name, value): (&[u8], &[u8])| name.len() + value.len() + 2;
+        let len = fields.iter().sum::<usize>() + self.attributes.iter().map(pair).sum::<usize>();
+        if len > HEADER_MAX { Err(ERR_LONG) } else { Ok(()) }
+    }
+
     pub(crate) fn try_clone(&self) -> Result<Message, &'static str> {
         Ok(Message {
             src: copy(&self.src)?,

@@ -29,7 +29,7 @@ use regexp::{Match, Regexp};
 
 use crate::attributes::check;
 use crate::{ERR_LONG, ERR_NOMEM, MESSAGE_MAX, Message, add, copy, push};
-use word::{Special, Word};
+use word::{Special, Word, write_text};
 
 pub const ERR_QUOTE: &str = "missing end quote";
 pub const ERR_WORDS: &str = "more than one word";
@@ -140,7 +140,7 @@ pub struct Rules {
     variables: Vec<(Vec<u8>, Vec<u8>)>,
     ports: Vec<String>,
     sets: Vec<Set>,
-    /// The bytes of all words.
+    /// What is held, as [`parse`] counts it.
     len: usize,
 }
 
@@ -234,7 +234,7 @@ impl Rules {
         let mut text = Vec::new();
         for port in &self.ports {
             add(&mut text, b"plumb to ")?;
-            add(&mut text, port.as_bytes())?;
+            write_text(port.as_bytes(), &mut text)?;
             add(&mut text, b"\n")?;
         }
         add(&mut text, b"\n")?;
@@ -256,10 +256,20 @@ impl Rules {
         Ok(text)
     }
 
+    /// No rules, but the same ports.
+    pub fn only_ports(&self) -> Result<Rules, &'static str> {
+        let mut rules = Rules::default();
+        for port in &self.ports {
+            push(&mut rules.ports, own(port)?)?;
+        }
+        Ok(rules)
+    }
+
     /// What is to be done with `message`.
     pub fn apply(&self, message: &Message, host: &mut dyn Host) -> Result<Fit, &'static str> {
         let click = message.attributes.get(b"click").map(number).transpose()?;
         let click = click.map(|click| place_of(&message.data, click));
+        message.pack()?;
         let mut work = WORK_MAX;
         for set in &self.sets {
             let port = set.port();
@@ -351,6 +361,7 @@ impl Rule {
                 for (name, value) in pairs {
                     let value = value.expand(state, MESSAGE_MAX)?;
                     state.message.attributes.set(name, &value)?;
+                    state.message.check_header()?;
                 }
                 true
             }
@@ -445,7 +456,7 @@ impl<'a> State<'a> {
             Object::Arg | Object::Attr | Object::Plumb => return Ok(()),
         };
         *field = value;
-        Ok(())
+        self.message.check_header()
     }
 
     /// Whether the pattern `n` fits the field, and for data with a click a piece around that.
@@ -519,8 +530,8 @@ fn place_of(text: &[u8], click: usize) -> usize {
     at
 }
 
-/// The first match that contains or touches `place`, of those that begin a search at each character
-/// up to there.  After a match that ends before it, the starts up to that one would find it again.
+/// The first match that contains or touches `place`.  The search begins at most [`BEFORE_MAX`]
+/// bytes before that, and goes on where a match ends that doesn't reach it.
 fn find_around(
     regexp: &Regexp,
     text: &[u8],
@@ -540,7 +551,7 @@ fn find_around(
         if found.end() >= place {
             return Ok(Some(found));
         }
-        start = after(found.start());
+        start = after(start).max(found.end());
     }
     Ok(None)
 }
@@ -548,12 +559,12 @@ fn find_around(
 /// The whole path that `name` means in the directory `wdir`.
 fn file_name(wdir: &[u8], name: &[u8]) -> Result<String, &'static str> {
     let text = |bytes| core::str::from_utf8(bytes).map_err(|_| ERR_FILE_NAME);
-    let (wdir, name) = (text(wdir)?, text(name)?);
+    let name = text(name)?;
     if name.is_empty() || name.starts_with('#') {
         return Err(ERR_FILE_NAME);
     }
     let (mut joined, mut cleaned) = ([0; 4 * path::PATH_MAX], [0; path::PATH_MAX]);
-    let dir = if name.starts_with('/') { "" } else { wdir };
+    let dir = if name.starts_with('/') { "" } else { text(wdir)? };
     let path = path::join(dir, name, &mut joined).map_err(|_| ERR_FILE_NAME)?;
     if !path.starts_with('/') || !path.chars().all(is_shown) {
         return Err(ERR_FILE_NAME);
