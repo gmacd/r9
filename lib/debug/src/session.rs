@@ -1,10 +1,16 @@
-//! A debugger's work on one process, by commands of a line each.
+//! A debugger's work on a program, by commands of a line each.
 //!
 //! The process is a [`Process`], which a program has as the files of `/proc`.  Breakpoints are in
 //! its memory only while it runs: they go in when it goes on, and out when it stops.  So it and the
 //! debugger see the real instructions, and a debugger that ends at its prompt leaves none behind.
 //! One that is asleep in a call can't be written, so its breakpoints stay until the call is done,
 //! and what is read of the memory has the real instructions in their place.
+//!
+//! A program may be several processes that share its memory, its threads.  They have one text, and a
+//! breakpoint that nobody waits for ends them all, so they stop and go on together, and only a step
+//! moves one alone.  One of them is the current one, which the commands are about.  A thread that
+//! stands at a breakpoint is stepped over it before all go on, but only when that place was shown: one
+//! that came there as the others were stopped has yet to stop for it.
 
 use core::fmt::{self, Write};
 
@@ -40,9 +46,12 @@ const BREAK: u32 = 0xd420_0000 | 0xdb << 5;
 
 /// The commands, for one who asks for another.
 const COMMANDS: &str = "stack, regs, mem address [words], break [address], delete [address], \
-                        step [count], cont, kill, quit";
+                        step [count], cont, threads, thread pid, stacks, kill, quit";
 
-/// A process that is debugged, as `proc(3)` has it.
+/// How many threads are remembered to have been shown where they are.
+const SHOWN_MAX: usize = 16;
+
+/// A program that is debugged, by the files that `proc(3)` has for its current thread.
 pub trait Process {
     type Error;
 
@@ -56,6 +65,19 @@ pub trait Process {
     /// Write all of `bytes` at `at` to the memory that was last read, or fail if that is another
     /// program's by now.
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Self::Error>;
+
+    /// The pid of the current thread.
+    fn current(&self) -> u64;
+
+    /// The thread with the lowest pid above `after`.
+    fn next(&mut self, after: u64) -> Result<Option<u64>, Self::Error>;
+
+    /// Have the thread `pid` be the current one.
+    fn select(&mut self, pid: u64) -> Result<(), Self::Error>;
+
+    /// If the current thread has ended, or runs another program, and others are left, have one of
+    /// those be the current one, and say so.
+    fn follow(&mut self) -> Result<bool, Self::Error>;
 
     /// Send it a message for its `ctl`.
     fn send(&mut self, message: &str) -> Result<(), Self::Error>;
@@ -154,36 +176,54 @@ impl Breaks {
 /// What a command gives, or why it was not done.
 type Done<T, P> = Result<T, Failure<<P as Process>::Error>>;
 
-/// The work on a process.
+/// The work on a program.
 pub struct Session<'a, P> {
     process: P,
     names: Option<&'a Names<'a>>,
     /// The breakpoints that are wanted, and those that are in the memory.
     wanted: Breaks,
     placed: Breaks,
+    /// Threads and where they were last shown to be, the newest first.
+    shown: [(u64, u64); SHOWN_MAX],
+    /// The thread that was the current one until it left.
+    left: Option<u64>,
 }
 
 impl<'a, P: Process> Session<'a, P> {
     /// Work on `process`, whose program has these names, or none that are known.
     pub fn new(process: P, names: Option<&'a Names<'a>>) -> Self {
-        Session { process, names, wanted: Breaks::NONE, placed: Breaks::NONE }
+        let (wanted, placed) = (Breaks::NONE, Breaks::NONE);
+        Session { process, names, wanted, placed, shown: [(0, 0); SHOWN_MAX], left: None }
     }
 
-    /// Stop the process, and say where it is.
+    /// Stop the program, and say where it is.
     pub fn stop(&mut self, out: &mut dyn Write) -> Done<(), P> {
-        self.process.send("stop").map_err(Failure::Process)?;
+        self.settle()?;
         self.tell(out)
     }
 
-    /// Do the command `line`, and write what it gives to `out`.
+    /// Do the command `line`, and write what it gives to `out`.  When the current thread leaves
+    /// meanwhile the command is not done, and another thread is told of.
     pub fn command(&mut self, line: &str, out: &mut dyn Write) -> Done<Next, P> {
+        self.follow()?;
+        let done = self.command_of_current(line, out);
+        if matches!(done, Err(Failure::Process(_))) && self.follow()? {
+            self.tell(out)?;
+            return Ok(Next::Command);
+        }
+        done
+    }
+
+    fn command_of_current(&mut self, line: &str, out: &mut dyn Write) -> Done<Next, P> {
         let line = line.trim();
         let (command, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let rest = rest.trim();
-        if ["stack", "regs", "mem"].contains(&command) || command == "break" && !rest.is_empty() {
+        let looks = ["stack", "regs", "mem", "threads", "thread", "stacks"].contains(&command);
+        if looks || command == "break" && !rest.is_empty() {
             self.settle()?;
         }
-        if ["stack", "regs", "mem", "break", "delete"].contains(&command) {
+        if looks || ["break", "delete"].contains(&command) {
+            self.tell_left(out)?;
             self.check_names(out)?;
         }
         match command {
@@ -197,6 +237,9 @@ impl<'a, P: Process> Session<'a, P> {
             "delete" => self.delete(rest)?,
             "step" => self.step(rest, out)?,
             "cont" if rest.is_empty() => self.go_on(out)?,
+            "threads" if rest.is_empty() => self.threads(false, out)?,
+            "stacks" if rest.is_empty() => self.threads(true, out)?,
+            "thread" => self.thread(rest, out)?,
             "kill" if rest.is_empty() => {
                 self.process.send("kill").map_err(Failure::Process)?;
                 return Ok(Next::Quit);
@@ -213,21 +256,85 @@ impl<'a, P: Process> Session<'a, P> {
         Ok(Next::Command)
     }
 
-    /// Take the breakpoints out, and have the process go on without the debugger.
+    /// Take the breakpoints out, and have the program go on without the debugger.
     pub fn leave(&mut self) -> Done<(), P> {
+        self.follow()?;
         if self.placed.len > 0 && self.state()? != State::Broken {
-            self.wait_stopped()?;
+            self.wait_stopped(false)?;
         }
-        match self.state()? {
-            State::Running | State::Broken => Ok(()),
-            _ => self.process.send("start").map_err(Failure::Process),
+        if self.find(State::Stopped)?.or(self.find(State::Asleep)?).is_none() {
+            return Ok(());
         }
+        self.process.send("startall").map_err(Failure::Process)
     }
 
-    /// Wait until no processor has the process, which is to be stopped, or asleep.  It shows as
-    /// stopped a little before that, and can't be read then.
+    /// Wait until no processor has any of the threads, which are to be stopped, or asleep.  One
+    /// shows as stopped a little before that, and can't be read then.
     fn settle(&mut self) -> Done<(), P> {
-        self.process.send("stop").map_err(Failure::Process)
+        self.process.send("stopall").map_err(Failure::Process)
+    }
+
+    /// Go to another thread if the current one has left, and say whether that was so.
+    fn follow(&mut self) -> Done<bool, P> {
+        let old = self.process.current();
+        let has_left = self.process.follow().map_err(Failure::Process)?;
+        if has_left {
+            self.left.get_or_insert(old);
+        }
+        Ok(has_left)
+    }
+
+    fn next(&mut self, after: u64) -> Done<Option<u64>, P> {
+        self.process.next(after).map_err(Failure::Process)
+    }
+
+    fn select(&mut self, pid: u64) -> Done<(), P> {
+        if pid == self.process.current() {
+            return Ok(());
+        }
+        self.process.select(pid).map_err(Failure::Process)
+    }
+
+    /// The current thread if `is` holds for it, or the first for which it does.
+    fn find_by(&mut self, mut is: impl FnMut(&mut Self) -> Done<bool, P>) -> Done<Option<u64>, P> {
+        let own = self.process.current();
+        if is(self)? {
+            return Ok(Some(own));
+        }
+        let (mut after, mut found) = (0, None);
+        while let Some(pid) = self.next(after)? {
+            after = pid;
+            if pid != own {
+                self.select(pid)?;
+                if is(self)? {
+                    found = Some(pid);
+                    break;
+                }
+            }
+        }
+        self.select(own)?;
+        Ok(found)
+    }
+
+    /// The current thread if it is in the state `wanted`, or the first that is.
+    fn find(&mut self, wanted: State) -> Done<Option<u64>, P> {
+        self.find_by(|session| Ok(session.state()? == wanted))
+    }
+
+    /// Do `f` with a stopped thread as the current one, since only such a one can be written.
+    fn on_stopped<T>(&mut self, f: impl FnOnce(&mut Self) -> Done<T, P>) -> Done<T, P> {
+        let own = self.process.current();
+        let stopped = self.find(State::Stopped)?;
+        self.select(stopped.ok_or(Failure::Command("nothing is stopped"))?)?;
+        let done = f(self);
+        self.select(own)?;
+        done
+    }
+
+    /// Whether the program has more than one thread.
+    fn has_several(&mut self) -> Done<bool, P> {
+        let first = self.next(0)?.unwrap_or(0);
+        Ok(self.next(first)?.is_some())
     }
 
     /// Forget the names once they may be wrong, as the process has executed another program.
@@ -250,20 +357,27 @@ impl<'a, P: Process> Session<'a, P> {
         })
     }
 
-    /// Wait until the process is stopped, and take the breakpoints out.
-    fn wait_stopped(&mut self) -> Done<(), P> {
+    /// Wait until the current thread is stopped, or else any, and take the breakpoints out.
+    fn wait_stopped(&mut self, is_current: bool) -> Done<(), P> {
         loop {
-            match self.state()? {
-                State::Stopped => return self.take_out(),
-                State::Asleep => self.process.pause().map_err(Failure::Process)?,
-                State::Running => self.settle()?,
+            self.follow()?;
+            let state = self.state()?;
+            let any = if is_current { None } else { self.find(State::Stopped)? };
+            match state {
                 State::Broken => return Err(Failure::Command("it crashed, and can't go on")),
+                _ if state == State::Stopped || any.is_some() => return self.take_out(),
+                State::Asleep => self.process.pause().map_err(Failure::Process)?,
+                _ => self.settle()?,
             }
         }
     }
 
     /// Put `breaks` into the memory, all of them or none.
     fn put_in(&mut self, breaks: &Breaks) -> Done<(), P> {
+        self.on_stopped(|session| session.put_in_here(breaks))
+    }
+
+    fn put_in_here(&mut self, breaks: &Breaks) -> Done<(), P> {
         for &wanted in breaks.all() {
             let put = match self.word(wanted.at) {
                 Ok(found) if found == wanted.whole => {
@@ -281,10 +395,14 @@ impl<'a, P: Process> Session<'a, P> {
         Ok(())
     }
 
-    /// Take the breakpoints out of the memory of the stopped process.  One that is gone, as after an
+    /// Take the breakpoints out of the memory of the stopped program.  One that is gone, as after an
     /// exec, is left alone, and one that can't be taken out now is still known afterwards.
     fn take_out(&mut self) -> Done<(), P> {
         self.settle()?;
+        if self.placed.len == 0 { Ok(()) } else { self.on_stopped(Self::take_out_here) }
+    }
+
+    fn take_out_here(&mut self) -> Done<(), P> {
         while let Some(&placed) = self.placed.all().last() {
             let mut found = [0; 4];
             let len = self.process.read(placed.at, &mut found).map_err(Failure::Process)?;
@@ -297,22 +415,28 @@ impl<'a, P: Process> Session<'a, P> {
         Ok(())
     }
 
-    /// Have the process go on by `message`, which waits for its next stop, and take the breakpoints
-    /// out then.  An interrupt stops it, unless it is asleep in a call.  After a fault they stay, as
-    /// it can't be written any more.
-    fn go(&mut self, message: &str) -> Done<(), P> {
-        if let Err(err) = self.process.send(message)
-            && self.process.send("stop").is_err()
+    /// Have the current thread or all go on by `message`, which waits for the next stop, and take
+    /// the breakpoints out then.  An interrupt stops them, but for those that are asleep in a call.
+    /// After a fault the breakpoints stay, as nothing can be written any more.  Gives whether the
+    /// current thread is still the one that it was.
+    fn go(&mut self, message: &str) -> Done<bool, P> {
+        let own = self.process.current();
+        let is_moved = |pid: u64| message == "startstopall" || pid == own;
+        self.shown.iter_mut().filter(|(pid, _)| is_moved(*pid)).for_each(|shown| *shown = (0, 0));
+        let sent = self.process.send(message);
+        let has_left = self.follow()?;
+        if let Err(err) = sent
+            && self.settle().is_err()
         {
             return Err(Failure::Process(err));
         }
-        match self.state()? {
-            State::Stopped => self.take_out(),
-            _ => Ok(()),
+        if self.find(State::Stopped)?.is_some() {
+            self.take_out()?;
         }
+        Ok(!has_left)
     }
 
-    /// Have the stopped process do one instruction, or a whole sequence that is one, and say
+    /// Have the current thread, which is stopped, do one instruction, or a whole sequence that is one, and say
     /// whether it did.  A note's handler may run before the sequence, so the breakpoints that are
     /// wanted elsewhere are in the memory too.
     fn step_once(&mut self) -> Done<bool, P> {
@@ -324,10 +448,7 @@ impl<'a, P: Process> Session<'a, P> {
             *word = u32::from_le_bytes(*bytes);
         }
         match exclusive::step(pc, &words[..len / 4]) {
-            exclusive::Step::Single => {
-                self.go("step")?;
-                self.is_reason("step")
-            }
+            exclusive::Step::Single => Ok(self.go("step")? && self.is_reason("step")?),
             exclusive::Step::Whole(ends, count) => {
                 let mut breaks = Breaks::NONE;
                 for &at in &ends[..count] {
@@ -336,8 +457,9 @@ impl<'a, P: Process> Session<'a, P> {
                 let is_outside = |wanted: &&Break| !(pc..ends[0]).contains(&wanted.at);
                 self.wanted.all().iter().filter(is_outside).for_each(|&wanted| breaks.push(wanted));
                 self.put_in(&breaks)?;
-                self.go("startstop")?;
-                Ok(self.is_reason("breakpoint")? && ends[..count].contains(&self.pc()?))
+                Ok(self.go("startstop")?
+                    && self.is_reason("breakpoint")?
+                    && ends[..count].contains(&self.pc()?))
             }
             exclusive::Step::Unknown => {
                 Err(Failure::Command("no step: an atomic operation whose end isn't found"))
@@ -355,47 +477,156 @@ impl<'a, P: Process> Session<'a, P> {
             "" => 1,
             _ => count.parse().map_err(|_| Failure::Command("a count is a decimal number"))?,
         };
-        self.wait_stopped()?;
+        self.wait_stopped(true)?;
         for _ in 0..count {
             if !self.step_once()? || self.process.is_interrupted() {
                 return self.tell(out);
             }
         }
-        self.tell_place("step", out)
+        let has_several = self.has_several()?;
+        self.tell_place("step", has_several, out)
     }
 
+    /// Step each thread over the breakpoint that it was shown at, and then have all go on.
     fn go_on(&mut self, out: &mut dyn Write) -> Done<(), P> {
-        self.wait_stopped()?;
-        let pc = self.pc()?;
-        if self.wanted.position(pc).is_none() || self.step_once()? {
-            let wanted = self.wanted;
-            self.put_in(&wanted)?;
-            match self.process.is_interrupted() {
-                true => self.take_out()?,
-                false => self.go("startstop")?,
+        self.wait_stopped(false)?;
+        let own = self.process.current();
+        let mut after = 0;
+        while let Some(pid) = self.next(after)? {
+            after = pid;
+            self.select(pid)?;
+            if self.state()? == State::Stopped && self.is_shown_at_break()? && !self.step_once()? {
+                return self.tell(out);
+            }
+        }
+        self.select(own)?;
+        let wanted = self.wanted;
+        self.put_in(&wanted)?;
+        if self.process.is_interrupted() {
+            self.take_out()?;
+        } else {
+            self.go("startstopall")?;
+            if let Some(pid) = self.find_by(Self::has_reason)? {
+                self.select(pid)?;
             }
         }
         self.tell(out)
     }
 
-    /// Write why the process is stopped, and where.
-    fn tell(&mut self, out: &mut dyn Write) -> Done<(), P> {
+    fn is_shown_at_break(&mut self) -> Done<bool, P> {
+        let place = (self.process.current(), self.pc()?);
+        Ok(self.wanted.position(place.1).is_some() && self.shown.contains(&place))
+    }
+
+    /// Whether the current thread is stopped or was ended by what itself did.
+    fn has_reason(&mut self) -> Done<bool, P> {
         let mut buf = [0; REASON_LEN];
-        match self.process.reason(&mut buf).map_err(Failure::Process)? {
-            "" => writeln!(out, "it runs")?,
-            "pending" => writeln!(out, "asleep in a call, and stops when that is done")?,
-            reason => {
-                self.settle()?;
-                self.tell_place(reason, out)?
-            }
+        let reason = self.process.reason(&mut buf).map_err(Failure::Process)?;
+        Ok(!["", "pending", "stop", "step"].contains(&reason))
+    }
+
+    /// Remember that the current thread was shown to be at `pc`.
+    fn show_at(&mut self, pc: u64) {
+        let pid = self.process.current();
+        let old = self.shown.iter().position(|shown| shown.0 == pid).unwrap_or(SHOWN_MAX - 1);
+        self.shown[..=old].rotate_right(1);
+        self.shown[0] = (pid, pc);
+    }
+
+    /// Say that another thread is the current one, if that is new.
+    fn tell_left(&mut self, out: &mut dyn Write) -> Done<(), P> {
+        if let Some(old) = self.left.take() {
+            writeln!(out, "{old} has left, and {} is current", self.process.current())?;
         }
         Ok(())
     }
 
-    fn tell_place(&mut self, reason: &str, out: &mut dyn Write) -> Done<(), P> {
+    /// Write why the current thread is stopped, and where, and the same of every other that has a
+    /// reason of its own which wasn't told yet.
+    fn tell(&mut self, out: &mut dyn Write) -> Done<(), P> {
+        self.tell_left(out)?;
+        let own = self.process.current();
+        let has_several = self.has_several()?;
+        self.tell_one(has_several, out)?;
+        let mut after = 0;
+        while let Some(pid) = self.next(after)? {
+            after = pid;
+            if pid != own {
+                self.select(pid)?;
+                if self.has_reason()? && !self.is_shown()? {
+                    self.tell_one(true, out)?;
+                }
+            }
+        }
+        self.select(own)
+    }
+
+    fn is_shown(&mut self) -> Done<bool, P> {
+        let place = (self.process.current(), self.pc()?);
+        Ok(self.shown.contains(&place))
+    }
+
+    /// Write why the current thread is stopped, and where, after its pid if `has_several`.
+    fn tell_one(&mut self, has_several: bool, out: &mut dyn Write) -> Done<(), P> {
+        let mut buf = [0; REASON_LEN];
+        let reason = self.process.reason(&mut buf).map_err(Failure::Process)?;
+        if !["", "pending"].contains(&reason) {
+            self.settle()?;
+            return self.tell_place(reason, has_several, out);
+        }
+        self.tell_pid(has_several, out)?;
+        Ok(match reason {
+            "" => writeln!(out, "it runs")?,
+            _ => writeln!(out, "asleep in a call, and stops when that is done")?,
+        })
+    }
+
+    fn tell_pid(&mut self, has_several: bool, out: &mut dyn Write) -> Done<(), P> {
+        if has_several {
+            write!(out, "{} ", self.process.current())?;
+        }
+        Ok(())
+    }
+
+    fn tell_place(&mut self, reason: &str, has_several: bool, out: &mut dyn Write) -> Done<(), P> {
         self.check_names(out)?;
-        let place = Place::new(self.names, self.pc()?);
-        Ok(writeln!(out, "{}: {place}", Clean(reason))?)
+        self.tell_pid(has_several, out)?;
+        let pc = self.pc()?;
+        self.show_at(pc);
+        Ok(writeln!(out, "{}: {}", Clean(reason), Place::new(self.names, pc))?)
+    }
+
+    /// Write a line for each thread, with a mark at the current one, and its stack if `has_stacks`.
+    fn threads(&mut self, has_stacks: bool, out: &mut dyn Write) -> Done<(), P> {
+        let own = self.process.current();
+        let mut after = 0;
+        while let Some(pid) = self.next(after)? {
+            after = pid;
+            self.select(pid)?;
+            let mut buf = [0; REASON_LEN];
+            let reason = match self.process.reason(&mut buf).map_err(Failure::Process)? {
+                "pending" => "asleep",
+                reason => reason,
+            };
+            let place = Place::new(self.names, self.pc()?);
+            let mark = if pid == own { '>' } else { ' ' };
+            writeln!(out, "{mark} {pid} {}: {place}", Clean(reason))?;
+            if has_stacks {
+                self.stack(out)?;
+            }
+        }
+        self.select(own)
+    }
+
+    /// Have the thread that `text` says be the current one.
+    fn thread(&mut self, text: &str, out: &mut dyn Write) -> Done<(), P> {
+        let pid: Option<u64> = text.parse().ok().filter(|&pid| pid > 0);
+        let pid = pid.ok_or(Failure::Command("a thread is a decimal number"))?;
+        if self.next(pid - 1)? != Some(pid) {
+            return Err(Failure::Command("no thread has that number"));
+        }
+        self.select(pid)?;
+        self.tell(out)
     }
 
     fn pc(&mut self) -> Done<u64, P> {
@@ -428,6 +659,7 @@ impl<'a, P: Process> Session<'a, P> {
 
     fn registers(&mut self, out: &mut dyn Write) -> Done<(), P> {
         let registers = self.process.registers().map_err(Failure::Process)?;
+        self.show_at(registers[PC]);
         for (index, value) in registers[..SP].iter().enumerate() {
             let end = if index % 3 == 2 || index == LR { "\n" } else { "  " };
             write!(out, "x{index:<2} {value:016x}{end}")?;

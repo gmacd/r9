@@ -301,6 +301,7 @@ extern "C" fn main() {
         Some(usb::INPUT) => return usb::check_input(),
         Some(crashes::CRASH) => crashes::crash_now(),
         Some(cost::COST) => return cost::print(),
+        Some(steps::MEET) => steps::meet(),
         Some(crowd::CROWD) => {
             libr9::change_groups(libr9::RFCNAMEG).unwrap_or_else(|err| libr9::fail("rfork", err));
             ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));

@@ -3,6 +3,8 @@
 //! them.  An interrupt stops the process, and the end of the input has it go on, as `quit` does.
 //! So does the end of the window, but nothing is printed any more then.
 //!
+//! A program of several threads, processes that share its memory, stops and goes on as a whole.
+//!
 //! The process is known by its files in `/proc` alone.  A program is started in a note group of
 //! its own, so that an interrupt is for `db`.
 
@@ -30,6 +32,9 @@ const PAUSE: u64 = 10;
 
 /// What stands before a command that is typed.
 const PROMPT: &[u8] = b"db> ";
+
+/// The error for a process that a processor has.
+const RUNNING: &str = "process is running";
 
 /// The error for a process that has ended.
 const GONE: &str = "process does not exist";
@@ -310,9 +315,11 @@ impl Write for Text {
 /// How a table of names starts.
 type Header = [u8; HEADER_LEN];
 
-/// The files of a process, and which names are used for it.
+/// The files of the current thread, the one that tells of all threads, whoever of them has left, and
+/// which names are used for the program.
 struct Files {
     pid: u64,
+    members: File,
     header: Option<Header>,
     registers: File,
     memory: File,
@@ -324,11 +331,50 @@ impl Files {
         let open = |name: &str, mode| File::open(&format!("/proc/{pid}/{name}"), mode);
         Ok(Files {
             pid,
+            members: open("members", libr9::OREAD)?,
             header: None,
             registers: open("regs", libr9::OREAD)?,
             memory: open_memory(pid)?,
             control: open("ctl", libr9::ORDWR)?,
         })
+    }
+
+    /// The threads, the lowest pid first.  When none is left the current one may run another program,
+    /// which it is alone in then.
+    fn members(&mut self) -> Result<Vec<u64>, Error> {
+        let found = self.members_of_memory()?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        self.members = File::open(&format!("/proc/{}/members", self.pid), libr9::OREAD)?;
+        self.members_of_memory()
+    }
+
+    fn members_of_memory(&self) -> Result<Vec<u64>, Error> {
+        let mut text = Vec::new();
+        let mut piece = [0; 1024];
+        loop {
+            match read_at(&self.members, text.len() as u64, &mut piece)? {
+                0 => break,
+                len => text.extend_from_slice(&piece[..len]),
+            }
+        }
+        let text = str::from_utf8(&text).map_err(|_| Error::from("bad threads"))?;
+        text.lines().map(|line| line.parse().map_err(|_| Error::from("bad threads"))).collect()
+    }
+
+    /// Do `read` once more when a thread that was asleep in a call has just come out of that, after
+    /// a wait until it is stopped.
+    fn when_still<T>(
+        &mut self,
+        mut read: impl FnMut(&mut Files) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        loop {
+            match read(self) {
+                Err(err) if err == RUNNING => self.send("stopall")?,
+                done => return done,
+            }
+        }
     }
 
     /// Read from the memory, or from that of the program that the process runs by now, when it is
@@ -352,7 +398,7 @@ impl Process for Files {
 
     fn registers(&mut self) -> Result<Registers, Error> {
         let mut bytes = [0; size_of::<Registers>()];
-        if read_at(&self.registers, 0, &mut bytes)? < bytes.len() {
+        if self.when_still(|files| read_at(&files.registers, 0, &mut bytes))? < bytes.len() {
             return Err("the registers are cut short".into());
         }
         let words = bytes.as_chunks().0;
@@ -360,12 +406,43 @@ impl Process for Files {
     }
 
     fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        self.read_memory(at, buf).or_else(|err| if err == NO_MEMORY { Ok(0) } else { Err(err) })
+        self.when_still(|files| files.read_memory(at, buf))
+            .or_else(|err| if err == NO_MEMORY { Ok(0) } else { Err(err) })
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Error> {
         let at = i64::try_from(at).map_err(|_| Error::from("bad address"))?;
-        self.memory.write_at(bytes, at)
+        self.when_still(|files| files.memory.write_at(bytes, at))
+    }
+
+    fn current(&self) -> u64 {
+        self.pid
+    }
+
+    fn next(&mut self, after: u64) -> Result<Option<u64>, Error> {
+        Ok(self.members()?.into_iter().find(|&pid| pid > after))
+    }
+
+    fn select(&mut self, pid: u64) -> Result<(), Error> {
+        *self = Files { header: self.header, ..Files::open(pid)? };
+        Ok(())
+    }
+
+    fn follow(&mut self) -> Result<bool, Error> {
+        let members = match self.members() {
+            Err(err) if err == GONE => return Ok(false),
+            found => found?,
+        };
+        if members.is_empty() || members.contains(&self.pid) {
+            return Ok(false);
+        }
+        for pid in members {
+            match self.select(pid) {
+                Err(err) if err == GONE => {}
+                selected => return selected.map(|()| true),
+            }
+        }
+        Ok(false)
     }
 
     /// This is one call, since another after an interrupt would ask for something else.
