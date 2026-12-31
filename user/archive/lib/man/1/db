@@ -46,6 +46,9 @@ Do one instruction, or
 A system call is one, and so is a short sequence that is atomic.
 Only the current thread does it.
 A call that waits for another thread waits until an interrupt.
+When the call is an
+.B exec
+of one thread of several, that thread goes on in its new program, and another is the current one.
 .TP
 .B cont
 Go on, up to a breakpoint, a note or a fault.
@@ -100,14 +103,20 @@ if there are breakpoints.
 A
 .L cont
 doesn't wait when another thread is stopped.
-Such a call may still finish while all others are stopped, and change memory and the thread's registers, as a
+From a breakpoint at a system call it has the thread come to the start of that, which
+.L threads
+shows as
+.LR syscall ,
+and the call is done when all go on.
+.PP
+A call of one that is asleep may still finish while all others are stopped, and change memory and the thread's registers, as a
 .B read
 does.
 Registers can be set only once the thread is stopped, so none that were set are lost.
 .PP
 If
 .I db
-is killed the program stays as it is, or stops.
+is killed the program stays as it is, or stops, with all that its threads start.
 .L "echo startall >/proc/57/ctl"
 has all threads of process 57 go on, and
 .L "echo kill >/proc/57/ctl"

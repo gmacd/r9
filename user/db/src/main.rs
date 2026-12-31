@@ -46,6 +46,9 @@ const NO_MEMORY: &str = "bad address";
 const REPLACED: &str = "process runs another program now";
 
 /// Whether a note came since the last command, and whether one said that the window is gone.
+/// The room for the pids of all threads, so that one read has them as they are at one moment.
+const MEMBERS_LEN: usize = 4096;
+
 static IS_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static IS_HUNG_UP: AtomicBool = AtomicBool::new(false);
 
@@ -80,7 +83,7 @@ extern "C" fn main() {
     let mut session = Session::new(files, names.as_ref());
     let mut out = Text(Output::stdout());
     if let Err(failure) = session.stop(&mut out) {
-        failed(pid, is_child, first, failure);
+        failed(&mut session, pid, is_child, first, failure);
     }
     commands(&mut session, &mut out, pid, is_child);
     out.0.flush();
@@ -137,7 +140,7 @@ fn commands(session: &mut Session<Files>, out: &mut Text, pid: u64, is_child: bo
             Err(failure) => {
                 out.0.flush();
                 let line = str::from_utf8(&line).unwrap_or("command");
-                failed(pid, is_child, line.trim(), failure);
+                failed(session, pid, is_child, line.trim(), failure);
             }
         }
     }
@@ -152,20 +155,32 @@ fn at_end(session: &mut Session<Files>) -> Result<Next, Failure<Error>> {
     left.map(|()| Next::Quit)
 }
 
-/// Have the process go on when nobody reads what is printed.  It may have to end a call first.
+/// Have the process go on when nobody reads what is printed.  It may have to end a call first, and
+/// that is waited for whatever notes come.
 fn hang_up(session: &mut Session<Files>) {
     if let Ok(null) = File::open("/dev/null", libr9::OWRITE) {
         _ = null.dup_to(1).and_then(|()| null.dup_to(2));
     }
-    IS_INTERRUPTED.store(false, Ordering::Relaxed);
-    IS_HUNG_UP.store(false, Ordering::Relaxed);
-    _ = session.leave();
+    loop {
+        IS_INTERRUPTED.store(false, Ordering::Relaxed);
+        IS_HUNG_UP.store(false, Ordering::Relaxed);
+        if session.leave().is_ok() || session.is_over() {
+            return;
+        }
+        libr9::sleep(PAUSE);
+    }
 }
 
-/// Say why `what` was not done, and end if the process has.  One that crashed is still there.
-fn failed(pid: u64, is_child: bool, what: &str, failure: Failure<Error>) {
+/// Say why `what` was not done, and end if the program has.  One that crashed is still there.
+fn failed(
+    session: &mut Session<Files>,
+    pid: u64,
+    is_child: bool,
+    what: &str,
+    failure: Failure<Error>,
+) {
     match failure {
-        Failure::Process(err) if err == GONE => end(pid, is_child, err),
+        Failure::Process(err) if err == GONE && session.is_over() => end(pid, is_child, err),
         Failure::Process(err) => libr9::report(what, err),
         Failure::Command(why) => libr9::report(what, why.into()),
         Failure::Output => libr9::exits("write error"),
@@ -328,11 +343,16 @@ struct Files {
 
 impl Files {
     fn open(pid: u64) -> Result<Files, Error> {
+        Files::open_beside(pid, open_members(pid)?, None)
+    }
+
+    /// The files of the thread `pid` of the program that `members` and `header` are of.
+    fn open_beside(pid: u64, members: File, header: Option<Header>) -> Result<Files, Error> {
         let open = |name: &str, mode| File::open(&format!("/proc/{pid}/{name}"), mode);
         Ok(Files {
             pid,
-            members: open("members", libr9::OREAD)?,
-            header: None,
+            members,
+            header,
             registers: open("regs", libr9::OREAD)?,
             memory: open_memory(pid)?,
             control: open("ctl", libr9::ORDWR)?,
@@ -346,13 +366,24 @@ impl Files {
         if !found.is_empty() {
             return Ok(found);
         }
-        self.members = File::open(&format!("/proc/{}/members", self.pid), libr9::OREAD)?;
+        self.members = open_members(self.pid)?;
         self.members_of_memory()
+    }
+
+    /// Fail with [`GONE`] if the current thread has left the others for another program, whose files
+    /// its own are by now.
+    fn check_member(&mut self) -> Result<(), Error> {
+        if self.members()?.contains(&self.pid) { Ok(()) } else { Err(GONE.into()) }
+    }
+
+    fn write_control(&self, message: &str) -> Result<(), Error> {
+        let sent = libr9::pwrite(self.control.fd(), message.as_bytes(), 0);
+        sent.map(|_| ()).ok_or_else(libr9::last_error)
     }
 
     fn members_of_memory(&self) -> Result<Vec<u64>, Error> {
         let mut text = Vec::new();
-        let mut piece = [0; 1024];
+        let mut piece = [0; MEMBERS_LEN];
         loop {
             match read_at(&self.members, text.len() as u64, &mut piece)? {
                 0 => break,
@@ -382,11 +413,17 @@ impl Files {
     fn read_memory(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
         let read = read_at(&self.memory, at, buf);
         if read.as_ref().is_err_and(|err| *err == REPLACED) {
-            self.memory = open_memory(self.pid)?;
+            let memory = open_memory(self.pid)?;
+            self.check_member()?;
+            self.memory = memory;
             return read_at(&self.memory, at, buf);
         }
         read
     }
+}
+
+fn open_members(pid: u64) -> Result<File, Error> {
+    File::open(&format!("/proc/{pid}/members"), libr9::OREAD)
 }
 
 fn open_memory(pid: u64) -> Result<File, Error> {
@@ -401,6 +438,7 @@ impl Process for Files {
         if self.when_still(|files| read_at(&files.registers, 0, &mut bytes))? < bytes.len() {
             return Err("the registers are cut short".into());
         }
+        self.check_member()?;
         let words = bytes.as_chunks().0;
         Ok(core::array::from_fn(|i| u64::from_le_bytes(words[i])))
     }
@@ -423,9 +461,19 @@ impl Process for Files {
         Ok(self.members()?.into_iter().find(|&pid| pid > after))
     }
 
-    fn select(&mut self, pid: u64) -> Result<(), Error> {
-        *self = Files { header: self.header, ..Files::open(pid)? };
-        Ok(())
+    /// The files are opened first, since those of one that is still a thread after that are the
+    /// program's.
+    fn select(&mut self, pid: u64) -> Result<bool, Error> {
+        let members = self.members.dup()?;
+        let files = match Files::open_beside(pid, members, self.header) {
+            Err(err) if err == GONE => return Ok(false),
+            files => files?,
+        };
+        let is_member = self.members_of_memory()?.contains(&pid);
+        if is_member {
+            *self = files;
+        }
+        Ok(is_member)
     }
 
     fn follow(&mut self) -> Result<bool, Error> {
@@ -437,18 +485,22 @@ impl Process for Files {
             return Ok(false);
         }
         for pid in members {
-            match self.select(pid) {
-                Err(err) if err == GONE => {}
-                selected => return selected.map(|()| true),
+            if self.select(pid)? {
+                return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// This is one call, since another after an interrupt would ask for something else.
+    /// This is one call, since another after an interrupt would ask for something else.  A thread that
+    /// has left just before a stop of all goes on in its other program.
     fn send(&mut self, message: &str) -> Result<(), Error> {
-        let sent = libr9::pwrite(self.control.fd(), message.as_bytes(), 0);
-        sent.map(|_| ()).ok_or_else(libr9::last_error)
+        self.write_control(message)?;
+        let checked = if message == "stopall" { self.check_member() } else { Ok(()) };
+        if checked.is_err() {
+            _ = self.write_control("start");
+        }
+        checked
     }
 
     fn reason<'a>(&mut self, buf: &'a mut [u8; REASON_LEN]) -> Result<&'a str, Error> {

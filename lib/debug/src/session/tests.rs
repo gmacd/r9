@@ -73,7 +73,7 @@ impl Process for Shared {
         Ok(Some(PID).filter(|&pid| pid > after))
     }
 
-    fn select(&mut self, pid: u64) -> Result<(), &'static str> {
+    fn select(&mut self, pid: u64) -> Result<bool, &'static str> {
         panic!("{pid} is the only one")
     }
 

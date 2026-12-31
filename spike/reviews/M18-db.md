@@ -23,4 +23,23 @@ Commit 54fe06b, by an agent that did not write it (claude-opus-5-6), 2026-12-31.
 | 4, 3 of them run | 8 to 17 us | 89 to 223 us |
 | 117, the table is full, 3 run | 2 to 4 us | 75 to 145 us |
 
-Not checked by the reviewer: real hardware, the other architectures, the counts of instructions, findings 2, 3 and 5 in a booted kernel, and a debugger's write to data beside a member's copy of the same page.
+Not checked by this reviewer: real hardware, the other architectures, the counts of instructions, findings 2, 3 and 5 in a booted kernel, and a debugger's write to data beside a member's copy of the same page.
+
+## The mends, and `db`
+
+Commits edf42e7b to cd292099, by another agent that did not write them (claude-opus-5-6), 2026-12-31. Verdict: neither before findings 1 to 4 are mended.
+
+| # | Finding | What was done |
+|---|---|---|
+| 1 | High, kernel. When a `startstopall` was cut short, as by a kill of `db`, all were to stop, but one that joined then ran free. In 5 of 12 rounds in QEMU its breakpoint ended the program | They are held as by a `stopall`. Host test and self-test, both fail without it |
+| 2 | High. A thread that was stepped over its exec stayed stopped for ever in its new program | The kernel takes the step back when the exec leaves others. Host test and self-test |
+| 3 | High. A `cont` from a breakpoint at a call that waits for another thread never came back, as it did the whole call with the others stopped | The thread only comes to the entry of the call, and all go on from there. Host test, and a self-test with a pipe |
+| 4 | Medium. `regs` of a sleeper right before a breakpoint counted as shown there, so it passed that unseen | Only what is stopped is shown. Test |
+| 5 | Medium. When a thread execed between two calls of `db`, that could read or stop its new program | Files count only if the thread is still in the open `members` after that. By reading: no test has the moment |
+| 6 | More than 16 threads were told of more than once | There is room for as many as there are processes. Test with 100 |
+| 7 | `step` did not say that it was of another thread, as the last had left | It does. Test |
+| 8 | The end of a sequence that `db` had put a breakpoint at was told as one | It isn't. Test |
+| 9 | A `cont` that failed changed the current thread without a word | It stays, and the message has the thread. Test |
+| 10 | By reading: `db` ended when only another thread was gone; a second hangup made it leave breakpoints in; the list of threads could be cut between two reads | It ends when none is left; it tries until that is done; one read has all |
+
+`quit` with a program that only sleeps had no test, and has one. These faults are noticed by the boot alone: `members` by the pid instead of the memory, and `startstopall` that keeps the hold.

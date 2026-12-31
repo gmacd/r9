@@ -16,6 +16,7 @@ const STEPS: usize = 2000;
 /// The numbers of the system calls.
 const SLEEP: u64 = 4;
 const EXEC: u64 = 17;
+const PREAD: u64 = 8;
 
 /// The argument for [`meet`], how many threads that has, and how often each comes to the breakpoint.
 pub const MEET: &str = "meet";
@@ -24,6 +25,7 @@ const MEETINGS: usize = 25;
 
 /// What else these do: each thread runs another program after its last, or has a fault.
 const LEAVE: &str = "leave";
+const FEED: &str = "feed";
 const FAULT: &str = "fault";
 
 /// Whether each is to do so.
@@ -36,6 +38,9 @@ static MET: AtomicUsize = AtomicUsize::new(0);
 
 /// What [`steps_atomic`] counts.
 static COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// How many bytes a thread reads that another one writes.
+const FED: usize = 5;
 
 /// Whether the process that waits for it is to go on.
 static MAY_CALL: AtomicU64 = AtomicU64::new(0);
@@ -214,14 +219,49 @@ extern "C" fn meet_on(own: usize) -> ! {
     if IS_TO_LEAVE.load(Ordering::Relaxed) {
         let (path, time) = ("/boot/bin/sleep", "1");
         let pairs = [[path.as_ptr() as u64, path.len() as u64], [time.as_ptr() as u64, 1]];
-        // SAFETY: the pairs are two arguments in the text of this program, and a call that fails
-        // changes only what a call may change.
-        unsafe {
-            core::arch::asm!("svc #0", inlateout("x8") EXEC => _, inlateout("x0") path.as_ptr() => _,
-                in("x1") path.len(), in("x2") pairs.as_ptr(), in("x3") pairs.len())
-        };
+        let args = [path.as_ptr() as u64, path.len() as u64, pairs.as_ptr() as u64, 2];
+        call_there(EXEC, args);
     }
     libr9::exits_alone("")
+}
+
+/// Do the system call `number` at [`steps_call`].
+fn call_there(number: u64, args: [u64; 4]) {
+    // SAFETY: the callers give calls that write to no memory but what is made for that, and that
+    // changes only what a call may change.
+    unsafe {
+        core::arch::asm!("bl steps_call", inlateout("x8") number => _, inlateout("x0") args[0] => _,
+            in("x1") args[1], in("x2") args[2], in("x3") args[3], out("x30") _)
+    }
+}
+
+/// A thread that reads [`FED`] bytes from the pipe `from`.
+extern "C" fn read_on(from: usize) -> ! {
+    static BYTE: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..FED {
+        call_there(PREAD, [from as u64, BYTE.as_ptr() as u64, 1, u64::MAX]);
+        MET.fetch_add(1, Ordering::Release);
+    }
+    libr9::exits_alone("")
+}
+
+/// Write each byte only once the thread that reads has long come to ask for it.
+fn feed() -> ! {
+    let (from, to) = libr9::pipe().unwrap_or_else(|| libr9::exits("no pipe"));
+    // SAFETY: the thread uses only its own stack, atomics and bare system calls.
+    let started = unsafe { libr9::rfork_thread(0, read_on, 32 << 10, from as usize) };
+    started.unwrap_or_else(|| libr9::fail("rfork", libr9::last_error()));
+    for count in 0..FED {
+        while MET.load(Ordering::Acquire) < count {
+            libr9::sleep(1);
+        }
+        libr9::sleep(5);
+        expect(libr9::write_all(to, b"x"), "a write failed");
+    }
+    while MET.load(Ordering::Acquire) < FED {
+        libr9::sleep(1);
+    }
+    libr9::exits("")
 }
 
 /// The program that [`check_threads`] debugs.  It fails when a thread has done too little.
@@ -229,6 +269,9 @@ pub fn meet() -> ! {
     let has = |what| libr9::args().nth(2) == Some(what);
     IS_TO_LEAVE.store(has(LEAVE), Ordering::Relaxed);
     IS_TO_FAULT.store(has(FAULT), Ordering::Relaxed);
+    if has(FEED) {
+        feed()
+    }
     for own in 0..MEETERS {
         // SAFETY: the thread uses only its own stack, atomics and bare system calls.
         let started = unsafe { libr9::rfork_thread(0, meet_on, 32 << 10, own) };
@@ -262,6 +305,7 @@ fn check_threads() {
     }
 
     check_threads_that_leave();
+    check_calls_of_threads();
     let commands = "break steps_met\ncont\ncont\nthreads\nstacks\nstep\nthreads\ndelete\ncont\n";
     let ran = db(&["/boot/bin/selftest", MEET], commands);
     let marked = ran.output.lines().filter(|line| line.starts_with("> ")).count();
@@ -300,6 +344,36 @@ fn check_threads_that_leave() {
         libr9::eprintln!("{}{}{}", ran.output, ran.errors, ran.status);
     }
     expect(is_kept, "db didn't show the thread that had a fault");
+}
+
+/// A breakpoint at a call that waits for another thread holds nobody up.  Nor does one at a call that
+/// has a thread run another program, which then runs, also after a step over that.
+fn check_calls_of_threads() {
+    let conts = "cont\n".repeat(FED + 2);
+    let commands = alloc::format!("break steps_call\n{conts}");
+    let ran = db(&["/boot/bin/selftest", MEET, FEED], &commands);
+    let told = ran.output.lines().filter(|line| line.ends_with("breakpoint: steps_call+0x0"));
+    let is_right = told.count() == FED && ran.output.ends_with(" ended\n") && ran.errors.is_empty();
+    if !is_right {
+        libr9::eprintln!("{}{}{}", ran.output, ran.errors, ran.status);
+    }
+    expect(is_right, "db was in the way of a call");
+
+    for after in ["cont\n", "step\n"] {
+        let rest = alloc::format!("{after}delete\n{}", "cont\n".repeat(MEETERS + 2));
+        let commands = alloc::format!("break steps_call\ncont\n{rest}");
+        let ran = db(&["/boot/bin/selftest", MEET, LEAVE], &commands);
+        let is_right = ran.output.contains("breakpoint: steps_call+0x0\n")
+            && ran.output.ends_with(" ended\n")
+            && ran.errors.is_empty();
+        let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
+        let is_stopped = processes.iter().any(|one| one.name == "sleep" && one.state == "Stopped");
+        if !is_right || is_stopped {
+            libr9::eprintln!("{}{}{}", ran.output, ran.errors, ran.status);
+        }
+        expect(is_right, "db was in the way of an exec");
+        expect(!is_stopped, "a program that a thread runs was left stopped");
+    }
 }
 
 /// Send interrupts to the `db` that has stopped the process `pid`, until it has ended.  The end of

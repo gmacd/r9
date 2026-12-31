@@ -26,6 +26,7 @@ struct Thread {
 }
 
 const AT: u64 = TEXT + 16;
+const SVC: u32 = 0xd400_0001;
 const GONE: &str = "process does not exist";
 
 impl Team {
@@ -143,11 +144,13 @@ impl Process for Program {
         Ok(team.threads.iter().map(|thread| thread.pid).filter(|&pid| pid > after).min())
     }
 
-    fn select(&mut self, pid: u64) -> Result<(), &'static str> {
+    fn select(&mut self, pid: u64) -> Result<bool, &'static str> {
         let mut team = self.0.borrow_mut();
-        team.index(pid)?;
-        team.current = pid;
-        Ok(())
+        let is_there = team.index(pid).is_ok();
+        if is_there {
+            team.current = pid;
+        }
+        Ok(is_there)
     }
 
     fn follow(&mut self) -> Result<bool, &'static str> {
@@ -170,7 +173,15 @@ impl Process for Program {
                 assert!(team.text.iter().all(|&word| word != BREAK), "a breakpoint was left");
                 team.threads.iter_mut().for_each(|thread| thread.reason = "");
             }
-            "step" | "startstopall" => {
+            "startsyscall" if team.threads[own].reason == "syscall" => {
+                team.threads[own].reason = "syscall done";
+            }
+            "startsyscall" => {
+                assert_eq!(team.word(team.threads[own].pc), SVC, "it does no call");
+                team.run_one(own);
+                team.threads[own].reason = "syscall";
+            }
+            "step" | "startstop" | "startstopall" => {
                 if let Some(act) = team.events.pop_front() {
                     return act(&mut team);
                 }
@@ -414,5 +425,131 @@ fn a_note_ends_a_cont_before_all_go_on() {
         expect(session, "cont", "7 note alarm: ls::main+0x0\n");
         assert_eq!(program.0.borrow().messages, ["step", "step"]);
         expect(session, "threads", "  5 step: ls::main+0x4\n> 7 note alarm: ls::main+0x0\n");
+    });
+}
+
+/// A thread leaves a breakpoint at a system call to the entry of that only, as the call may wait for
+/// another thread.  A step from there ends the call.  One that is alone does the whole call.
+#[test]
+fn a_call_begins_when_all_go_on() {
+    for pids in [&[5, 7][..], &[5]] {
+        with(pids, |session, program| {
+            program.0.borrow_mut().text[4] = SVC;
+            program.0.borrow_mut().thread(5).pc = AT;
+            expect(session, "break ls::show", "break ls::show+0x0\n");
+            expect(session, "break ls::show+4", "break ls::show+0x4\n");
+            assert!(run(session, "regs").0.ends_with("ls::show+0x0\n"));
+            let (leaves, who) = if pids.len() > 1 { ("startsyscall", "5 ") } else { ("step", "") };
+            expect(session, "cont", &format!("{who}breakpoint: ls::show+0x4\n"));
+            assert_eq!(program.0.borrow().messages, [leaves, "startstopall"]);
+            assert_eq!(program.0.borrow_mut().thread(5).count, 1);
+        });
+    }
+    with(&[5, 7], |session, program| {
+        program.0.borrow_mut().text[4] = SVC;
+        expect(session, "break ls::show", "break ls::show+0x0\n");
+        for pid in [5, 7] {
+            program.0.borrow_mut().thread(pid).pc = AT;
+            assert_eq!(run(session, &format!("thread {pid}")).1, Ok(Next::Command));
+        }
+        program.0.borrow_mut().text[4] = NOP;
+        program.0.borrow_mut().thread(5).reason = "syscall";
+        assert!(run(session, "thread 5").0.starts_with("5 syscall: "));
+        expect(session, "step", "5 step: ls::show+0x0\n");
+        assert_eq!(program.0.borrow().messages, ["startsyscall"]);
+    });
+}
+
+/// Where a sleeper is it wasn't shown to stop, so it does that once it comes back, whatever was
+/// looked at.
+#[test]
+fn a_sleeper_is_not_shown_at_a_breakpoint() {
+    with(&[5, 7], |session, program| {
+        program.0.borrow_mut().thread(5).pc = AT;
+        program.0.borrow_mut().thread(5).reason = "pending";
+        assert!(run(session, "regs").0.ends_with("ls::show+0x0\n"));
+        expect(session, "break ls::show", "break ls::show+0x0\n");
+        program.0.borrow_mut().thread(5).reason = "stop";
+        expect(session, "cont", "5 breakpoint: ls::show+0x0\n");
+        assert_eq!(program.0.borrow_mut().thread(5).count, 0);
+    });
+}
+
+/// However many there are, each is told of once.
+#[test]
+fn many_are_told_of_once() {
+    let pids: Vec<u64> = (1..=100).collect();
+    with(&pids, |session, program| {
+        expect(session, "break ls::show", "break ls::show+0x0\n");
+        for thread in &mut program.0.borrow_mut().threads {
+            (thread.pc, thread.reason) = (AT, "breakpoint");
+        }
+        assert_eq!(run(session, "thread 1").0.lines().count(), 100);
+        expect(session, "thread 1", "1 breakpoint: ls::show+0x0\n");
+        assert_eq!(run(session, "cont").1, Ok(Next::Command));
+        let steps = program.0.borrow().messages.iter().filter(|&one| one == "step").count();
+        assert_eq!(steps, 100);
+    });
+}
+
+/// A program of which all threads are asleep goes on too when the debugger leaves it.
+#[test]
+fn sleepers_go_on_at_the_end() {
+    with(&[5, 7], |session, program| {
+        for thread in &mut program.0.borrow_mut().threads {
+            thread.reason = "pending";
+        }
+        assert_eq!(run(session, "quit"), (String::new(), Ok(Next::Quit)));
+        assert_eq!(program.0.borrow().messages, ["startall"]);
+        assert!(!session.is_over());
+    });
+}
+
+/// A step says so when it is of another thread than the last, as that has left.
+#[test]
+fn a_step_says_who_has_left() {
+    with(&[5, 7, 9], |session, program| {
+        expect(session, "step", "5 step: ls::main+0x4\n");
+        program.0.borrow_mut().end(5);
+        expect(session, "step", "5 has left, and 7 is current\n7 step: ls::main+0x4\n");
+        program.0.borrow_mut().threads.clear();
+        assert_eq!(run(session, "step").1, Err(Failure::Process(GONE)));
+        assert!(session.is_over());
+    });
+}
+
+/// The end of a sequence that a thread was brought over is no breakpoint to tell of.  When there is
+/// no end `cont` says whose sequence that is, and the current thread stays.
+#[test]
+fn a_sequence_on_the_way_is_not_told_of() {
+    with(&[5, 7], |session, program| {
+        let team = &program.0;
+        (team.borrow_mut().text[4], team.borrow_mut().text[5]) = (LDAXR, STXR);
+        for pid in [5, 7] {
+            team.borrow_mut().thread(pid).pc = if pid == 5 { AT } else { TEXT };
+            assert_eq!(run(session, &format!("thread {pid}")).1, Ok(Next::Command));
+        }
+        expect(session, "break ls::show", "break ls::show+0x0\n");
+        expect(session, "break ls::main", "break ls::main+0x0\n");
+        team.borrow_mut().events.extend([
+            (|team| {
+                (team.thread(5).pc, team.thread(5).reason) = (AT + 8, "breakpoint");
+                Ok(())
+            }) as Act,
+            |team| {
+                team.thread(7).reason = "note alarm";
+                Ok(())
+            },
+        ]);
+        expect(session, "cont", "7 note alarm: ls::main+0x0\n");
+
+        team.borrow_mut().text[5] = NOP;
+        (team.borrow_mut().thread(5).pc, team.borrow_mut().thread(5).reason) = (AT, "stop");
+        assert_eq!(run(session, "thread 5").1, Ok(Next::Command));
+        expect(session, "thread 7", "7 note alarm: ls::main+0x0\n");
+        let why = "no step: an atomic operation whose end isn't found";
+        let told = "5 can't leave its breakpoint\n";
+        assert_eq!(run(session, "cont"), (told.into(), Err(Failure::Command(why))));
+        assert_eq!(program.0.borrow().current, 7);
     });
 }
