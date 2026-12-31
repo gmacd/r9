@@ -414,7 +414,8 @@ pub(super) fn pipe(buf: u64) -> u64 {
 /// request longer than [`IOUNIT`] is a short read of at most
 /// that many bytes, which callers that need more loop over.  The whole
 /// buffer is checked writable before the device is read, so a bad pointer
-/// loses nothing; the device fills a kernel buffer from [`bounce_buffer`]
+/// loses nothing.  A read of nothing asks only the server of a mounted file, and
+/// doesn't look at `buf` or wait for a turn; the device fills a kernel buffer from [`bounce_buffer`]
 /// and the call copies what it read out.
 pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     let len = transfer_len(len);
@@ -428,10 +429,12 @@ pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     if let Err(err) = chan.check_readable() {
         return failed(err);
     }
-    if len == 0 {
+    if len == 0 && !chan.is_served() {
         return 0;
     }
-    if let Err(err) = crate::umem::check_writable(buf as usize, len) {
+    if len > 0
+        && let Err(err) = crate::umem::check_writable(buf as usize, len)
+    {
         return failed(err);
     }
     let mut iobuf = match bounce_buffer(len) {
@@ -439,13 +442,18 @@ pub(super) fn pread(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
         Err(err) => return failed(err),
     };
     let own = offset as i64 == -1;
-    let read = chan.for_process(|| {
-        if own { chan.read_next(&mut iobuf) } else { chan.read_at(offset, &mut iobuf) }
+    let read = chan.for_process(|| match own {
+        true if len > 0 => chan.read_next(&mut iobuf),
+        true => chan.read_at(chan.offset(), &mut iobuf),
+        false => chan.read_at(offset, &mut iobuf),
     });
     let n = match read {
         Ok(n) => n,
         Err(err) => return failed(err),
     };
+    if n == 0 {
+        return 0;
+    }
     match crate::umem::copy_out(buf as usize, &iobuf[..n]) {
         Ok(()) => n as u64,
         Err(err) => failed(err),
@@ -484,7 +492,8 @@ pub(crate) fn bounce_buffer(len: usize) -> crate::Result<Vec<u8>> {
 /// request longer than [`IOUNIT`] is a short write of at
 /// most that many bytes, which callers that need more loop over.  The call
 /// copies the bytes into a kernel buffer from [`bounce_buffer`] before it
-/// asks the device to write them.
+/// asks the device to write them.  A write of nothing goes only to the server of a
+/// mounted file, to which it may mean something.
 pub(super) fn pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     let len = transfer_len(len);
     let Some(fdg) = crate::proc::current_fds() else {
@@ -497,14 +506,14 @@ pub(super) fn pwrite(fd: u64, buf: u64, len: u64, offset: u64) -> u64 {
     if let Err(err) = chan.check_writable() {
         return failed(err);
     }
-    if len == 0 {
+    if len == 0 && !chan.is_served() {
         return 0;
     }
     let mut iobuf = match bounce_buffer(len) {
         Ok(iobuf) => iobuf,
         Err(err) => return failed(err),
     };
-    if crate::umem::copy_in(buf as usize, &mut iobuf).is_err() {
+    if len > 0 && crate::umem::copy_in(buf as usize, &mut iobuf).is_err() {
         return failed(crate::dev::ERR_BADADDR);
     }
     let own = offset as i64 == -1;

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::MutexGuard;
 use std::vec::Vec;
 
-use super::super::space::{discard, load_own, only_of};
+use super::super::space::{discard, load_own};
 use super::load::{PARTS, program};
 use super::*;
 use crate::arch::{preempt_after, test_loaded_aspace};
@@ -111,11 +111,10 @@ fn a_reused_slot_has_a_member() {
     let old = slot(first);
     end_for_test(first);
     wait(first).expect("it ended");
-    assert!(only_of(one).is_some());
+    assert!(is_alone(one));
     let next = member();
     assert_eq!(slot(next), old);
     assert!(!is_alone(one) && !is_alone(next));
-    assert!(only_of(one).is_none() && only_of(next).is_none());
     end_for_test(next);
     end_for_test(one);
     reset_for_test();
@@ -216,7 +215,8 @@ fn a_change_keeps_others_out() {
         assert_eq!(pop_ready(), newest);
         end_for_test(newest.expect("a child"));
     };
-    let cases: [(&str, &dyn Fn(), &dyn Fn()); 5] = [
+    type Case<'a> = (&'a str, &'a dyn Fn(), &'a dyn Fn());
+    let cases: [Case; 5] = [
         ("attach", &attach, &detach),
         ("detach", &detach, &attach),
         ("grow", &brk(BSS + 3 * PAGE), &brk(BSS)),

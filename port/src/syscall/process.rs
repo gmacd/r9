@@ -1,21 +1,21 @@
 use super::*;
 use crate::proc::Space;
 
-/// End the running process with the message at `msg` as the reason its
+/// End the running process by `end` with the message at `msg` as the reason its
 /// parent collects: `msg` is a pointer and `len` its byte length, and the
 /// kernel keeps at most [`EXITS_MSG_LEN`] bytes of the message, so a longer
 /// one is cut, at a whole character.  A length of zero is an
 /// empty message, which is success, whatever the pointer; a range that
 /// fails the checked user memory access ends the process with
 /// `sys: bad address`.  This never returns.
-pub(super) fn exits(msg: u64, len: u64) -> u64 {
+pub(super) fn exits(msg: u64, len: u64, end: fn(crate::proc::DeathReason) -> !) -> u64 {
     let mut buf = [0u8; EXITS_MSG_LEN + 1];
     let len = len.min(buf.len() as u64) as usize;
     let message = &mut buf[..len];
     if len > 0 && crate::umem::copy_in(msg as usize, message).is_err() {
         crate::proc::user_died(crate::proc::DeathReason::from_bytes(b"sys: bad address"));
     }
-    crate::proc::user_died(exits_reason(message))
+    end(exits_reason(message))
 }
 
 /// The reason that a process ends with whose message for [`exits`] starts with `message`,

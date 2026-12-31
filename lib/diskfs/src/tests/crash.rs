@@ -549,7 +549,7 @@ fn a_cut_leaves_no_unfinished_file() {
             repair_disk(&mut cut).unwrap();
             let aside = check_disk(&mut cut).1.aside;
             let mut cut = Fs::mount(cut).unwrap();
-            let is_put_aside = all_files(&mut cut).get("/dir/large").is_none();
+            let is_put_aside = !all_files(&mut cut).contains_key("/dir/large");
             let mut done = [0; 2];
             cut.settle(&aside, BY, |settled| match settled {
                 Settled::Back(name) => {
@@ -815,4 +815,21 @@ fn a_flush_that_failed_is_never_made_good() {
     assert_eq!(find(&mut fs, "/f"), id);
     fs.dev.is_flush_failing = false;
     assert!(fs.wstat(id, &Stat::unchanged(), BY).is_err());
+}
+
+/// When a rename fails at any of its writes, so does the wstat after it that changes nothing, also
+/// when the disk works again, and one of the writes leaves the new name.
+#[test]
+fn a_name_whose_write_failed_is_never_made_good() {
+    let mut placed = 0;
+    for left in 0..3 {
+        let mut fs = new_fs(100);
+        let id = add(&mut fs, "f.~7.0", b"the text");
+        fs.dev.writes_left = left;
+        assert!(fs.wstat(id, &Stat { name: "f", ..Stat::unchanged() }, BY).is_err());
+        placed += usize::from(all_files(&mut fs).contains_key("/f"));
+        fs.dev.writes_left = usize::MAX;
+        assert!(fs.wstat(id, &Stat::unchanged(), BY).is_err());
+    }
+    assert_eq!(placed, 1);
 }

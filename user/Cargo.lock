@@ -650,7 +650,9 @@ dependencies = [
 name = "selftest"
 version = "0.1.0"
 dependencies = [
+ "acme",
  "fileserver",
+ "input",
  "libr9",
  "memfs",
  "menu",

@@ -96,6 +96,19 @@ impl File {
         write_whole(self.0, bytes, offset)
     }
 
+    /// Tell the server of the file that nothing is written, after buffered output.  Some files take
+    /// that for a message: the `data` of a window of `acme` loses the text at its address.  The
+    /// other calls that write make no request for no bytes, as a text in pieces may have an empty one.
+    pub fn write_nothing(&self) -> Result<(), Error> {
+        output::flush();
+        loop {
+            match syscall::pwrite(self.0, b"", -1).ok_or_else(last_error) {
+                Err(err) if err == ERR_INTERRUPTED && !crate::note::is_overdue() => {}
+                done => return done.map(drop),
+            }
+        }
+    }
+
     /// Move to `offset`, counted from where [`SEEK_SET`](crate::SEEK_SET) or the
     /// like says, and return how far that is from the start.
     pub fn seek(&self, offset: i64, whence: u64) -> Result<u64, Error> {

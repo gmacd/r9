@@ -631,7 +631,12 @@ mod tests {
                     }
                 };
                 let runs = std::cell::Cell::new(0);
-                let run = || lock.with_interruptible(|_| Ok(runs.set(runs.get() + 1)));
+                let run = || {
+                    lock.with_interruptible(|_| {
+                        runs.set(runs.get() + 1);
+                        Ok(())
+                    })
+                };
                 let (result, _) = crate::arch::preempt_after(first, steps, run);
                 let has_run = runs.get();
                 assert_eq!(result.is_ok(), has_run == 1);

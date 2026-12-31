@@ -4,10 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-password = { path = "../../lib/password" }
+acme = { path = "../../lib/acme" }
 fileserver = { path = "../../lib/fileserver" }
+input = { path = "../../lib/input" }
 libr9 = { path = "../libr9" }
 memfs = { path = "../../lib/memfs" }
 menu = { path = "../../lib/menu" }
+password = { path = "../../lib/password" }
 ninep = { path = "../../lib/ninep" }
 usb = { path = "../../lib/usb" }

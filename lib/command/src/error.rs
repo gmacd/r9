@@ -27,7 +27,8 @@ const ERR_INTERRUPTED: &str = "interrupted";
 /// The error of something that failed without saying why.
 const UNKNOWN: &str = "unknown error";
 
-/// The most bytes of an error string, which is what the kernel keeps.
+/// The most bytes of an error.  The kernel keeps up to 128, but an error goes by value through most
+/// calls, alone and in larger ones, so this has less.
 const ERROR_LEN: usize = 64;
 
 /// The reason something failed, as text of 1 to 64 bytes.  It is never empty,

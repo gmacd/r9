@@ -99,7 +99,7 @@ use crate::lock::IrqLock;
 use crate::proc::User;
 use crate::qlock::QLock;
 use crate::sleep::{Rendez, Wait};
-use crate::syscall::{IOUNIT, ORCLOSE, OTRUNC, bounce_buffer};
+use crate::syscall::{IOUNIT, OEXCL, ORCLOSE, OTRUNC, bounce_buffer};
 
 /// The error string for a request on a connection that has closed or failed.
 pub const ERR_HUNGUP: &str = "mount connection closed";
@@ -1005,6 +1005,12 @@ pub fn session_number(chan: &Chan) -> u64 {
     Mounted::of(chan).map_or(0, |mounted| mounted.session.number)
 }
 
+/// The most bytes that one read or write of the mounted file `chan` moves, or `None` for a file
+/// of another device.
+pub fn limit(chan: &Chan) -> Option<usize> {
+    Mounted::of(chan).ok().map(|mounted| mounted.limit())
+}
+
 impl Mounted {
     /// What the device keeps for `chan`.
     fn of(chan: &Chan) -> crate::Result<Mounted> {
@@ -1191,28 +1197,35 @@ impl Dev for Mount {
         Ok(0)
     }
 
-    /// The Chan is the same one: the qid of the reply is not looked at.
+    /// The Chan is the same one, unless the server gives another qid for the file it opened than the
+    /// walk did, as one that makes something at each open does, and one that raises the version of a
+    /// file it empties.  The new Chan has that qid and the fid.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         let mounted = Mounted::of(&chan)?;
         let mode = open_mode(mode, chan.qid().is_dir())?;
         let request = T::Open { fid: mounted.file.fid, mode };
-        let iounit = mounted.session.request(&request, 0, |reply| match reply {
-            R::Open { iounit, .. } => Some(iounit),
+        let is_dir = chan.qid().is_dir();
+        let (qid, iounit) = mounted.session.request(&request, 0, |reply| match reply {
+            R::Open { qid, iounit } if qid.is_dir() == is_dir => Some((qid, iounit)),
             _ => None,
         })?;
         mounted.file.iounit.store(iounit, Ordering::Relaxed);
-        Ok(chan)
+        if is_dir || qid == chan.qid() || !chan.set_gone() {
+            return Ok(chan);
+        }
+        chan.sibling(Node { qid, private: Private::Mount(mounted) }, chan.name())
     }
 
     /// The fid of the new file is a second one of the directory's, which the
     /// server makes the new file's.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
         let text = core::str::from_utf8(name).map_err(|_| ERR_BADPATH)?;
-        let mode = open_mode(mode, perm & ninep::DMDIR != 0)?;
+        let is_dir = perm & ninep::DMDIR != 0;
+        let mode = open_mode(mode & !OEXCL, is_dir)?;
         let (new, _) = Mounted::of(dir)?.walk(&[])?;
         let request = T::Create { fid: new.file.fid, name: text, perm, mode };
         let created = new.session.request(&request, 0, |reply| match reply {
-            R::Create { qid, iounit } => Some((qid, iounit)),
+            R::Create { qid, iounit } if qid.is_dir() == is_dir => Some((qid, iounit)),
             _ => None,
         });
         let (qid, iounit) = created.inspect_err(|_| new.clunk())?;

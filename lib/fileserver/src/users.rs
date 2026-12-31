@@ -5,7 +5,7 @@ use alloc::{format, string::String};
 use crate::Groups;
 
 /// The error for a list whose numbers leave none for another line.
-pub const ERR_FULL: &str = "no number is left for another user";
+pub const ERR_NO_NUMBER: &str = "no number is left for another user";
 
 /// The list `text` with a line for `name` that has `member` in the group.  A line that is there stays but
 /// for that.  A new one gets a number above all others, and its user leads the group.
@@ -21,7 +21,7 @@ pub fn add_user(text: &str, name: &str, member: &str) -> Result<String, &'static
         }));
     }
     let numbers = lines(text).filter_map(|line| line.split(':').next()?.parse::<u32>().ok());
-    let number = numbers.max().unwrap_or(0).checked_add(1).ok_or(ERR_FULL)?;
+    let number = numbers.max().unwrap_or(0).checked_add(1).ok_or(ERR_NO_NUMBER)?;
     let end = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
     Ok(format!("{text}{end}{number}:{name}:{name}:{member}\n"))
 }

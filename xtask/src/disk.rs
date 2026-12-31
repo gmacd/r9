@@ -383,7 +383,7 @@ fn give_to(
         _ => {}
     }
     let mut disk = Image::new(file)?;
-    let mib = u64::from(disk.count) * BLOCK as u64 >> 20;
+    let mib = (u64::from(disk.count) * BLOCK as u64) >> 20;
     writeln!(out, "{start}{bytes} bytes in all, and {mib} MiB of them for the files of r9")?;
     disk.is_ordered = is_done;
     let mut scratch = vec![0; diskfs::scratch_len(&mut disk).map_err(named)?];

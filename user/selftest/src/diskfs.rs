@@ -360,9 +360,9 @@ fn check_passwords() {
              these were not the same\n{first}{again}"
         );
         capture(PASSWD, &["r9"], b"").expect_error("", &said, "");
-        let said = format!("{first}");
+        let said = first;
         write_file(CONSOLE[0].0, b"another one\x03");
-        capture(PASSWD, &["r9"], b"").expect_error("", &said, "interrupted");
+        capture(PASSWD, &["r9"], b"").expect_error("", said, "interrupted");
     });
     let set = keys();
     expect(password::check(&set, "r9", b"correct horse") == Ok(true), "the password doesn't do");

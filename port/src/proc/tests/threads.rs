@@ -21,7 +21,7 @@ const FLAGS: u64 = RFPROC | RFMEM;
 const DATA: usize = PARTS[1].1;
 
 /// A process with a program and shared memory runs.  Also what the spaces of others have.
-fn setup() -> (MutexGuard<'static, ()>, Pid, (usize, usize)) {
+pub(super) fn setup() -> (MutexGuard<'static, ()>, Pid, (usize, usize)) {
     let guard = lock_for_test();
     reset_for_test();
     run_for_test("maker");
@@ -34,21 +34,21 @@ fn setup() -> (MutexGuard<'static, ()>, Pid, (usize, usize)) {
     (guard, pid, others)
 }
 
-fn join(stack_len: usize) -> crate::Result<Pid> {
+pub(super) fn join(stack_len: usize) -> crate::Result<Pid> {
     rfork_thread(FLAGS, Thread { entry: UZERO, stack_len, arg: 77 })
 }
 
-fn stacks(pid: Pid) -> Vec<Segment> {
+pub(super) fn stacks(pid: Pid) -> Vec<Segment> {
     let all = segments(pid).expect("it lives");
     all.into_iter().map(|(segment, _)| segment).filter(|seg| seg.kind == Kind::Thread).collect()
 }
 
-fn slot<R>(pid: Pid, f: impl FnOnce(&mut Proc) -> R) -> R {
+pub(super) fn slot<R>(pid: Pid, f: impl FnOnce(&mut Proc) -> R) -> R {
     info::with_live(pid, |proc| Ok(f(proc))).expect("it lives")
 }
 
 /// End `pids` and find that nothing is left of them.
-fn end_all(pids: &[Pid], others: (usize, usize)) {
+pub(super) fn end_all(pids: &[Pid], others: (usize, usize)) {
     pids.iter().for_each(|&pid| end_for_test(pid));
     assert_eq!((usage(), shared_pages()), (others, 0));
     reset_for_test();

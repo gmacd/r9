@@ -62,7 +62,7 @@
 //! which its last exec opened; it reads whatever became of the name since.  `ns` has the commands
 //! that make the name space again, as [`Nspace::binds`](crate::namespace::Nspace::binds) says, with
 //! the names as `rc` takes them, and then `cd` and the current directory.  One that is kept after
-//! a fault, as only one that shares its memory with nobody is, has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
+//! a fault has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
 //! program.
 //!
 //! Only the process's user and the host's owner may use the files but `status`, `args` and `ns`, as
@@ -422,9 +422,10 @@ fn descriptor_text(fd: usize, chan: &Chan) -> Text<DESCRIPTOR_MAX> {
     let letter = dev::DEVICES[dev].letter as char;
     let (path, version, ty, offset) = (qid.path, qid.version, qid.ty, chan.offset());
     let connection = devmnt::session_number(chan);
+    let iounit = devmnt::limit(chan).map_or(IOUNIT, |limit| limit.min(IOUNIT));
     Text::format(format_args!(
         "{fd:>3} {access:<2} {letter} {instance:>4} ({path:016x} {version} {ty:02x}) \
-         {IOUNIT:>5} {offset:>8} {connection:>4} "
+         {iounit:>5} {offset:>8} {connection:>4} "
     ))
 }
 

@@ -1,6 +1,6 @@
 //! Changes of the list of users.
 
-use fileserver::{ERR_FULL, Groups, add_user, remove_member};
+use fileserver::{ERR_NO_NUMBER, Groups, add_user, remove_member};
 
 const LIST: &str = "# 9:eve:eve:\n1:adm:adm:\n2:r9:r9:\n7:dev::ann,bob\n";
 
@@ -10,7 +10,7 @@ fn a_new_user_gets_the_next_number() {
     assert_eq!(list, format!("{LIST}8:eve:eve:r9\n"));
     assert_eq!(add_user("", "eve", "r9").unwrap(), "1:eve:eve:r9\n");
     assert_eq!(add_user("3:ann:ann:", "eve", "r9").unwrap(), "3:ann:ann:\n4:eve:eve:r9\n");
-    assert_eq!(add_user("4294967295:ann:ann:\n", "eve", "r9"), Err(ERR_FULL));
+    assert_eq!(add_user("4294967295:ann:ann:\n", "eve", "r9"), Err(ERR_NO_NUMBER));
 }
 
 /// Whoever is a member for a while leaves nothing behind, and the other lines stay as they are.

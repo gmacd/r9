@@ -756,10 +756,13 @@ fn reading_files() {
     ]);
 }
 
+/// The flags, the script, the input and the output of a run.
+type Row = (&'static str, &'static [u8], &'static [u8], &'static [u8]);
+
 /// What the manual says of these functions, and of them with the others.
 #[test]
 fn manual() {
-    let rows: &[(&str, &[u8], &[u8], &[u8])] = &[
+    let rows: &[Row] = &[
         ("", b"G", b"a\nb\n", b"a\n\nb\n\n"),
         ("", b"H;x", b"a\nb\n", b"\na\na\nb\n"),
         ("", b"x", b"a\nb\nc\n", b"\na\nb\n"),
