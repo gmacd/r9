@@ -189,8 +189,15 @@ impl<D: Device> Fs<D> {
         if free < FILES_WANTED || blocks < wanted {
             return Err(ERR_NO_ROOM);
         }
+        let mut lost = 0;
         for (dir, count) in open_in {
-            plan.open_in.push((self.path_of(dir)?, count));
+            match self.path_of(dir) {
+                Ok(path) => plan.open_in.push((path, count)),
+                Err(_) => lost += count,
+            }
+        }
+        if lost > 0 {
+            plan.open_in.push((LOST.into(), lost));
         }
         plan.open_in.sort();
         plan.is_complete =
@@ -235,8 +242,8 @@ impl<D: Device> Fs<D> {
     }
 
     /// Fail if two entries of the root have one name that begins as [`GROUPS`] does, which no change of
-    /// a file makes, and give whether there is a place for one more name.  One in a block without names
-    /// doesn't count, as the block may not be there.
+    /// a file makes, and give whether there is a place for one more name.  One in a hole doesn't
+    /// count, as that would need a block.
     fn look_at_root(&mut self) -> Result<bool, &'static str> {
         let root = self.read_inode(ROOT_INO)?;
         let mut has_place = false;
@@ -255,12 +262,14 @@ impl<D: Device> Fs<D> {
                     return Err(ERR_TWO_NAMES);
                 }
             }
-            has_place |= (1..SLOTS).contains(&names);
+            let is_there = self.lookup(&root, block, &mut [0; BLOCK])? != 0;
+            has_place |= is_there && names < SLOTS;
         }
         Ok(has_place)
     }
 
-    /// The path of the directory with the inode `ino`.
+    /// The path of the directory with the inode `ino`.  A cut can leave a file whose directory is gone,
+    /// and then there is none.
     fn path_of(&mut self, mut ino: u32) -> Result<String, &'static str> {
         let mut path = String::new();
         for _ in 0..self.layout.inodes {
@@ -291,7 +300,12 @@ impl<D: Device> Fs<D> {
     /// Whether `dir`, which has nothing but what this writes, has all of it for `user`, as `adm`'s and
     /// with the modes that this gives.
     fn is_made(&mut self, dir: Id, user: &str) -> Result<bool, &'static str> {
-        let mut is_right = self.is_keepers(dir, DMDIR | 0o755)?;
+        let (_, inode) = self.inode(dir)?;
+        let mut count = 0;
+        for at in 0..blocks_in(inode.length) * SLOTS {
+            count += usize::from(self.read_entry(&inode, at)?.is_some());
+        }
+        let mut is_right = self.is_keepers(dir, DMDIR | 0o755)? && count == texts(user).len();
         for (name, text, mode) in texts(user) {
             let Some(id) = self.look_in(dir, name)? else { return Ok(false) };
             let mut data = [0; 128];
@@ -347,13 +361,17 @@ impl<D: Device> Fs<D> {
         Ok(true)
     }
 
-    /// Remove the directory `dir`, which has only files.
+    /// Remove the directory `dir`, which has only files.  The one that says whose they are goes last, so
+    /// that [`find_own`](Fs::find_own) knows the rest after a cut.
     fn remove_own(&mut self, dir: Id, by: By<'_>) -> Result<(), &'static str> {
         let (_, inode) = self.inode(dir)?;
-        for at in 0..blocks_in(inode.length) * SLOTS {
-            if let Some(entry) = self.read_entry(&inode, at)? {
-                let file = self.read_used(entry.ino)?;
-                self.remove(file.id(entry.ino), by)?;
+        for is_owner in [false, true] {
+            for at in 0..blocks_in(inode.length) * SLOTS {
+                let Some(entry) = self.read_entry(&inode, at)? else { continue };
+                if (entry.name() == TEXT_OWNER) == is_owner {
+                    let file = self.read_used(entry.ino)?;
+                    self.remove(file.id(entry.ino), by)?;
+                }
             }
         }
         self.remove(dir, by)
@@ -436,6 +454,9 @@ impl<D: Device> Fs<D> {
 fn names(name: &str) -> impl Iterator<Item = String> {
     (0..NAMES_MAX).map(move |at| if at == 0 { name.into() } else { format!("{name}{at}") })
 }
+
+/// Where files are whose directory is gone.
+const LOST: &str = "no directory";
 
 /// The files of the new `/adm` of a machine that is `user`'s.
 fn texts(user: &str) -> [Text; TEXTS] {

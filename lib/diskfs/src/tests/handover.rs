@@ -394,6 +394,43 @@ fn cut_when_full(names: usize, has_old: bool) {
     assert!((1..9).contains(&refused), "{names} {refused}");
 }
 
+/// A file that lost its directory in a cut is counted, and is no damage.
+#[test]
+fn a_lost_file_can_be_looked_at() {
+    let mut fs = new_fs(400);
+    set(&mut fs, ROOT, USER, DMDIR | 0o755);
+    let dir = fs.create(ROOT, "dir", DMDIR | 0o755, BY).unwrap();
+    let file = fs.create(dir, "file", 0o666, BY).unwrap();
+    set(&mut fs, file, USER, 0o666);
+    fs.open(file).unwrap();
+    fs.remove(file, BY).unwrap();
+    fs.remove(dir, BY).unwrap();
+    let disk = fs.dev.clone();
+    let plan = Fs::mount(disk.clone()).unwrap().plan_hand_over(USER).unwrap();
+    assert_eq!(plan.open_in, [("no directory".into(), 1)]);
+    let mut fs = done(disk);
+    assert!(fs.plan_hand_over(USER).unwrap().is_complete);
+}
+
+/// What was made for one user and cut while it was removed is known as that for another one too.
+#[test]
+fn a_step_that_was_done_can_be_cut_and_ended_for_another_user() {
+    let mut fs = old_disk();
+    let files = all_files(&mut fs);
+    hand(&mut fs).unwrap();
+    let mut disk = fs.dev.clone();
+    fs.dev.log = Some(Vec::new());
+    hand(&mut fs).unwrap();
+    for write in fs.dev.log.take().unwrap() {
+        disk.set(&write);
+        let mut cut = disk.clone();
+        repair_disk(&mut cut).unwrap();
+        let mut cut = Fs::mount(cut).unwrap();
+        assert_eq!(cut.hand_over("ann", TIME).unwrap().old, None);
+        assert!(others(&all_files(&mut cut)) == files);
+    }
+}
+
 /// Two entries of one name, as only a change of the disk's own bytes makes, are refused before anything
 /// is written: the second would take the place of the first.
 #[test]

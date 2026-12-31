@@ -35,12 +35,21 @@ Your files are `none`'s today, and the directories are open to everybody. One co
 
 Do it right before the first start of the r9 that checks permissions, and start no older r9 on the card afterwards: that checks nothing, so anybody could change the owners again.
 
-1. Halt r9, put the card into the PC, and find its name, as `checkpoints/S-69.md` says: it must be the card of 16039018496 bytes. Below it is `/dev/sdX`.
+1. Halt r9, take every other card and stick out of the PC, put this card in, and find its name, as `checkpoints/S-69.md` says: it must be the card of 16039018496 bytes. Below it is `/dev/sdX`. In a reader that is built in it can be `/dev/mmcblk0`, and its first part is `/dev/mmcblk0p1`.
 2. If the PC has mounted a part of the card by itself, unmount it with `sudo umount /dev/sdX1`, and don't eject it. A command that says `Device or resource busy` wants that.
-3. Copy the card with the `dd` that is there, twice: one copy to keep, and one to try steps 4 and 5 on, with its path in place of `/dev/sdX`, and then step 4 again.
-4. `cargo build -p xtask`, and then `sudo target/debug/xtask give r9 /dev/sdX`. The `sudo` is needed because a card belongs to root. This changes nothing. It prints how the disk is connected, `usb` for a reader in a USB port and `mmc` for one that is built in, its name, and its size, which must be that of step 1, how much of it is for the files of r9, which must be less than the 512 MiB that you copied, how many files would become yours, how many others can write now and in which directories those are, and under which name an `/adm` that is there would be kept.
+3. Copy the card with the `dd` that is there; that file is the one to keep. Make a second one, and try the step on that:
+
+       cd /home/dev/code/r9/r9-spike1
+       cargo build -p xtask
+       cp ../r9-sd-good.img ../r9-sd-try.img
+       target/debug/xtask give r9 ../r9-sd-try.img
+       target/debug/xtask give --write r9 ../r9-sd-try.img
+       target/debug/xtask give r9 ../r9-sd-try.img
+
+   The last line of the last command must say `all is done`. The size that they print is that of the copy, 536870912 bytes.
+4. `sudo target/debug/xtask give r9 /dev/sdX`. The `sudo` is needed because a card belongs to root. This changes nothing. It prints how the disk is connected, `usb` for a reader in a USB port and `mmc` for one that is built in, its name, and its size, which must be that of step 1, how much of it is for the files of r9, which must be less than the 512 MiB that you copied, how many files would become yours, how many others can write now and in which directories those are, and under which name an `/adm` that is there would be kept.
 5. `sudo target/debug/xtask give --write --size 16039018496 r9 /dev/sdX` does it. The size is there so that no other disk is taken for the card.
-6. Take the card out, put it in again, unmount it as in step 2, and type the command of step 4 once more. It must say `all is done`. If it doesn't, do step 5 again.
+6. Take the card out, put it in again, look up its name again, unmount it as in step 2, and type the command of step 4 once more. It must say `all is done`. If it doesn't, do step 5 again, once. If it doesn't say so then either, don't use the card, and take the copy that you kept.
 
 What it does:
 
