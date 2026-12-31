@@ -90,9 +90,8 @@ impl Shell<'_> {
             let run = |shell: &mut Self| shell.become_program(name, &path, arguments);
             return self.labelled(Some(name), run);
         }
-        let is_there = name.contains(&b'/') && self.machine.exists(&path).unwrap_or(false);
-        let error = if is_there { "file is not executable" } else { "file does not exist" };
-        self.fail(name, &Error::new(error));
+        let error = self.why_no_program(name);
+        self.fail(name, &error);
         Ok(())
     }
 
