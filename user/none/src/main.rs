@@ -15,10 +15,8 @@
 extern crate alloc;
 
 use alloc::{format, vec::Vec};
-use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use libr9::{Ended, Forked};
+use libr9::Forked;
 
 const USER: &str = "none";
 
@@ -27,12 +25,6 @@ const HOME: &str = "/tmp";
 
 /// What serves the files of `/tmp`.
 const MEMORY: &str = "/boot/bin/ramfs";
-
-/// The process that is or becomes the command, or 0 before there is one.
-static COMMAND: AtomicU64 = AtomicU64::new(0);
-
-/// Whether an interrupt or a hangup came before that.
-static IS_EARLY: AtomicBool = AtomicBool::new(false);
 
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
@@ -50,61 +42,10 @@ extern "C" fn main() {
     if args.is_empty() {
         args = Vec::from(["rc", "-i"]);
     }
-    let _ = libr9::on_note(pass_on);
-    let pid = match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNOTEG) {
-        Ok(Forked::Child) => {
-            libr9::notify(None);
-            if IS_EARLY.load(Ordering::Relaxed) {
-                libr9::exits("interrupt")
-            }
-            become_command(args[0], &args[1..], file, is_told)
-        }
-        Ok(Forked::Parent(pid)) => pid,
-        Err(err) => libr9::fail("fork", err),
-    };
-    COMMAND.store(pid, Ordering::Relaxed);
-    if IS_EARLY.load(Ordering::Relaxed) {
-        pass_on("interrupt");
-    }
-    match &*wait(pid).status {
+    let ended = libr9::run_apart(|| become_command(args[0], &args[1..], file, is_told));
+    match &*ended.unwrap_or_else(|err| libr9::fail("wait", err)).status {
         "" => libr9::exits(""),
         status => libr9::exits(&format!("{USER}: {status}")),
-    }
-}
-
-/// Send `note` to the command's note group, if it is one that ends programs.  This runs in the handler of
-/// notes, so it takes no memory.
-fn pass_on(note: &str) -> bool {
-    if !["interrupt", "hangup"].contains(&note) {
-        return false;
-    }
-    let pid = COMMAND.load(Ordering::Relaxed);
-    if pid == 0 {
-        IS_EARLY.store(true, Ordering::Relaxed);
-        return true;
-    }
-    let mut path = Path { bytes: [0; 40], len: 0 };
-    let _ = write!(path, "/proc/{pid}/notepg");
-    let path = core::str::from_utf8(&path.bytes[..path.len]).unwrap_or("");
-    if let Some(group) = libr9::open(path, libr9::OWRITE) {
-        let _ = libr9::write(group, note.as_bytes());
-        let _ = libr9::close(group);
-    }
-    true
-}
-
-struct Path {
-    bytes: [u8; 40],
-    len: usize,
-}
-
-impl Write for Path {
-    fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        let end = self.len + text.len();
-        let place = self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?;
-        place.copy_from_slice(text.as_bytes());
-        self.len = end;
-        Ok(())
     }
 }
 
@@ -130,21 +71,8 @@ fn have_memory() -> Result<(), libr9::Error> {
         libr9::exec(MEMORY, &[HOME]);
         libr9::fail(MEMORY, libr9::last_error())
     };
-    let ended = wait(pid);
+    let ended = libr9::wait_for(pid)?;
     if ended.status.is_empty() { Ok(()) } else { Err(ended.status.as_str().into()) }
-}
-
-/// Wait for the process `pid`, also when a note comes or when a child ends that this process had before
-/// it became `none`.
-fn wait(pid: u64) -> Ended {
-    loop {
-        match libr9::wait() {
-            Ok(ended) if ended.pid == pid => return ended,
-            Ok(_) => {}
-            Err(err) if err.is_interrupted() => {}
-            Err(err) => libr9::fail("wait", err),
-        }
-    }
 }
 
 /// Say how the command is used and exit.

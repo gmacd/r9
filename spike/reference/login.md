@@ -56,13 +56,14 @@ A line is a command with arguments, with blanks and tabs between them. Empty lin
 `login name`: Plan 9's gives itself an environment and a name space, asks for the password with the console raw, and has the authentication server check it. A Delete typed there ends it, and a backspace takes a character back. If the password is right it changes the user, starts an agent for the user's keys, makes the new name space, and an environment with `service`, `user`, `home`, `cputype`, `objtype`, and the system's name and time zone if they are set. It goes to `/usr/name`, or else to `/`, and becomes `rc -li`. There is no option to skip the password. 9front wipes the password from memory once it was used.
 
 **r9**
-- The password is checked against `/adm/keys` by the program itself, which must run as the host's owner. Others get an error at once, before they are asked.
+- It must run as the host's owner, and others get an error at once, before they are asked. A child that has become `adm` checks the password against `/adm/keys`, as only `adm` can read that. It lets nobody in if `/adm` or a list there isn't `adm`'s, if others can change one, or if they can read the passwords.
 - It asks for the name if none is given.
-- An unknown name, and one without a password, cost as much time as a wrong password of the usual cost and give the same answer. Then it waits two seconds and asks again. `^C` and Delete begin again.
+- An unknown name, and one without a password, cost as much time as a wrong password of the usual cost and give the same answer. Then it waits two seconds and ends. One run is one try, and `init` runs it again: else who types `login` by hand couldn't leave it. `^C` ends it too.
 - The password is wiped, and is never in an argument, a variable or a message.
 - `none`, `adm` and names that aren't in `/adm/users` can't log in.
-- After that all is as for `none`, with the name in its place, the descriptors 0 to 2 opened anew from `/dev/cons`, and `rc -l` in the home.
-- It starts the shell as a child and waits. After its end all processes that aren't the host's owner's are ended, and their names in `/srv` and `#g` are removed.
+- After that all is as for `none`, with the name in its place, and `rc -l` in the home, `/n/disk/usr/name`. The descriptors 0 to 2 stay those of the caller, who is `init` or the owner at a prompt: opened anew they would be the machine's console, also in a window. The password is wiped before the shell's process is made.
+- It starts the shell as a child and waits, and passes interrupts and hangups on. Its status is the shell's with the name before it, so that a user's `halt` isn't one of the owner's.
+- `init` ends the processes that aren't the host's owner's and removes their names in `/srv` and `#g`, before it runs `login` again (T10). `login` doesn't: at a prompt it would end what the owner runs as `none` elsewhere.
 
 ## passwd
 
@@ -103,5 +104,5 @@ Plan 9's begins with the root and the kernel's devices, then the servers under `
 ## Open, before the code
 
 - Until `init` posts the disk (T10) a new name space has no disk: `none` then has the programs of the boot archive, and `/tmp` in memory.
-- `users.md` says that `init` ends the processes at the end of a login, and here `login` does it. One of them.
+- `/rc/lib/profile` starts the windows, which only the host's owner can: for others it must not try (T10).
 - The time of one password on the Pi 4 and Pi 5, before `COST` is final.

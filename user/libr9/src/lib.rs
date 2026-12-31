@@ -66,6 +66,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod allocator;
+mod apart;
 mod console;
 mod copy;
 mod dir;
@@ -83,6 +84,7 @@ pub mod screen;
 mod server;
 mod syscall;
 
+pub use apart::{run_apart, wait_for};
 pub use command::{
     Date, ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error, Flags, Mode, OwnedStat, Process, Waited,
     columns, expression, path, time,

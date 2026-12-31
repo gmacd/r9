@@ -215,10 +215,12 @@ fn check_users() {
     });
     check_passwords();
     check_new_user(&owner);
+    check_login();
     mount(&["-a", IMAGE], "tmpimage");
     remove_all(&["/mnt/own", "/mnt/shared", "/mnt/open", "/mnt/new"]);
     remove_all(&["/mnt/adm/owner", "/mnt/adm/users", "/mnt/adm/keys", "/mnt/adm"]);
     remove_all(&["/mnt/adm.old/users", "/mnt/adm.old"]);
+    remove_all(&["/mnt/usr/ann/made", "/mnt/usr/ann/lib/profile", "/mnt/usr/ann/lib"]);
     remove_all(&["/mnt/usr/ann/tmp", "/mnt/usr/ann", "/mnt/usr"]);
     let own = Stat { uid: &owner, gid: &owner, ..Stat::unchanged() };
     libr9::path_wstat("/mnt", &own).unwrap_or_else(|err| libr9::fail("/mnt", err));
@@ -235,6 +237,59 @@ fn with_disk(f: impl FnOnce()) {
     });
     remove_all(&["/srv/disk"]);
     wait_for_end();
+}
+
+/// The files that stand for the console, and where.
+const CONSOLE: [(&str, &str); 2] = [("/tmp/keys", "/dev/cons"), ("/tmp/ctl", "/dev/consctl")];
+
+fn bind_console() {
+    for (new, old) in CONSOLE {
+        libr9::path_bind(new, old, libr9::MREPL).unwrap_or_else(|err| libr9::fail(old, err));
+    }
+}
+
+/// `login` runs a shell for who has the right password, with their own rights and nothing else, and says the
+/// same of a wrong name as of a wrong password.  Only the host's owner can let somebody in, make a user or
+/// set a password.
+fn check_login() {
+    const LOGIN: &str = "/boot/bin/login";
+    mount(&["-a", IMAGE], "tmpimage");
+    capture("/boot/bin/mkdir", &["/mnt/usr/ann/lib"], b"").expect_ok("");
+    write_file("/mnt/usr/ann/lib/profile", b"echo profile\n");
+    unmount();
+    let asked = "password: \n";
+    write_file(CONSOLE[0].0, b"tr0ub4dor\ntr0ub4dor\n");
+    write_file(CONSOLE[1].0, b"");
+    with_disk(|| {
+        bind_console();
+        let secret = libr9::putenv("secret", b"x");
+        expect(secret.is_ok(), "nothing to hide");
+        let said = "new password for ann: \nthe same again: \n";
+        capture("/boot/bin/passwd", &["ann"], b"").expect_error("", said, "");
+        let script = b"echo `{cat /dev/user} $user $home `{pwd} $#secret\n\
+            echo x >made; @{echo x >/n/disk/usr/no}\ncat /n/disk/adm/keys\nexit halt\n";
+        let home = "/n/disk/usr/ann";
+        let output = format!("profile\nann ann {home} {home} 0\n");
+        let errors = format!(
+            "{asked}rc: /n/disk/usr/no: permission denied\n\
+             cat: /n/disk/adm/keys: permission denied\n"
+        );
+        capture(LOGIN, &["ann"], script).expect_error(&output, &errors, "ann: halt");
+        let wrong = format!("{asked}login incorrect\n");
+        for name in ["r9", "eve", "none", "adm"] {
+            capture(LOGIN, &[name], script).expect_error("", &wrong, "login incorrect");
+        }
+        write_file(CONSOLE[0].0, b"tr0ub4dos\n");
+        capture(LOGIN, &["ann"], script).expect_error("", &wrong, "login incorrect");
+        in_child(libr9::RFNAMEG | libr9::RFFDG | libr9::RFENVG, || {
+            write_file("/dev/user", b"ann");
+            for command in ["login", "newuser", "passwd"] {
+                let ran = capture(&format!("/boot/bin/{command}"), &["ann"], b"");
+                expect(ran.status.starts_with("only the owner of the machine"), command);
+            }
+        });
+    });
+    remove_all(&CONSOLE.map(|(new, _)| new));
 }
 
 /// `newuser` makes a user with a home that is theirs, and leaves nothing open to them.  It ends what a cut
@@ -281,7 +336,6 @@ fn check_new_user(owner: &str) {
 /// same is typed twice.  What it reads is a file in the console's place.
 fn check_passwords() {
     const PASSWD: &str = "/boot/bin/passwd";
-    const CONSOLE: [(&str, &str); 2] = [("/tmp/keys", "/dev/cons"), ("/tmp/ctl", "/dev/consctl")];
     let keys = || {
         mount(&["-a", IMAGE], "tmpimage");
         let stat = path_stat("/mnt/adm/keys").unwrap_or_else(|err| libr9::fail("keys", err));
@@ -297,10 +351,7 @@ fn check_passwords() {
     );
     write_file(CONSOLE[1].0, b"");
     with_disk(|| {
-        for (new, old) in CONSOLE {
-            let bound = libr9::path_bind(new, old, libr9::MREPL);
-            bound.unwrap_or_else(|err| libr9::fail(old, err));
-        }
+        bind_console();
         let unknown = "passwd: ann: no such user\n";
         capture(PASSWD, &["ann"], b"").expect_error("", unknown, "no such user");
         let (first, again) = ("new password for r9: \n", "the same again: \n");
