@@ -70,8 +70,9 @@ fn expect_trace(wanted: &[&[&str]]) -> String {
     trace
 }
 
-/// A process stops before a call, which is not begun, and when it is done.  Then it goes on, and a
-/// call that isn't traced shows nothing.  A child that it forks meanwhile stops at its own first
+/// A process stops before a call, which is not begun, and when it is done.  An `await` that is done
+/// also shows what it gave, between its arguments.  Then the process goes on, and a call that isn't
+/// traced shows nothing.  A child that it forks meanwhile stops at its own first
 /// call.
 fn check_the_stops() {
     let pid = child(libr9::RFFDG, || {
@@ -101,7 +102,11 @@ fn check_the_stops() {
         expect_sent(pid, "startsyscall");
         expect_reason(pid, " syscall done");
         let done = call_of(pid);
-        expect(done.starts_with(begun.trim_end()), "a call has changed");
+        let parts: Vec<&str> = begun.split_whitespace().collect();
+        if !has(&done, &parts) {
+            libr9::eprintln!("begun: {begun}done: {done}");
+            expect(false, "a call has changed");
+        }
         let result = done.split_once(" = ").and_then(|(_, end)| end.split(' ').next());
         let result = result.and_then(|result| result.parse::<u64>().ok());
         if begun.contains(" rfork ") {
