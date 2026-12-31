@@ -20,11 +20,12 @@ Updated: 2026-12-30
 | M20, users | in work. T6 is in `spike/integrate9`; T1 to T4 are for `spike/integrate10`, T3 still in review. Graham reads `reference/what-users-may-not.md` before the round that turns the checks on (T9, T10) |
 | M21, the plumber | designed and decided on 2026-12-30 (`reference/plumber.md` on `spike/m21-plumber`); after M20-T4 |
 | M22, networking | a review and Graham's decisions; after M17 to M21 |
+| M23, all of 9P | planned on 2026-12-31 (`milestones/M23.md`); a list of what is missing comes first |
+| M24, drivers as programs | planned on 2026-12-31 (`milestones/M24.md`), low priority, after M20 |
 
 ## Waiting for Graham
 
-- A choice: whether a window goes when its program has ended and one with `&` goes on (S-67).
-- Three choices about files on the disk (`checkpoints/S-91-plan.md` on `spike/s91-speed`), each recommended: a replacement in one step by a wstat to `/name` (S-92), `diskfs -r` clearing up after a save that was cut (S-90), and the time of the last access written less often.
+- A sitting at the Pi with the card, once `spike/integrate10` is through its checks: a new image, the times of files (S-91), and `halt` and `shutdown` from the card.
 
 ## On the board so far
 

@@ -696,3 +696,21 @@ as on the Pi, one waits for the turn under way and one of each other CPU, as bef
 Missed ticks count as one, and the next is always ahead of now. S-9 had them taken one after another, so that none was lost. But a tick whose handler takes longer than a period then
 never lets its CPU go on. The changed lock alone cures the standstill that was seen, so only unit tests cover this part. If what follows the handler takes as long as is left of the
 period, the next tick comes at once, but how much is left varies, so that doesn't last. Nothing needs them all: sleeps, alarms and timeouts go by the counter, and only the time slice counts ticks, where a late one now counts once.
+
+## 150. All of 9P2000, and nothing added to it
+
+Graham's choice, 2026-12-31. r9 is to have the whole protocol, as section 5 of Plan 9's manual has it, in
+the kernel's client, in the library and in every server. What is missing, `Tauth` for one, is to be found by going
+through that section and becomes M23. For now nothing is added: the rename that takes the place of a file,
+which S-92 needed, isn't made.
+
+## 151. A window goes when its program has ended and nobody uses it
+
+Graham's choice, 2026-12-31, for S-67: the window goes when the command that it was made for has ended and nobody
+has its `fb`, `mouse`, `kbd` or `cons` open. So a Doom started with `&` keeps its window, and an invisible helper keeps none.
+
+## 152. Cut saves are cleared up, and the last access is written less often
+
+Graham's choices, 2026-12-31. `diskfs -r` removes a file that has 9P's mark for temporary files and a name of the
+form that a replacement gives, both (S-90). The time of the last access is written only if the one that
+is there is older than the last change of the file, or than a day (S-91, step 3).
