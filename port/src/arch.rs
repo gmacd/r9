@@ -937,7 +937,7 @@ pub fn idle() {
     unsafe { arch_idle() };
 }
 
-/// Interrupt the CPU `cpu`, which is not this one and runs the scheduler, so that it looks at the
+/// Interrupt the CPU `cpu`, which runs the scheduler, or this one once it takes interrupts, so that it looks at the
 /// run queue or at its reschedule mark.  The interrupt ends an [`idle`] and does nothing else,
 /// but every interrupt returns through [`preempt_check`](crate::proc::preempt_check).  What this
 /// CPU wrote before is there for the other when it takes the interrupt.  Takes no lock, since the

@@ -59,6 +59,7 @@ pub fn check() {
     check_refused();
     check_ends();
     check_stops(STOPS);
+    check_a_step_that_starts_one();
     check_first_ends();
     check_exec();
     check_fork();
@@ -430,6 +431,62 @@ fn check_stops(rounds: usize) {
     collect("killed");
     expect(libr9::read(from, &mut [0]) == Some(0), "one that was left wrote");
     expect(libr9::close(from), "a close failed");
+}
+
+/// In a program that is stopped a step of one over the call that starts another leaves none running.
+fn check_a_step_that_starts_one() {
+    for time in [100, 1000, 10_000] {
+        let (from, to) = libr9::pipe().unwrap_or_else(|| libr9::exits("selftest: no pipe"));
+        let first = notes::child(libr9::RFFDG, || {
+            start(count_on, SMALL, 0);
+            expect(libr9::write_all(to, &[0]), "a write failed");
+            libr9::sleep(time);
+            start(count_on, SMALL, 1);
+            sleep_long()
+        });
+        expect(libr9::read(from, &mut [0]) == Some(1), "a program did not start");
+        expect(libr9::close(from) && libr9::close(to), "a close failed");
+        expect_sent(first, "stopall");
+        let is_early = stop_of(first) == "pending" && members(first).len() == 2;
+        if is_early {
+            while stop_of(first) != "stop" {
+                libr9::sleep(1);
+            }
+            expect_sent(first, "stopall");
+            while members(first).len() < 3 {
+                expect_sent(first, "step");
+            }
+            let all = members(first);
+            expect(all.iter().all(|&pid| !stop_of(pid).is_empty()), "one is not to stop");
+            expect_sent(first, "stopall");
+            let memory = open(first, "mem");
+            let found = second_count(&memory);
+            libr9::sleep(5);
+            expect(second_count(&memory) == found, "one that was started in a step runs");
+            expect_sent(first, "startall");
+            let mut now = found;
+            while now == found {
+                libr9::sleep(1);
+                expect_sent(first, "stopall");
+                now = second_count(&memory);
+                expect_sent(first, "startall");
+            }
+        }
+        send(first, "ctl", "kill");
+        collect("killed");
+        if is_early {
+            return;
+        }
+    }
+    expect(false, "a program was never stopped in time");
+}
+
+/// What the second member of a program that is stopped has counted.
+fn second_count(memory: &libr9::File) -> [u8; 8] {
+    let mut bytes = [0; 8];
+    let at = COUNTS[1].as_ptr() as i64;
+    expect(libr9::pread(memory.fd(), &mut bytes, at) == Some(8), "no memory");
+    bytes
 }
 
 /// Put the stack pointer where the argument says, and use more stack than there is.

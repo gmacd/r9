@@ -1,5 +1,7 @@
 //! Stops of all processes that have one memory.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::vec::Vec;
 
 use super::broken::{fault_and, leave, state};
@@ -50,6 +52,11 @@ impl Program {
     }
 }
 
+/// Those that have the memory of the process `pid`.
+fn members(pid: Pid) -> crate::Result<Vec<Pid>> {
+    super::members(space_of(pid)?)
+}
+
 /// Have the debugger run.
 fn debug(me: Pid) {
     set_running(me);
@@ -86,8 +93,8 @@ fn enter(pid: Pid) {
 }
 
 /// All are asked to stop, and the wait is over once the one that ran has stopped.  The one that is
-/// asleep is still.  One that is born meanwhile stops before its first instruction, and one that a
-/// sleeper starts after the wait does too.
+/// asleep is still.  One that is born meanwhile is to stop too, and so is one that a sleeper starts after
+/// the wait.
 #[test]
 fn all_stop() {
     let program = program();
@@ -105,6 +112,7 @@ fn all_stop() {
     });
     assert_eq!(stop_all(asleep), Ok(()));
     assert_eq!(reasons(program.all()), ["stop", "pending", "stop"]);
+    assert_eq!(program.all().map(|pid| slot(pid, |proc| proc.stops.waiter)), [0; 3]);
     let born = *members(asleep).expect("they live").last().expect("four");
     assert_eq!((members(born).expect("they live").len(), reason(born)), (4, "stop"));
 
@@ -210,6 +218,7 @@ fn one_that_leaves_is_not_waited_for() {
     for execs in [false, true] {
         let program = program();
         let (me, running, stopped) = (program.me, program.running, program.stopped);
+        let space = space_of(running).expect("it lives");
         let file = load::program(UZERO, 0, &load::PARTS);
         let loaded = load_image(&&file[..], None, &[]).expect("it loads");
         let mut loaded = Some(loaded);
@@ -229,6 +238,7 @@ fn one_that_leaves_is_not_waited_for() {
         });
         assert_eq!(stop_all(stopped), Ok(()));
         let left = members(stopped).expect("they live");
+        assert_eq!(super::members(space), Ok(left.clone()));
         assert_eq!(left, [program.asleep, program.stopped]);
         if execs {
             assert_eq!(members(running), Ok(Vec::from([running])));
@@ -238,6 +248,7 @@ fn one_that_leaves_is_not_waited_for() {
         }
         let rest = program.all().into_iter().filter(|&pid| execs || pid != running);
         end_all(&rest.collect::<Vec<_>>(), program.others);
+        assert_eq!(super::members(space), Ok(Vec::new()));
     }
 }
 
@@ -268,6 +279,123 @@ fn a_fault_ends_the_wait() {
         set_broken_limit(0).expect("a limit");
         end_all(&[], program.others);
     }
+}
+
+/// A step of one, over the call that starts another, leaves none running: the new one is to stop, and
+/// an interrupt awaits it before its first instruction.
+#[test]
+fn one_born_in_a_step_is_to_stop() {
+    let program = program();
+    let (me, running) = (program.me, program.running);
+    slot(running, |proc| proc.be_still_for_test());
+    assert_eq!(stop_all(running), Ok(()));
+    enter(running);
+    set_running(me);
+    let born = Rc::new(Cell::new(0));
+    let sink = Rc::clone(&born);
+    at_next_switch(move || {
+        slot(running, |proc| (proc.state, proc.cpu) = (State::Running, Some(1)));
+        set_running(running);
+        sink.set(join(SMALL).expect("it joins"));
+        stop_after_step();
+        enter(running);
+        debug(me);
+    });
+    assert_eq!(step(running), Ok(()));
+    let born = born.get();
+    assert_eq!(slot(born, |proc| (proc.stops.waiter, proc.state)), (0, State::Ready));
+    assert_eq!(reason(born), "pending");
+    set_running(born);
+    take_test_interrupts(mach().cpu);
+    before_user(None);
+    assert_eq!(take_test_interrupts(mach().cpu), 1);
+    enter(born);
+    set_running(me);
+    assert_eq!(reason(born), "stop");
+    assert_eq!(start_all(running), Ok(()));
+    set_running(running);
+    let free = join(SMALL).expect("it joins");
+    assert_eq!(reason(free), "");
+    set_running(me);
+    [born, free].into_iter().for_each(end_for_test);
+    program.end();
+}
+
+/// One that joins has nothing of a stop or a wait that is for its parent alone.
+#[test]
+fn a_stop_of_one_is_not_for_those_it_starts() {
+    let program = program();
+    let (me, running) = (program.me, program.running);
+    slot(running, |proc| proc.be_still_for_test());
+    assert_eq!((stop_all(running), start_all(running)), (Ok(()), Ok(())));
+    let second = kproc("second", noop, 0);
+    for was_for_all in [false, true] {
+        slot(running, |proc| {
+            (proc.state, proc.cpu) = (State::Running, Some(1));
+            assert_eq!(proc.stops.waiter, 0);
+            proc.stops.wait_for_test(was_for_all);
+        });
+        at_next_switch(move || {
+            set_running(second);
+            for pid in [program.asleep, program.stopped] {
+                assert_eq!([stop_all(pid), start_all_and_wait(pid)], [Err(ERR_IN_USE); 2]);
+            }
+            set_running(running);
+            let born = join(SMALL).expect("it joins");
+            assert_eq!((slot(born, |proc| proc.stops.waiter), reason(born)), (0, ""));
+            end_for_test(born);
+            enter(running);
+            debug(me);
+        });
+        assert_eq!(stop(running), Ok(()));
+        assert_eq!(start(running), Ok(()));
+    }
+    program.end();
+}
+
+/// One that has left the memory, and is still closing its files, is gone for whoever wants to stop
+/// or start all.
+#[test]
+fn one_that_left_stands_for_none() {
+    let program = program();
+    let (me, running, stopped) = (program.me, program.running, program.stopped);
+    set_running(running);
+    exit::close_files(running);
+    set_running(me);
+    let before = [program.asleep, stopped].map(reason);
+    for act in [stop_all, start_all, start_all_and_wait] {
+        assert_eq!(act(running), Err(ERR_GONE));
+    }
+    assert_eq!([program.asleep, stopped].map(reason), before);
+    with_table(|table| exit::die(table, running, DeathReason::new()));
+    leave(running);
+    end_all(&[program.asleep, stopped], program.others);
+}
+
+/// A start of all takes back a step and a trace that have not ended.  A start of one ends a wait for
+/// all, and the others are to stop, as nobody waits for them any more.
+#[test]
+fn a_start_leaves_nothing_behind() {
+    let program = program();
+    let (me, running, asleep, stopped) =
+        (program.me, program.running, program.asleep, program.stopped);
+    slot(asleep, |proc| {
+        proc.stops.steps = true;
+        proc.stops.trace = stop::Trace::ToEntry;
+    });
+    at_next_switch(move || {
+        assert_eq!([asleep, stopped].map(reason), ["", ""]);
+        let second = kproc("second", noop, 0);
+        set_running(second);
+        assert_eq!(start(running), Err(ERR_NOT_STOPPED));
+        slot(running, |proc| proc.stops.ask_for_test());
+        assert_eq!(start(running), Ok(()));
+        assert!(!is_asleep(me));
+        assert_eq!([running, asleep, stopped].map(reason), ["", "pending", "pending"]);
+        debug(me);
+    });
+    assert_eq!(start_all_and_wait(stopped), Err(ERR_NOT_STOPPED));
+    program.end();
 }
 
 /// Only one waits for any of them at a time.  When it is killed all have a stop to come, if it had
@@ -312,6 +440,7 @@ fn all_must_be_ones_own() {
     let before = reasons(program.all());
     for act in [stop_all, start_all, start_all_and_wait] {
         assert_eq!(act(program.running), Err(ERR_PERM));
+        assert_eq!(members(program.running), Err(ERR_PERM));
         assert_eq!(reasons(program.all()), before);
     }
     slot(program.asleep, |proc| proc.note_group = group);

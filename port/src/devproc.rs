@@ -61,7 +61,9 @@
 //! [`CallText`] says, and is empty for any other.  `segment` has a line for each segment: its type,
 //! `R` when it is only read, where it starts and ends, in hex, and how many hold its memory.
 //! `members` has the pids of all processes with this memory, its own too, in decimal, each in a
-//! line, the lowest first.  `fd`
+//! line, the lowest first.  It is of the memory that the process had at the open, so it still tells
+//! of the others when that one has ended or has other memory, and is empty when none is left.
+//! Whoever reads it must be allowed to control all of them.  `fd`
 //! has the name of the current directory, and then a line for each descriptor: its number, `r`,
 //! `w` or `rw`, the letter of the device, which of its trees the file is in, the file's qid, the
 //! most that one call moves, the offset, and the name.  `text` is the file that the process runs,
@@ -84,8 +86,8 @@
 //! and takes another number, up to 8.  The oldest end when there are more.
 //!
 //! A qid holds the pid, and every call looks the
-//! process up again, so a file outlives its process but then only fails.  An open `mem` is of the
-//! memory that the process had at the open, and fails once an exec has given it another.  The
+//! process up again, so a file outlives its process but then only fails.  An open `mem` or `members` is of the
+//! memory that the process had at the open, and `mem` fails once an exec has given it another.  The
 //! device keeps no other state.  A
 //! process that has ended is not there, collected or not.  Pids count up in 64
 //! bits and are never reused; if they came to wrap, a file left open would
@@ -338,11 +340,11 @@ fn read_call(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
     Ok(lines.len())
 }
 
-/// Read the `members` of the process `pid` at `offset` into `buf`.
+/// Read the `members` of the memory `space` at `offset` into `buf`.
 #[inline(never)]
-fn read_members(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+fn read_members(space: Option<SpaceId>, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
     let mut lines = Lines::new(offset, buf);
-    _ = proc::members(pid)?.iter().try_for_each(|pid| writeln!(lines, "{pid}"));
+    _ = proc::members(space)?.iter().try_for_each(|pid| writeln!(lines, "{pid}"));
     Ok(lines.len())
 }
 
@@ -612,7 +614,7 @@ impl Dev for Processes {
             if !is_open {
                 return Err(ERR_BADARG);
             }
-            if file == File::Memory {
+            if matches!(file, File::Memory | File::Members) {
                 chan.set_private(Private::Memory(proc::space_of(pid)?));
             }
             return Ok(chan);
@@ -632,7 +634,7 @@ impl Dev for Processes {
             return dev::read_records_with_len(dev::PROC, offset, buf, entries);
         }
         let (pid, file) = file_of(chan);
-        if file.is_private() {
+        if file.is_private() && file != File::Members {
             dev::check(self, chan.qid(), 4)?;
         }
         match file {
@@ -658,7 +660,7 @@ impl Dev for Processes {
             File::FpRegisters => read_fp_registers(pid, offset, buf),
             File::Memory => proc::read_memory(pid, space_of(chan), address(offset)?, buf),
             File::Segments => read_segments(pid, offset, buf),
-            File::Members => read_members(pid, offset, buf),
+            File::Members => read_members(space_of(chan), offset, buf),
             File::Descriptors => read_files(pid, offset, buf),
             File::Space => read_space(pid, offset, buf),
             File::Call => read_call(pid, offset, buf),

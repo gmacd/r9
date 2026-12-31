@@ -41,7 +41,7 @@ Three messages for `ctl`, which mean all that share the memory of the process:
 
 - **Still** is as today: stopped, or asleep in a call with a stop to come, and on no CPU. Most threads of a program are asleep at any moment, so this must not wait for them.
 - **A reason of its own**: a breakpoint, a note, a fault. An `exits` of one isn't, unless it was the last; then the wait fails as it does today.
-- **A new member** gets what the others have: the stop that is asked for, and the one who waits. So none is born running into a program that is stopped, and none hits a breakpoint that nobody waits for.
+- **A new member** gets what the others have: the stop that is asked for, and the one who waits. While any member is held by a `stopall`, one that another starts is to stop too, also when only one does a `step`: it starts, and an interrupt stops it at its first instruction or soon after. So none is born running into a program that is stopped, and none hits a breakpoint that nobody waits for.
 - **Two at one breakpoint** at the same moment: both stop with that reason, as a stop that is asked for already turns into it today.
 - An exec takes a member out, and it goes on without the stop that was to come, as nobody would start it. If it hangs after an exec it stops by itself, which ends no wait of the others. Only a process that is alone keeps its waiter through an exec. A plain fork's child isn't a member.
 - The wait is noted in each member's slot, as now, and all of it changes in one hold of `procs`. No new lock.
@@ -50,17 +50,20 @@ Three messages for `ctl`, which mean all that share the memory of the process:
 - **A sleep that nothing can interrupt** counts as still too. The member may still finish its call in the kernel, but it stops before its next instruction. So `stopall` doesn't wait for a sleep. It waits only for members that a CPU has, and each of those comes to its way to user mode, to a sleep or to its end.
 - **Who may write them** must be allowed to control every member, by the check that `ctl` makes for one. If one is refused, nothing is done to any.
 - **If the debugger ends or is killed** while all are stopped, they stay so. `echo startall >/proc/<pid>/ctl` has them go on, and `kill` ends them. If it is killed during a `startstopall`, all are asked to stop.
+- **A `start` of one member** ends a wait for all, as it does a wait for one. The others are asked to stop then, as nobody waits for them any more.
+- **One that has left** by `exits` or an end, and still closes its files, stands for none of the others: the messages for all give `process does not exist` for it.
 - `stop`, `startstop` and `step` stay as they are, for one process. `ratrace` and `stack` use them.
-- A file `/proc/<pid>/members`: the pids that share the memory, its own too, in decimal, one in a line, the lowest first, taken in one hold. `acid` finds them in the library's data; `db` shouldn't need to know a library.
+- A file `/proc/<pid>/members`: the pids that share the memory, its own too, in decimal, one in a line, the lowest first, taken in one hold. An open one is of the **memory** that the process had at the open, as an open `mem` is. So a debugger still finds the others when the one it looked at has ended or has execed. That was missing at first: `db program`, `cont`, and a fault in a thread that was started meanwhile left `db` with the number of a process that was gone, and it said "ended". `acid` finds them in the library's data; `db` shouldn't need to know a library.
 
 ### In `db`
 
 - `db pid` and `db program` stop and start all from now on. For a program with one process nothing changes, also not in what is printed.
 - `threads`: a line for each member: its pid, why it is stopped or `asleep`, and where it is, with `>` at the current one.
-- `thread pid`: make that one current. `stack`, `regs`, `mem` and `step` are of the current one. After `cont` the one that stopped first in the list with a reason of its own is current, and any other with a reason is told of too.
+- `thread pid`: make that one current. `stack`, `regs`, `mem` and `step` are of the current one. After `cont` the current one stays if it has a reason of its own, else the first in the list that has one is current. Any other with a reason is told of too.
 - `stacks`: the stack of each member below its line of `threads`.
 - `break` and `delete` hold for all, as there is one text.
 - `cont`: each member that stands at a breakpoint is stepped over it first, one after another, with all breakpoints out and all others stopped. Then all are put in, and all go on.
+- **Only a place that was shown is stepped over.** A member may be stopped with the others just as it comes to a breakpoint, or come out of a call right in front of one. It has yet to stop there, and a `cont` that stepped it over that would lose it. So `db` remembers for each member where it was shown to be, and forgets that when it moves. For one process the same holds now: a process that slept in a call right before a breakpoint was stepped over it unseen until now.
 - `step` moves the current one only. When its call waits for another member, it would wait for ever: an interrupt ends that, as today, and `cont` has all go on.
 - When a member faults the others end, so `db` says so and shows the one that is kept.
 - When the current one ends and others are left, another becomes current, and that is said.
@@ -81,5 +84,7 @@ Three messages for `ctl`, which mean all that share the memory of the process:
 
 ## 4. Open, for whoever reads the plan
 
+- **A member that wakes while `db` writes.** One that sleeps counts as still, but a CPU has it for a moment when its call is done, and a write to the text then fails with `process is running`. `db` sends `stopall` again, which waits for that, and writes once more.
+- **A new member during a step over an atomic sequence.** `db` puts breakpoints at the ends of the sequence, and in a handler that runs just then a new member could be started, which nobody waits for. If it came to a breakpoint within that moment, the program would end. Not seen, and not mended.
 - **Text of a program that only sleeps.** Today `db` can't write a breakpoint into a process that is asleep in a call; it must be stopped. With several, one that is stopped is enough. If all sleep, it waits as before. The kernel could allow a write to the **text** when all are still, as a call in progress never uses the text. Recommended, but as a change of its own, after these.
 - **The names** `stopall`, `startstopall` and `startall` are ours. Plan 9 has none to follow. They are texts for our own device's `ctl`, as `startsyscall` is, and add nothing to 9P. The orchestrator agreed to them on 2026-12-31. The user may still say otherwise, so the kernel's part is in commits of its own.

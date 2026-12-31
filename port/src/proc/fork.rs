@@ -395,7 +395,7 @@ fn add_child(
         let is_closed = parent.is_closed;
         let stops = match start {
             Start::Copy(_) => parent.stops.inherited(),
-            Start::Joined(..) => parent.stops.joined(),
+            Start::Joined(..) => parent.stops.joined(stop::is_any_held(table, my_idx)),
         };
         if let Some(parent) = &parent.notes {
             match start {
