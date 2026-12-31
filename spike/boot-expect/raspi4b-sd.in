@@ -11,7 +11,7 @@ cons: type the digits and return in raw mode|0123456789\r
 cons: type gone and ^C|gone\0003
 cons: interrupt ok|\0004
 selftest: ok|echo pipe^line `{ls /bin | grep -c '/rc$'}\n
-pipeline 1|cd; echo '#!/bin/rc' >hi; echo 'echo script $*' >>hi; hi a b\n
+pipeline 1|cd; echo '#!/bin/rc' >hi; echo 'echo script $*' >>hi; chmod +x hi; hi a b\n
 script a b|rfork e; x=mine; echo x is `{cat /env/x}\n
 x is mine|cat /dev/zero >/dev/null &\n cat /dev/zero | {echo in the^' 'foreground; cat >/dev/null}; echo not^' 'ended\n
 in the foreground|echo not^' 'ended\n\0003echo after an^' 'interrupt\n
