@@ -115,14 +115,20 @@ fn post(client: &File, user: &str) -> Result<String, Error> {
         path = format!("{path}.{}", libr9::own_pid()?);
         post_new(client, &path)?;
     }
-    let qid = libr9::path_stat(&path)?.qid;
-    for other in libr9::plumber_posts()?.0 {
-        if libr9::path_stat(&other).is_ok_and(|stat| stat.qid.path < qid.path) {
-            libr9::path_remove(&path)?;
-            return Err(is_there(&other));
-        }
-    }
-    Ok(path)
+    let refused = match older_post(&path) {
+        Ok(None) => return Ok(path),
+        Ok(Some(older)) => is_there(&older),
+        Err(err) => err,
+    };
+    libr9::path_remove(&path)?;
+    Err(refused)
+}
+
+/// Another post of this user that was there before the one at `path`.
+fn older_post(path: &str) -> Result<Option<String>, Error> {
+    let own = libr9::path_stat(path)?.qid.path;
+    let is_older = |other: &String| libr9::path_stat(other).is_ok_and(|stat| stat.qid.path < own);
+    Ok(libr9::plumber_posts()?.0.into_iter().find(is_older))
 }
 
 /// Post `client` at `path` for mounts, unless there is something.
@@ -147,11 +153,7 @@ fn serve(connection: &File, mut events: Events, user: &str, rules: &str) -> Resu
         for action in plumber.actions() {
             match action {
                 Action::Look(id) => events.look(id, &mut plumber),
-                Action::Kill(id) => {
-                    if !events.kill(id) {
-                        plumber.gone(id);
-                    }
-                }
+                Action::Kill(id) => events.kill(id, &mut plumber),
                 Action::Run(id, args) => {
                     if let Err(err) = events.run(id, &args) {
                         plumber.ended(id, err.as_str());

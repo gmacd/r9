@@ -319,3 +319,16 @@ What users can see of each other: the arguments of a program are public in `/pro
 | A program that prints ends when all processes of the plumber were killed | left so, and in the manual page |
 
 It also saw that a plumber which lost its post ends within 50 ms.
+
+### The third look
+
+2026-12-31, by an agent that hadn't seen the plumber, at the mends since the second look. It went through every order of answer, time limit, close, kill and end, and found no place that is lost any more. Not fit all the same:
+
+| Finding | What was done |
+|---|---|
+| With one look that hung, the 128th message after it got the same token: the plumber read from the wrong pipe, and stood still for 5 s | a token that a look has isn't given again |
+| Two plumbers started at once could still both run: the number of a post was taken before the post was there, so the later one could have the lower number | `devsrv` takes a new number if a higher one is there; a test with a switch at every point |
+| The test of the lost place didn't fail without the mend | what a kill finds is decided in `lib/plumber`, and the test fails without it |
+| Any error of a stat counted as the end of a process | only that it doesn't exist |
+| The selftest rarely started two without a post of one that ended | each second time |
+| An error after the post left it there | removed |

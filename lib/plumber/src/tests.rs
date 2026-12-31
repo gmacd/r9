@@ -699,10 +699,11 @@ fn looks_that_wait_for_others() {
     assert_eq!(client.looks.as_ref().unwrap().len(), 1);
 }
 
-/// A look whose answer comes too late has ended by itself, and its place is free at once.
+/// A look whose answer is taken just as its time runs out has ended by itself, and its place is free.
 #[test]
 fn looks_that_answer_at_the_last_moment() {
     let mut client = Client::new(RULES);
+    let mut processes = Looks::default();
     for round in 1..=2 * LOOKS_MAX as u64 {
         client.looks = Some(vec![]);
         client.open(10, "send", OWRITE);
@@ -710,13 +711,39 @@ fn looks_that_answer_at_the_last_moment() {
         let looks = client.looks.take().unwrap();
         assert_eq!(looks.len(), 1, "round {round}");
         let answer = client.answer_to(looks[0]);
+        let token = processes.token();
+        processes.add(looks[0], token, ());
+        assert_eq!(processes.answered(token), Some((looks[0], ())));
         assert_eq!(client.tick(round * LOOK_MAX), [(5, error(ERR_LATE))]);
-        client.plumber.gone(looks[0]);
+        assert_eq!(client.killed.pop(), Some(looks[0]));
+        assert_eq!(processes.killed(looks[0], &mut client.plumber), None);
         client.plumber.looked(looks[0], &answer);
         assert_eq!(client.settle(), []);
         client.close(10);
     }
     assert!(client.runs.is_empty());
+}
+
+/// A token is of one process alone, however many others have begun and ended since.
+#[test]
+fn tokens_of_looks() {
+    let mut plumber = Plumber::new("ann", 7);
+    let mut looks = Looks::default();
+    for id in 1..4 {
+        let token = looks.token();
+        looks.add(id, token, id);
+    }
+    let first = looks.token();
+    looks.add(4, first, 4);
+    for id in 5..700 {
+        let token = looks.token();
+        assert!(token >= 128);
+        looks.add(id, token, id);
+        assert_eq!(looks.answered(token), Some((id, id)));
+        assert_eq!(looks.answered(token), None);
+    }
+    assert_eq!(looks.answered(first), Some((4, 4)));
+    assert_eq!([1, 1, 4].map(|id| looks.killed(id, &mut plumber)), [Some(1), None, None]);
 }
 
 /// Each port has its own readers, and what one leaves is kept whoever has another open.

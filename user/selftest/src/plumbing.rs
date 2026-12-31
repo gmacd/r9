@@ -231,7 +231,7 @@ fn check_name_of_another() {
 /// Of two that are started at the same moment one stays, also when there is a post of one that
 /// ended.
 fn check_two_starts() {
-    for _ in 0..4 {
+    for round in 0..4 {
         for _ in 0..2 {
             match libr9::fork(RFPROC | RFFDG) {
                 Ok(Forked::Child) => {
@@ -249,6 +249,9 @@ fn check_two_starts() {
         own_post();
         check_nothing_takes("nothing");
         end();
+        if round % 2 == 0 {
+            remove_all(&[&own_post()]);
+        }
     }
 }
 

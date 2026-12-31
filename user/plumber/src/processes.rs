@@ -31,7 +31,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use libr9::{DMDIR, Error, File, Forked};
 use plumb::{ERR_LONG, ERR_NOMEM, FileKind};
-use plumber::{Plumber, World};
+use plumber::{Looks, Plumber, World};
 
 /// The longest request and reply.
 pub const MSIZE: usize = 8000;
@@ -64,6 +64,9 @@ const ENDED_AGAIN: u64 = 250;
 /// What a mount says when nobody serves any more what is posted.
 const ERR_HUNGUP: &str = "mount connection closed";
 
+/// What the kernel says of a process that has ended.
+const ERR_GONE: &str = "process does not exist";
+
 /// The most bytes of what a program prints that make one message.
 const PRINTED_MAX: usize = 1024;
 
@@ -85,12 +88,9 @@ pub enum Event<'a> {
     End,
 }
 
-/// A process that looks at files.
+/// A process that looks at files, and where its answer comes.
 struct Look {
-    id: u32,
     pid: u64,
-    /// The byte that says that it has an answer.
-    token: u8,
     answer: File,
 }
 
@@ -101,12 +101,11 @@ pub struct Events {
     /// How many there are, and how many of them the last event had.
     len: usize,
     taken: usize,
-    looks: Vec<Look>,
+    looks: Looks<Look>,
     /// The looks that were killed, with their pids.
     killed: Vec<(u32, u64)>,
     /// Where programs print.
     output: File,
-    token: u8,
     /// Where the plumber is posted.
     post: String,
 }
@@ -256,10 +255,9 @@ impl Events {
             bytes: [0; PIPE_LEN],
             len: 0,
             taken: 0,
-            looks: Vec::new(),
+            looks: Looks::default(),
             killed: Vec::new(),
             output,
-            token: 0,
             post: post.into(),
         })
     }
@@ -309,18 +307,14 @@ impl Events {
 
     /// The answer of the look with this token, if there still is one.
     fn answer(&mut self, token: u8) -> Event<'static> {
-        let Some(at) = self.looks.iter().position(|look| look.token == token) else {
-            return Event::None;
-        };
-        let look = self.looks.swap_remove(at);
+        let Some((id, look)) = self.looks.answered(token) else { return Event::None };
         let answer = within(REPLY_MAX, || read_answer(&look.answer));
-        Event::Looked(look.id, answer.unwrap_or_default())
+        Event::Looked(id, answer.unwrap_or_default())
     }
 
     /// Have a copy of `plumber` look at the files for `id`.
     pub fn look(&mut self, id: u32, plumber: &mut Plumber) {
-        self.token = self.token.wrapping_add(1) | 128;
-        let token = self.token;
+        let token = self.looks.token();
         let started = File::pipe().and_then(|(answer, from)| {
             let pid = start(DETACHED | libr9::RFNAMEG, &[&from, &self.to], || {
                 let answer = plumber.look(id, &mut Files);
@@ -328,27 +322,26 @@ impl Events {
                 from.write(&(answer.len() as u32).to_le_bytes())?;
                 from.write(&answer)
             })?;
-            Ok(Look { id, pid, token, answer })
+            Ok(Look { pid, answer })
         });
         match started {
-            Ok(look) => self.looks.push(look),
+            Ok(look) => self.looks.add(id, token, look),
             Err(_) => plumber.looked(id, &[]),
         }
     }
 
     /// End the look for `id`, which may take until the file server that it waits for answers.
-    /// Whether there is one: it may have given its answer just before.
-    pub fn kill(&mut self, id: u32) -> bool {
-        let Some(at) = self.looks.iter().position(|look| look.id == id) else { return false };
-        let pid = self.looks.swap_remove(at).pid;
-        kill(pid);
-        self.killed.push((id, pid));
-        true
+    pub fn kill(&mut self, id: u32, plumber: &mut Plumber) {
+        if let Some(Look { pid, .. }) = self.looks.killed(id, plumber) {
+            kill(pid);
+            self.killed.push((id, pid));
+        }
     }
 
     /// A look that was killed and has ended since, each once.
     pub fn gone(&mut self) -> Option<u32> {
-        let has_ended = |pid: u64| libr9::path_stat(&format!("#p/{pid}")).is_err();
+        let has_ended =
+            |pid: u64| libr9::path_stat(&format!("#p/{pid}")).is_err_and(|err| err == ERR_GONE);
         let at = self.killed.iter().position(|(_, pid)| has_ended(*pid))?;
         Some(self.killed.swap_remove(at).0)
     }

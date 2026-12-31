@@ -33,11 +33,13 @@ extern crate alloc;
 
 mod files;
 mod look;
+mod looks;
 #[cfg(test)]
 mod tests;
 
 pub use files::{Node, State};
 pub use look::World;
+pub use looks::Looks;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
