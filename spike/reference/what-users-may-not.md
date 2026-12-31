@@ -15,16 +15,23 @@ What does change for you:
 
 **Another user of the machine, with a login:**
 
-- has no screen, mouse, keyboard or sound of the machine, and no disk or USB device by itself. They work at the serial console, or in a window that you have opened for them. So `wsys`, `doom`, `acme`, `tone`, `prep` and `diskfs` don't run for them outside a window;
+- has no screen, mouse, keyboard or sound of the machine, and no disk or USB device by itself. They work at the console where you run `login`. So `wsys`, `doom`, `acme`, `tone`, `prep` and `diskfs` don't run for them;
 - can't set the clock, the watchdog or the name of the host's owner, and can't halt the machine;
 - can't end, stop, debug or read the memory of your programs, or send them notes. They can see that they run, and with which arguments. So no password belongs in an argument;
 - can't take away or replace what you have posted in `/srv` or named in `#g`;
 - reads and writes your files as far as their modes allow others.
 
+**How somebody gets a login,** if you want that at all. Only you can do these:
+
+- `newuser ann` puts them on the list and makes their home, `/usr/ann` on the disk. They have the files there, and you read them as their modes allow.
+- `passwd ann` sets the password, 8 to 128 bytes, typed twice. `passwd -d ann` takes it away, and then they can't log in. They can't change it by themselves yet.
+- `login ann` asks for it and starts their shell. After a wrong one it waits two seconds and ends. What they left running goes on after the shell has ended, until the round after this one.
+- `chgrp` gives a file to a group. The groups are in `/adm/users`, which only `diskfs -a` lets you edit by hand.
+
 **A program that you start with `none`,** because you don't trust it:
 
 - has all these limits, and owns nothing: of the files that it makes, on a disk or in memory, it can later only do what their mode gives to everybody;
-- can still read what is typed at the console where it runs, and take `^C` there. Run such a program in a window of its own;
+- can still read what is typed at the console where it runs, and take `^C` there. A window doesn't help, as its `/dev/cons` is then the console of the machine. So type no password while such a program runs;
 - can still use up memory, processes and the time of the machine.
 
 **What isn't protected at all:** whoever has the card in their hand reads it, as nothing on it is encrypted.
