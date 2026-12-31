@@ -102,8 +102,9 @@ fn check_the_stops() {
         expect_sent(pid, "startsyscall");
         expect_reason(pid, " syscall done");
         let done = call_of(pid);
-        let parts: Vec<&str> = begun.split_whitespace().collect();
-        if !has(&done, &parts) {
+        let shown = done.split_once(" = ").map_or("", |(call, _)| call);
+        let mut words = shown.split_whitespace();
+        if !begun.split_whitespace().all(|part| words.any(|word| word == part)) {
             libr9::eprintln!("begun: {begun}done: {done}");
             expect(false, "a call has changed");
         }
