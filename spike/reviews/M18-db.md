@@ -69,6 +69,6 @@ Commits 64cf2001 and 82ed126e, by another reader who hadn't seen the reasoning. 
 
 Five faults that no host test had noticed have one now. Not told apart by a host test: a `kill` after the thread has left by an exec, as the tests' program has no such thread.
 
-**Left as it is, by reading:** when all threads are asleep, `kill` goes to the current one. If that one gets through an exec between the stop and the `kill`, the new program is ended. These last mends were tested, and nobody else has read them.
+**Left as it is, by reading:** when all threads are asleep, `kill` goes to the current one. If that one gets through an exec between the stop and the `kill`, the new program is ended: S-99. These last mends were tested, and nobody else has read them.
 
 `quit` with a program that only sleeps had no test, and has one. These faults are noticed by the boot alone: `members` by the pid instead of the memory, and `startstopall` that keeps the hold.

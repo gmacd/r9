@@ -95,6 +95,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-96 | `stop-check` failed once with "not all stopped", and nobody knows why | open |
 | S-97 | `brk`, an attach and the start of a member wait while a neighbour copies a large program | open, rare |
 | S-98 | A large program to which notes come often can't fork | open |
+| S-99 | A `kill` from `db` can end another program, when its thread gets through an exec at that moment | open, never seen |
 | S-100 | A panic inside a note handler can hang, or end without a record | done |
 | S-101 | A command can have only 64 arguments | done |
 | S-102 | A window shows the last program's picture before the next one draws | done |
