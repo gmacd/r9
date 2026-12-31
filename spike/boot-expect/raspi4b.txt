@@ -133,6 +133,7 @@ scripts: seek ok
 segments: ok
 crashes: ok
 stack: ok
+saves: ok, with acme
 inspect: ok
 stops: ok
 breaks: ok
