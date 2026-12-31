@@ -44,7 +44,8 @@ use diskfs::{Aside, BLOCK, Block, By, CACHE_MAX, Cache, Device, Finding, Fs};
 use fileserver::Server;
 use libr9::{Clock, Error, File, path};
 
-/// The blocks that are kept while the file system is checked.  More save little there.
+/// The blocks that are kept while the file system is checked, and the fewest that are kept at
+/// all.  More save little there.
 const CHECK_BLOCKS: usize = 16;
 
 /// The bytes of memory that the cache leaves to others, and to the server for the pages that it
@@ -187,15 +188,20 @@ fn check(file: &str, disk: &mut impl Device, is_repair: bool) -> Result<Aside, E
     }
 }
 
-/// Memory for `count` blocks, or for half as many, or half of that, down to none, so that
-/// [`SPARE`] bytes are left when it is taken.
-fn memory(mut count: usize) -> Vec<Block> {
-    let mut blocks = Vec::new();
-    while count > 0 && !(has_room(count * BLOCK + SPARE) && blocks.try_reserve_exact(count).is_ok())
-    {
-        count /= 2;
+/// Memory for `most` blocks, or for half as many, or half of that, down to [`CHECK_BLOCKS`] or
+/// none, so that [`SPARE`] bytes are left when it is taken.  It looks for room from the least
+/// up, as a look that finds none leaves nobody any memory while it lasts.
+fn memory(most: usize) -> Vec<Block> {
+    let mut count = 0;
+    let mut next = CHECK_BLOCKS;
+    while next <= most && has_room(next * BLOCK + SPARE) {
+        count = next;
+        next *= 2;
     }
-    blocks.resize(count, [0; BLOCK]);
+    let mut blocks = Vec::new();
+    if blocks.try_reserve_exact(count).is_ok() {
+        blocks.resize(count, [0; BLOCK]);
+    }
     blocks
 }
 

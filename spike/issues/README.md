@@ -98,3 +98,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-103 | `shutdown` and `reboot` | done |
 | S-104 | A test can take all of the machine's memory | done |
 | S-120 | A write to the SD controller's clock register could be lost while the card's clock is slow | open, never seen |
+| S-121 | A program can't ask how much memory is free | open |
