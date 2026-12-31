@@ -11,7 +11,7 @@ use super::space::Contents;
 use super::*;
 use crate::dev::{ERR_BADADDR, ERR_NOMEM};
 use crate::segment::{self, BrkMove, Perms, Segment};
-use crate::shared::Shared;
+use crate::shared::{Shared, SharedId};
 
 /// The most a process has attached at once: a window system has one for each window and
 /// one for the screen.
@@ -86,6 +86,20 @@ impl<'a> Layout<'a> {
         let attached = || self.attached.iter().find(holds).map(|held| &held.segment);
         let stacks = || self.stacks.iter().find(|stack| stack.contains(addr));
         self.own.find(addr).or_else(attached).or_else(stacks)
+    }
+
+    /// The shared memory that holds `addr` and where that is in it, or `None` in it when the memory
+    /// is of this space alone.  Fails when nothing holds a word there, or the memory is a device's.
+    pub(super) fn memory_at(&self, addr: usize) -> crate::Result<Option<(SharedId, usize)>> {
+        let segment = self.find(addr).filter(|seg| seg.top - addr >= size_of::<u32>());
+        let base = segment.ok_or(ERR_BADADDR)?.base;
+        let Some(held) = self.attached.iter().find(|held| held.segment.contains(addr)) else {
+            return Ok(None);
+        };
+        if held.memory.is_device() {
+            return Err(ERR_BADADDR);
+        }
+        Ok(Some((held.memory.number(), addr - base)))
     }
 
     /// The stack that holds `addr`, whoever's it is, or `None` when none does.

@@ -229,7 +229,10 @@ number. Without it the call is as today.
 - -1: `interrupted`, or `bad address` if it isn't mapped or not a multiple of 4.
 
 `wakeword(addr, count)`: wake up to `count` who sleep there, those who came first first. It gives how many. It never blocks,
-never reads the word, and an address that isn't mapped wakes nobody.
+never reads the word, and an address that isn't mapped wakes nobody. One that isn't a multiple of 4 is `bad address`.
+
+As built (T6, `proc/words.rs`): numbers 32 and 33. A device's memory is `bad address` to wait at, since the word is read under a
+spinning lock, and wakes nobody. A word that can only be read can be waited for.
 
 **The key** is the space and the address, or for attached memory its segment and the offset, so that programs with one `#g`
 segment meet. Not the physical page: a copy on write changes that.

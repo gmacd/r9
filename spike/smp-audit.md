@@ -229,6 +229,16 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 - A Stopped process holds no lock and is in no call. But it keeps its files open, and whoever waits for its end or for an answer of it waits until it is started.
   A kill doesn't end the wait for an answer of a file server: `devmnt` then waits for the answer to its flush, as with any server that hangs. So a client of a stopped server, also a debugger that uses its files, goes on only after a `start` or a `kill` of the server.
 
+## Waits for a word
+
+`waitword` and `wakeword` (`proc/words.rs`) take `layout` for a look, let it go, and then `procs`. No order is new.
+
+- **The word is read under `procs`,** in one load of 4 bytes, by the instruction that the copies of user memory use. It can fault there, and takes no lock then: the trap ends the copy and looks at no table. With `procs` let go, `is_user_page` waits for a neighbour that moves the page, and all begins again.
+- **No wake is lost.** The waker's store comes before its hold of `procs`, whose release orders it. A waiter whose hold is later reads it; one whose hold was earlier is asleep in the table.
+- **What names the word** is looked up before the hold. If a neighbour detaches the memory in between, the sleeper has a name that nobody uses any more. Numbers of spaces and of shared memory are never used again, so it takes no wakeup from another.
+- **An entry** is in the slot of the sleeper and goes in the hold that ends the sleep (`wake_process`), whoever does that. So there is no list to be cleaned after a death.
+- **The hold of a `wakeword`** walks the 128 slots and sorts those that match.
+
 ## Processes that are kept after a fault
 
 `proc/broken.rs` takes no lock but `procs`, and adds none to the order.

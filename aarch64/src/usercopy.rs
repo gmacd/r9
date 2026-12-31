@@ -8,8 +8,9 @@
 //! a copy stops the kernel, as any other does.
 //!
 //! Both copies take the destination in x0, the source in x1 and the length in x2, and go on in
-//! steps of 64 bytes, then of 8, then of 1.  x3 keeps the length.  x2 is what is left, and changes
-//! only at the end of a step, so a step that faults in the middle doesn't count.  `user_copy_end`
+//! steps of 64 bytes, then of 8, then of 1.  Before the last, the one from the program goes by 4
+//! once, so that a word is read whole.  x3 keeps the length.  x2 is what is left, and changes only
+//! at the end of a step, so a step that faults in the middle doesn't count.  `user_copy_end`
 //! returns the count, with what is in x1 as the address of the fault.
 
 use port::arch::Copied;
@@ -63,12 +64,19 @@ user_copy_in:
         sub x2, x2, #8
         b 2b
     3:
+        cmp x2, #4
+        b.lo 4f
+        user_access ldtr w4, [x1]
+        add x1, x1, #4
+        str w4, [x0], #4
+        sub x2, x2, #4
+    4:
         cbz x2, user_copy_end
         user_access ldtrb w4, [x1]
         add x1, x1, #1
         strb w4, [x0], #1
         sub x2, x2, #1
-        b 3b
+        b 4b
     .size user_copy_in, . - user_copy_in
 
     .type user_copy_end, %function

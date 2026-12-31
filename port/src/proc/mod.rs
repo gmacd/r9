@@ -115,6 +115,7 @@ mod stop;
 pub mod text;
 mod times;
 mod user;
+mod words;
 
 pub use attach::{ERR_ATTACHED, Layout, MAX_ATTACHED, attach, detach};
 pub use broken::{BROKEN_DEFAULT, BROKEN_MAX, broken_limit, own_page, set_broken_limit, with_room};
@@ -148,6 +149,7 @@ pub use user::{
     ERR_BADUSER, ERR_SHARED, Maker, NOBODY, USER_LEN, User, become_user, group_to_interrupt,
     host_owner, is_host_owner, owner_of, places, set_host_owner, user,
 };
+pub use words::{Waited, wait_word, wake_word};
 
 include!("../../../lib/syscalls.rs");
 
@@ -380,6 +382,8 @@ pub(crate) struct Proc {
     /// The sleep point the process is asleep on, when it sleeps on one that is
     /// not its own `wait_rendez`.
     pub(crate) sleep_point: Option<SleepPoint>,
+    /// Whether [`wake_word`] ended its last wait for a word.
+    is_word_woken: bool,
     /// The next waiter behind this process in a
     /// [`QLock`](crate::qlock::QLock) queue, or 0 when this process is the
     /// last waiter or waits on no qlock.
@@ -463,6 +467,7 @@ impl Proc {
             timeout: None,
             wait: Wait::Uninterrupted,
             sleep_point: None,
+            is_word_woken: false,
             qnext: 0,
             fp: FpState::new(),
             stack: None,
@@ -526,25 +531,34 @@ impl Proc {
     }
 }
 
+/// What a process sleeps on.
+#[derive(Clone, Copy)]
+pub(crate) enum SleepPoint {
+    Rendez(RendezPoint),
+    Word(words::Waiter),
+}
+
+impl SleepPoint {
+    pub(crate) fn new(rendez: &crate::sleep::Rendez) -> Self {
+        SleepPoint::Rendez(RendezPoint(rendez))
+    }
+}
+
 /// A sleep point a process sleeps on, held as a raw pointer for as
 /// long as the process is blocked in the sleep.  The sleep point outlives
 /// the sleep: the sleeper reached it through a reference that it holds until the
 /// sleep returns.  The pointer is dereferenced only under the
 /// table lock, by [`crate::sleep::wake_process`] as it wakes the sleeper.
 #[derive(Clone, Copy)]
-pub(crate) struct SleepPoint(*const crate::sleep::Rendez);
+pub(crate) struct RendezPoint(*const crate::sleep::Rendez);
 
 // SAFETY: the pointer names a sleep point that stays valid while a process
 // sleeps on it, and the table is only ever touched under its lock, so the
 // pointer crosses threads with the table and never races a sleep or a
 // wakeup.
-unsafe impl Send for SleepPoint {}
+unsafe impl Send for RendezPoint {}
 
-impl SleepPoint {
-    pub(crate) fn new(rendez: &crate::sleep::Rendez) -> Self {
-        SleepPoint(rendez as *const crate::sleep::Rendez)
-    }
-
+impl RendezPoint {
     /// The sleep point this stands for.
     pub(crate) const fn get(&self) -> *const crate::sleep::Rendez {
         self.0

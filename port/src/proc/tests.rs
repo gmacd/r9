@@ -14,6 +14,7 @@ mod text;
 mod threads;
 mod times;
 mod user;
+mod words;
 mod write;
 
 fn noop(_arg: usize) {}

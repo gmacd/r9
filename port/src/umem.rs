@@ -44,6 +44,16 @@ fn read_in(user_addr: usize, dst: &mut [u8]) -> crate::Result<()> {
     Ok(())
 }
 
+/// Read the word at `user_addr`, a multiple of 4 in a segment of the calling process, in one
+/// access, or give the address of the fault.  This neither sleeps nor takes a lock.
+pub(crate) fn read_word(user_addr: usize) -> Result<u32, usize> {
+    #[cfg(test)]
+    assert_own_space();
+    let mut word = [0; 4];
+    let copied = arch::user_copy_in(user_addr, &mut word);
+    if copied.done == word.len() { Ok(u32::from_ne_bytes(word)) } else { Err(copied.fault) }
+}
+
 /// Copy `src` into user memory at `user_addr`: the whole range is checked
 /// against the calling process's segments and their write permission
 /// before the first byte is written, so a write to a text segment is

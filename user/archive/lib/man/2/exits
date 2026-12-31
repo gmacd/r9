@@ -36,5 +36,6 @@ Only a thread that had begun to end by
 .I exits_alone
 keeps its own text.
 .SH SEE ALSO
+.IR waitword (2),
 .IR broke (1),
 .IR rc (1)

@@ -293,7 +293,7 @@ fn sleep_ms_as(wait: Wait, ms: u64) -> crate::Result<()> {
 }
 
 /// Whether the clock has reached `deadline` at `now`.
-fn has_passed(deadline: u64, now: u64) -> bool {
+pub(crate) fn has_passed(deadline: u64, now: u64) -> bool {
     now.wrapping_sub(deadline) <= u64::MAX / 2
 }
 
@@ -357,11 +357,11 @@ pub(crate) fn wake_process(table: &mut proc::Table, pid: Pid) {
     let proc = &mut table.procs[idx];
     if proc.state == State::Sleeping {
         proc.wait_rendez.clear_sleeper(pid);
-        if let Some(point) = proc.sleep_point.take() {
+        if let Some(SleepPoint::Rendez(point)) = proc.sleep_point.take() {
             // SAFETY: the process stored the pointer as it went to sleep on the
             // point, in a hold of this table lock, and it is taken out in the
             // hold that ends the sleep, so the process is still in the sleep,
-            // and the point stays valid until that returns, as `SleepPoint`'s
+            // and the point stays valid until that returns, as `RendezPoint`'s
             // comment says.
             unsafe { &*point.get() }.clear_sleeper(pid);
         }

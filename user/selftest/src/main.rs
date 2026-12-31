@@ -28,6 +28,9 @@
 //! `selftest storm` ends programs of many threads in several ways at once, 200 times or as often as a
 //! number after it says.  It reads the disks and writes nothing there.
 //!
+//! `selftest words` passes a turn between two threads a million times, or as often as a number
+//! after it says.
+//!
 //! `selftest cost` checks nothing: it prints what a call takes, for the board.
 //!
 //! `selftest saves` runs only the check of who can save over a file, with which program, and
@@ -79,6 +82,7 @@ mod usb;
 mod users;
 mod vectors;
 mod windows;
+mod words;
 
 /// What `acme`'s calls for files need of its processes.
 mod processes {
@@ -325,6 +329,7 @@ extern "C" fn main() {
         Some(cost::COST) => return cost::print(),
         Some(steps::MEET) => steps::meet(),
         Some(steps::TURN) => steps::turn(),
+        Some(words::WORDS) => return words::many(libr9::args().nth(2)),
         Some(storm::STORM) => return storm::check(libr9::args().nth(2)),
         Some(saves::SAVES) => return saves::check(true),
         Some(crowd::CROWD) => {
@@ -438,6 +443,7 @@ fn check_all() {
     stacks::check();
     forks::check();
     threads::check();
+    words::check();
     users::check();
     saves::check(false);
     texts::check();
