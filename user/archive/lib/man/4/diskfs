@@ -77,9 +77,28 @@ A line that begins with
 says nothing.
 A space after a comma would be part of the name.
 A change of the file counts from the next mount on.
-The list isn't used, which is said at the console, if it is no text or everybody can write it,
+.PP
+The list isn't used, which is said at the console, if it is no text, or if somebody else than
+.B adm
+and the owner of the root could have written it.
+So the root,
 .B /adm
-or the root, as anybody could give themselves a group then.
+and the list may be written by their owners only, not by a group either.
+.B /adm
+and the list must belong to one of the two, who must also be the last who changed the list, and
+nothing may be
+.BR none 's.
+Without a list that can be used, nobody leads a group.
+Who leads the group of the list itself could open it, and so has every group.
+Replace the list whole, by
+.IR cp ,
+.I mv
+or
+.IR ed ,
+and mount once after that, as a list that is half written counts too.
+If the disk can't be read there as
+.I diskfs
+starts, it serves nothing; later the groups stay as they were.
 Only with
 .B -a
 can anybody give a file to another user.

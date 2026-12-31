@@ -25,11 +25,21 @@ pub const GROUPS_MAX: usize = 64 * 1024;
 pub const ERR_GROUPS: &str = "/adm/users: not used, as it is no text of up to 64 kilobytes";
 
 /// What is said of a list that isn't to be trusted.
-pub const ERR_OPEN_GROUPS: &str =
-    "/adm/users: not used, as everybody can write it, /adm or the root";
+pub const ERR_OPEN_GROUPS: &str = "/adm/users: not used, as others could have written it: \
+    the root, /adm and the list must be 755 or less, \
+    the last two and the last change of the list adm's or the root's owner's, and nothing none's";
 
-/// The bit of a mode that lets everybody write a file.
-const ALL_WRITE: u32 = 0o002;
+/// What is said of a list on a disk that is damaged there.
+pub const ERR_LOST_GROUPS: &str = "/adm/users: not used, as the disk is damaged there";
+
+/// What is said when the list can't be read now.
+pub const ERR_OLD_GROUPS: &str = "/adm/users: can't be read, so the groups stay as they were";
+
+/// The bits of a mode that let others than the owner write a file.
+const OTHERS_WRITE: u32 = 0o022;
+
+/// Whose the list of users may be besides the root's owner.
+const KEEPER: &str = "adm";
 
 /// A file that `count` fids have open, and whether it has been removed since.
 #[derive(Clone, Copy)]
@@ -73,9 +83,11 @@ pub struct Fs<D> {
     /// Whether the write that goes on has changed what the file had before: its bytes, or a block
     /// of its pointers.
     pub(crate) must_undo: bool,
-    /// The list of groups that [`new_groups`](Fs::new_groups) gave last, and whether everybody could
-    /// change it, `Some(None)` for none.
-    known_groups: Option<Option<(Qid, bool)>>,
+    /// The list of groups that [`new_groups`](Fs::new_groups) gave last, and whether it is trusted,
+    /// `Some(None)` for none.
+    pub(crate) known_groups: Option<Option<(Qid, bool)>>,
+    /// What was wrong with it at the last look.
+    wrong_groups: Option<&'static str>,
     report: fn(&str),
 }
 
@@ -165,6 +177,7 @@ impl<D: Device> Fs<D> {
             is_read_only: false,
             must_undo: false,
             known_groups: None,
+            wrong_groups: None,
             report: |_| (),
         };
         fs.free = fs.count_free()?;
@@ -259,43 +272,59 @@ impl<D: Device> Fs<D> {
         Err(ERR_FULL)
     }
 
-    /// Have `report` told what is wrong with the list of groups, once for each state of it.
+    /// Have `report` told what is wrong with the list of groups, once until that is another thing or
+    /// nothing.
     pub fn set_report(&mut self, report: fn(&str)) {
         self.report = report;
     }
 
-    /// The groups of `/adm/users`, or `None` when it hasn't changed since this gave them last.  There
-    /// are none without that file, nor when it can't be used or everybody can change it.
+    /// The groups of `/adm/users`, or `None` when it hasn't changed since this gave them last, and the
+    /// default without that file.  They are [unknown](Groups::unknown) when the list can't be used,
+    /// or when somebody could have written it who is neither `adm` nor the owner of the root.
     pub fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
-        let mut is_open = self.mode(ROOT)? & ALL_WRITE != 0;
-        let mut list = Some(ROOT);
-        for name in GROUPS {
-            list = match list.map(|dir| self.walk(dir, name)) {
-                None | Some(Err(ERR_NOENT | ERR_NOTDIR)) => None,
-                Some(found) => Some(found?),
-            };
-            if let Some(id) = list {
-                is_open |= self.mode(id)? & ALL_WRITE != 0;
-            }
-        }
-        let found = list.map(|id| Ok::<_, &str>((self.qid(id)?, is_open))).transpose()?;
-        if self.known_groups == Some(found) {
-            return Ok(None);
-        }
-        let groups = match list {
-            None => Ok(Groups::default()),
-            Some(_) if is_open => Err(ERR_OPEN_GROUPS),
-            Some(id) => self.read_groups(id),
+        let (found, groups) = match self.find_groups() {
+            Ok(found) if self.known_groups == Some(found) => return Ok(None),
+            Ok(None) => (Some(None), Ok(Groups::default())),
+            Ok(found @ Some((_, false))) => (Some(found), Err(ERR_OPEN_GROUPS)),
+            Ok(found @ Some((qid, true))) => (Some(found), self.read_groups(qid.path)),
+            Err(err) => (None, Err(err)),
         };
-        let groups = match groups {
-            Err(why @ (ERR_GROUPS | ERR_OPEN_GROUPS | ERR_ISDIR)) => {
-                (self.report)(if why == ERR_ISDIR { ERR_GROUPS } else { why });
-                Groups::default()
-            }
-            groups => groups?,
+        let (wrong, groups) = match groups {
+            Ok(groups) => (None, Ok(groups)),
+            Err(ERR_GROUPS | ERR_ISDIR) => (Some(ERR_GROUPS), Ok(Groups::unknown())),
+            Err(ERR_OPEN_GROUPS) => (Some(ERR_OPEN_GROUPS), Ok(Groups::unknown())),
+            Err(ERR_DAMAGED) => (Some(ERR_LOST_GROUPS), Ok(Groups::unknown())),
+            Err(err) => (Some(ERR_OLD_GROUPS), Err(err)),
         };
-        self.known_groups = Some(found);
+        if let Some(wrong) = wrong.filter(|_| self.wrong_groups != wrong) {
+            (self.report)(wrong);
+        }
+        self.wrong_groups = wrong;
+        let groups = groups?;
+        self.known_groups = found;
         Ok(Some(groups))
+    }
+
+    /// The qid of the list of groups, if there is one, and whether it is to be trusted: only `adm` and
+    /// the owner of the root can have written it, or put it where it is.
+    fn find_groups(&mut self) -> Result<Option<(Qid, bool)>, &'static str> {
+        let root = self.attributes(ROOT)?;
+        let is_closed = |file: &Attributes| file.mode & OTHERS_WRITE == 0;
+        let is_keeper = |name: &Name| {
+            fileserver::is_user(name.as_str())
+                && [KEEPER, root.uid.as_str()].contains(&name.as_str())
+        };
+        let mut is_trusted = is_closed(&root) && is_keeper(&root.uid);
+        let mut last = root;
+        for name in GROUPS {
+            let id = match self.walk(last.qid.path, name) {
+                Err(ERR_NOENT | ERR_NOTDIR) => return Ok(None),
+                id => id?,
+            };
+            last = self.attributes(id)?;
+            is_trusted &= is_closed(&last) && is_keeper(&last.uid);
+        }
+        Ok(Some((last.qid, is_trusted && is_keeper(&last.muid))))
     }
 
     /// The groups that the file `id` lists.

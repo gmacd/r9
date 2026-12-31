@@ -86,6 +86,8 @@ impl Attributes {
 #[derive(Default)]
 pub struct Groups {
     text: String,
+    /// Whether nobody leads a group, as there is a list that can't be used.
+    is_unknown: bool,
 }
 
 impl Groups {
@@ -94,7 +96,13 @@ impl Groups {
         let mut own = String::new();
         own.try_reserve_exact(text.len()).map_err(|_| ERR_NOMEM)?;
         own.push_str(text);
-        Ok(Groups { text: own })
+        Ok(Groups { text: own, is_unknown: false })
+    }
+
+    /// The groups when there is a list that can't be used.  Each user is in the group of their own
+    /// name, and nobody leads any, as the list may have named another leader.
+    pub fn unknown() -> Groups {
+        Groups { text: String::new(), is_unknown: true }
     }
 
     /// The leader and the members of the group `name`, both empty when there is no such line.
@@ -118,7 +126,7 @@ impl Groups {
             ("", members) => members.split(',').any(|it| it == user),
             (leader, _) => user == leader,
         };
-        is_somebody(user) && is_led
+        is_somebody(user) && is_led && !self.is_unknown
     }
 
     /// Whether `user` has all the permissions `wanted` for a file: each may come from another of

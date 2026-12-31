@@ -734,6 +734,7 @@ fn the_groups_change_with_their_file() {
         client.write(SETUP, 0, b"7:new::cat\n");
         client.ok(T::Clunk { fid: SETUP });
     });
+    set(&mut client, &["adm", "users"], Stat { muid: "adm", ..KEEP });
     assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), denied());
     client.ok(T::Attach { fid: 40, afid: NOFID, uname: "bob", aname: "" });
     assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), Ok(()));

@@ -655,7 +655,7 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 2026-12-30, M20-T7. `diskfs -f` and `cargo xtask mkfs` made it 777, which said nothing while nothing was checked. With the checks on, everybody could make files in it, and remove or rename those of others.
 
 - It belongs to who makes the file system, as before. `ramfs` keeps 777, as it is for `/tmp`; T8 looks at that.
-- A file system that is there keeps its mode, and so do the directories that were made in it, which are 777 too. Who can write the root or `/adm` can put a list of their own at `/adm/users` and lead every group by it. So the user's card needs more than a `chmod` of its root when it is handed over (T9), and `diskfs` doesn't use a list that everybody can write, or could have put there.
+- A file system that is there keeps its mode, and so do the directories that were made in it, which are 777 too. Who can write the root or `/adm` can put a list of their own at `/adm/users` and lead every group by it. So the user's card needs more than a `chmod` of its root when it is handed over (T9), and `diskfs` uses a list only if nobody but `adm` and the root's owner could have written it or put it there. It goes by the owners of the root, of `/adm` and of the list, by who changed the list last, and by the bits for the group and for others. The group's bit counts because the list itself says who is in the group. What it can't see is a list that `adm` or the owner changed after somebody else had.
 - `cargo xtask mkfs` makes files for `r9`, as those of `none` are nobody's.
 
 ## 89. In `/adm/users` only the name counts
