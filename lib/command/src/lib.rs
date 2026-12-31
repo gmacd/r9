@@ -15,6 +15,7 @@ pub mod expression;
 mod flags;
 mod input;
 mod mode;
+pub mod namespace;
 mod output;
 pub mod path;
 mod process;

@@ -77,11 +77,10 @@ Plan 9 has the file server's console make a user, and a script that fills the ho
 
 Plan 9's begins with the root and the kernel's devices, then the servers under `/n` and `/mnt`, `/bin` out of two directories, the network, the user's own `tmp` on `/tmp`, and the home as the current directory. At the end it reads files for the site and the machine.
 
-**r9** The kernel gives an empty name space its devices, so the file starts with the boot archive. In its place in the boot archive it can't be changed on the disk.
+**r9** An empty name space has the root device, all devices under `/dev`, `/fd`, `/env`, `/srv` and `/proc` (`port/src/namespace.rs`), so the file starts with the boot archive. In its place in the boot archive it can't be changed on the disk.
 
 ## Open, before the code
 
-- What an empty name space has in r9 after `RFCNAMEG`, and whether `/env` and `/srv` are in it.
 - Until `init` posts the disk (T10) a new name space has no disk: `none` then has the programs of the boot archive, and `/tmp` in memory.
 - `users.md` says that `init` ends the processes at the end of a login, and here `login` does it. One of them.
 - The time of one password on the Pi 4 and Pi 5, before `COST` is final.
