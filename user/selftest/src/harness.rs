@@ -87,9 +87,18 @@ pub fn write_file(path: &str, data: &[u8]) {
     try_write_file(path, data).unwrap_or_else(|err| libr9::fail(path, err));
 }
 
+/// Do as [`write_file`] does for a new file that can be run.
+pub fn write_program(path: &str, data: &[u8]) {
+    write_with(path, data, 0o755).unwrap_or_else(|err| libr9::fail(path, err));
+}
+
 /// Do as [`write_file`] does, or say why not.
 pub fn try_write_file(path: &str, data: &[u8]) -> Result<(), Error> {
-    let file = File::create(path, libr9::OWRITE, 0o644)?;
+    write_with(path, data, 0o644)
+}
+
+fn write_with(path: &str, data: &[u8], perm: u32) -> Result<(), Error> {
+    let file = File::create(path, libr9::OWRITE, perm)?;
     data.chunks(PIECE).try_for_each(|piece| file.write(piece))?;
     file.close()
 }

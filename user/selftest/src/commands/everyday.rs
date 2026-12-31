@@ -452,6 +452,7 @@ fn check_man() {
     manual("-w 1 4 man ramfs").expect_ok("/lib/man/1/man\n/lib/man/4/ramfs\n");
     manual("-Sw unmount").expect_error("", "man: unmount: no manual page\n", "no man");
     expect(manual("cat").output.starts_with("CAT(1) "), "man printed another page");
+    leave("/tmp/man");
     libr9::println!("man: ok");
 }
 
@@ -479,6 +480,7 @@ fn check_history() {
     shell("'\"' x", b"").expect_ok("");
     shell("history=(); '\"' x", b"").expect_error("", "\": there is no $history\n", "no history");
     shell("history=''; '\"' x", b"").expect_error("", "\": there is no $history\n", "no history");
+    leave("/tmp/history");
     libr9::println!("history: ok");
 }
 
@@ -561,6 +563,7 @@ fn check_tar() {
     fails("tar", &["cf", "x.tar", "none"], &[("none", NOT_FOUND)]);
     fails("tar", &["xf", "x.tgz"], &[("x.tgz", "there is no program for compressed archives")]);
     misused("tar", "[crtx][PRTfgikmpsuvz] [archive] [file ...]", &[&[], &["q"], &["xf"], &["cx"]]);
+    leave("/tmp/tar");
     libr9::println!("tar and dircp: ok");
 }
 
@@ -622,6 +625,7 @@ fn check_bc_fmt_file() {
     expect(own.output.starts_with("/boot/bin/file: ELF program, 64 bits, "), "is no program");
     fails("file", &["none"], &[("none", NOT_FOUND)]);
     misused("file", "[-m] [file ...]", &[&["-x"]]);
+    leave("/tmp/bc");
     libr9::println!("bc, fmt and file: ok");
 }
 

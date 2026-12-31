@@ -1,9 +1,13 @@
 //! The files and directories, each known by the path number of its qid.
 
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 
-use fileserver::{Attributes, By, ERR_NOMEM, Groups, Id, Name};
+use fileserver::{Attributes, By, ERR_NOMEM, GROUPS_MAX, Groups, Id, KEEPER, Name};
 use ninep::{DMAPPEND, DMDIR, DMTMP, Qid, Stat};
+
+mod handover;
+
+pub use handover::{ERR_NAMES, ERR_NO_ROOM, ERR_NOT_GIVEN, ERR_NOT_OWNER, ERR_TWO_NAMES, HandOver};
 
 use crate::file::Bitmap;
 use crate::layout::*;
@@ -32,9 +36,6 @@ pub enum Settled<'a> {
 /// The file that lists the users and groups, by the names on the way to it.
 const GROUPS: [&str; 2] = ["adm", "users"];
 
-/// The most bytes that it may have.
-pub const GROUPS_MAX: usize = 64 * 1024;
-
 /// What is said of a list of users and groups that is no text, or too long.
 pub const ERR_GROUPS: &str = "/adm/users: not used, as it is no text of up to 64 kilobytes";
 
@@ -55,14 +56,14 @@ pub const ERR_LOST_GROUPS: &str = "/adm/users: not used, as the disk is damaged 
 /// What is said when the list can't be read now.
 pub const ERR_OLD_GROUPS: &str = "/adm/users: can't be read now, so no change of it counts";
 
+/// The error for a list that was put aside for a new one, which has not come yet.
+pub const ERR_ASIDE_GROUPS: &str = "/adm/users: put aside by a cut: diskfs -r gives it back";
+
 /// The bits of a mode that let others than the owner write a file.
 const OTHERS_WRITE: u32 = 0o022;
 
 /// Who changed a file last while two have a part in its text.
 const NOBODY: &str = "none";
-
-/// Whose the list of users may be besides the root's owner.
-const KEEPER: &str = "adm";
 
 /// A file that `count` fids have open, and whether it has been removed since.
 #[derive(Clone, Copy)]
@@ -248,7 +249,7 @@ impl<D: Device> Fs<D> {
 
     /// Wait until all that was written is safe.  Once that failed it always does, as a disk may say
     /// only once that it lost a write.
-    fn flush(&mut self) -> Result<(), &'static str> {
+    pub fn flush(&mut self) -> Result<(), &'static str> {
         if self.is_stopped {
             return Err(ERR_STOPPED);
         }
@@ -309,7 +310,7 @@ impl<D: Device> Fs<D> {
     /// default without that file.  They are [unknown](Groups::unknown) when the list can't be used,
     /// or when somebody could have changed or removed it who is neither `adm` nor the owner of the
     /// root.  That goes by owners and modes, so it says nothing of what was done to the disk while
-    /// it was served without checks.
+    /// it was served without checks.  While the list is replaced this fails, and what was known counts.
     pub fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
         let (found, groups) = match self.find_groups() {
             Ok(found)
@@ -353,6 +354,9 @@ impl<D: Device> Fs<D> {
         let mut last = root;
         for name in GROUPS {
             let id = match self.walk(last.qid.path, name) {
+                Err(ERR_NOENT) if is_trusted && self.is_aside(last.qid.path, name)? => {
+                    return Err(ERR_ASIDE_GROUPS);
+                }
                 Err(ERR_NOENT | ERR_NOTDIR) => return Ok((None, is_trusted)),
                 id => id?,
             };
@@ -360,6 +364,14 @@ impl<D: Device> Fs<D> {
             is_trusted &= is_closed(&last) && is_keeper(&last.uid);
         }
         Ok((Some(last.qid), is_trusted && is_keeper(&last.muid)))
+    }
+
+    /// Whether the file `name` of the directory `dir` was put aside while another takes its place.
+    fn is_aside(&mut self, dir: Id, name: &str) -> Result<bool, &'static str> {
+        match self.walk(dir, &format!("{name}{ASIDE}")) {
+            Err(ERR_NOENT) => Ok(false),
+            aside => aside.map(|_| true),
+        }
     }
 
     /// The groups that the file `id` lists.

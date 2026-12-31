@@ -3,7 +3,7 @@
 use fileserver::{Attributes, By, Groups, Id, Tree, USER_MAX};
 use ninep::Stat;
 
-use crate::{Device, Fs, OWNER_MAX, ROOT};
+use crate::{Device, Fs, NOPEN, OWNER_MAX, ROOT};
 
 const _: () = assert!(USER_MAX <= OWNER_MAX);
 
@@ -38,6 +38,10 @@ impl<D: Device> Tree for Fs<D> {
 
     fn check_open_room(&mut self) -> Result<(), &'static str> {
         self.find_open_room().map(drop)
+    }
+
+    fn open_max(&self) -> usize {
+        NOPEN
     }
 
     fn open(&mut self, id: Id) -> Result<(), &'static str> {

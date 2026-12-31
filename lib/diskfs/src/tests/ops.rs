@@ -1,9 +1,10 @@
 //! Each operation and each limit.
 
 use super::*;
-use crate::fs::{ERR_NO_GROUPS, ERR_OLD_GROUPS, ERR_OPEN_GROUPS, GROUPS_MAX};
+use crate::fs::{ERR_ASIDE_GROUPS, ERR_NO_GROUPS, ERR_OLD_GROUPS, ERR_OPEN_GROUPS};
 use crate::layout::{BITS, DIRECT, FANOUT, FILE_BLOCKS, Inode, SLOTS, SUPER};
 use crate::tests::disk::ERR_DISK;
+use fileserver::GROUPS_MAX;
 use fileserver::Groups;
 use ninep::{DMAPPEND, DMAUTH, DMDIR, DMEXCL, DMTMP, QTAPPEND, QTDIR};
 
@@ -798,6 +799,27 @@ fn list_ann(fs: &mut Fs<Disk>, dir: Id, name: &str) -> Id {
         fs.write(id, at, part, BY).unwrap();
     }
     id
+}
+
+/// While the list of groups is replaced nobody gets the groups that count without one: what is known
+/// stays, and at a start this is an error.
+#[test]
+fn a_list_that_is_put_aside_is_not_a_missing_one() {
+    let mut fs = new_fs(400);
+    let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
+    let old = list_ann(&mut fs, adm, "users");
+    assert!(fs.new_groups().is_ok_and(|groups| groups.is_some()));
+    let new = list_ann(&mut fs, adm, "users.~1.0");
+    assert!(fs.new_groups().is_ok_and(|groups| groups.is_none()));
+    fs.wstat(old, &Stat { name: "users.~old", ..wanted() }, BY).unwrap();
+    assert_eq!(fs.new_groups().err(), Some(ERR_ASIDE_GROUPS));
+    let mut started = Fs::mount(fs.dev.clone()).unwrap();
+    assert_eq!(started.new_groups().err(), Some(ERR_ASIDE_GROUPS));
+    fs.wstat(new, &Stat { name: "users", ..wanted() }, BY).unwrap();
+    let has = |groups: Option<Groups>| groups.map(|groups| groups.has_member("dev", "ann"));
+    assert_eq!(fs.new_groups().map(has), Ok(Some(true)));
+    fs.remove(old, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(None));
 }
 
 std::thread_local! {

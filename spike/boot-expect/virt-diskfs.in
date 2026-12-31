@@ -1,0 +1,2 @@
+init: starting rc|selftest diskfs\n
+selftest: ok|ramfs -s ram; cat /dev/zero >/dev/null &\nhalt\n

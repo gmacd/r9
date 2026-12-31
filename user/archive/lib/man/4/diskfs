@@ -18,6 +18,11 @@ diskfs \- serve the file system on a disk
 .B diskfs -g
 .IR user ,...
 .I new file
+.PP
+.B diskfs -o
+|
+.B -O
+.I user file
 .SH DESCRIPTION
 .I Diskfs
 serves the file system in the file, which is a partition such as
@@ -30,6 +35,24 @@ for
 as in
 .IR bind (1),
 and ends, while a process goes on serving.
+Everybody can mount that, and does there what the modes of the files allow them;
+with
+.BR -a ,
+only who runs this.
+There is room for 256 open files.
+One user can have half of them, and all users three quarters: the rest is for
+.B adm
+and the owner of the root.
+A file that is open twice counts twice.
+Each open file, bind and current directory also takes one of 4096 places, which are shared out the same way:
+.L "too many fids"
+says that they are taken.
+As everybody can become
+.BR none ,
+who counts as a user, one person can take all that the others may have.
+With
+.B -a
+there are no such limits.
 .TP
 .BI -s " name"
 Post it with this name, and not with the last two parts of the file's path, such as
@@ -58,6 +81,34 @@ Copy the disk before.
 A disk whose files are
 .BR none 's
 needs that, as nobody owns those.
+.TP
+.BI -o " user"
+Say what
+.B -O
+would do, and to how many files, and change nothing.
+.TP
+.BI -O " user"
+Give the whole disk to the user, once, if it was made before r9 had users.
+Anybody could set the owners and modes then, so none of them counts:
+all files become the user's, who is also noted as the last who changed them, and nobody else can
+write any of them.
+.B /adm
+is made new, with a list of the groups of
+.B adm
+and of the user, no passwords, and the user as the owner of the machine, who needs none.
+One that is there gets a new name, which is printed, and only the user can read it.
+The disk is repaired first, and isn't served meanwhile or after.
+Copy it before.
+If the power goes in the middle, the same command does the rest.
+When nothing is left to do
+.B -o
+says that all is done.
+An
+.B /adm
+that is there says nothing by itself, as it may be an old one.
+Done again later it does all of it again, so
+.B /adm
+has no passwords then.
 .PP
 Who may do what with a file is said by its owner, its group and its mode, as
 .IR chmod (1)
@@ -77,6 +128,10 @@ A line that begins with
 says nothing.
 A space after a comma would be part of the name.
 A change of the file counts from the next mount on.
+.PP
+While
+.I cp
+replaces the list, those who mount have the groups of before.
 .PP
 The list isn't used, which is said at the console, if it is no text, has more than 64 KB, is on
 a damaged part of the disk, or if somebody else than
@@ -145,6 +200,7 @@ Such a file has both the mark for temporary ones, as
 sets it, and a name of the form
 .IR name.~N.N .
 Don't give a file of your own both.
+Who leads the group of a file can set the mark too.
 .PP
 The time at which a file was read last is written only if the one that is there is older than the
 last change of the file, or a day off.
@@ -162,5 +218,7 @@ mount -c /srv/sd1fs /tmp/other
 .SH BUGS
 Don't serve or make a file system in a common file that is served already, and don't use
 .B -g
+or
+.B -O
 on it: nothing stops that, and
 it destroys files.

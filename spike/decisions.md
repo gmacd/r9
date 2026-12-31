@@ -654,7 +654,7 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 
 2026-12-30, M20-T7. `diskfs -f` and `cargo xtask mkfs` made it 777, which said nothing while nothing was checked. With the checks on, everybody could make files in it, and remove or rename those of others.
 
-- It belongs to who makes the file system, as before. `ramfs` keeps 777, as it is for `/tmp`; T8 looks at that.
+- It belongs to who makes the file system, as before. `ramfs` kept 777 until T8 (decision 102).
 - A file system that is there keeps its mode, and so do the directories that were made in it, which are 777 too. Who can write the root or `/adm` can put a list of their own at `/adm/users` and lead every group by it. So the user's card needs more than a `chmod` of its root when it is handed over (T9), and `diskfs` uses a list only if nobody but `adm` and the root's owner could change it now. It goes by the owners of the root, of `/adm` and of the list, by who changed the list last, and by the bits for the group and for others. The group's bit counts because the list itself says who is in the group. The disk can't show what was done before: with `-a` anybody can set any owner, in an open directory anybody can move files of others, and a `touch` accepts what is there. Three reviews found such ways. So the rule guards a disk that was sound, and doesn't make one sound: that is one step of the hand-over, with the disk not served (T9).
 - Who writes over a text of somebody else's is written to the disk before the text, at the cost of one more write when the writer changes.
 - `cargo xtask mkfs` leaves out the bits that let the group and others write, as they come from the umask of the machine that it runs on, and makes files for `r9`, as those of `none` are nobody's.
@@ -730,6 +730,42 @@ period, the next tick comes at once, but how much is left varies, so that doesn'
 - Who has the old file open or mounted keeps it, with its server. A program that mounted a false server by hand isn't told.
 - It isn't done where something is mounted on the name, nor where the create of a union would go to another device: then the file is opened, as before.
 - Names that only the owner can make would have done it too, but each program would need such a name.
+
+## 101. A disk from before is given to its user in one step, files closed too
+
+2026-12-31, M20-T9. `diskfs -O user file`, and `cargo xtask give --write user file` on the host, give all files to the user, make `/adm` new and serve nothing. With `-o`, or without `--write`, they only say what they would do.
+
+- The plan was to close the directories. The files are closed too: one that others can write, such as a script in `/bin`, is as good a way in as a directory. No mode of before meant anything, so nothing is lost but the bit itself, which `chmod` sets again.
+- The new `/adm` is made as `/adm.new` and gets its name last, in one write. So once the old one is aside, a disk that was cut has no `/adm`, and the same command ends the work.
+- An `/adm` that is there proves nothing. It may be an old one that the step hasn't reached, and an older r9, which serves with `-a`, lets anybody change the owners afterwards. No sign on the disk can change that. What shows that the step is done is a second look, which then says `all is done`: each file is the user's and closed, and `/adm` is just what the step makes. It goes through all inodes, so `init` can't do it at each start (T10).
+- An `/adm` that is there becomes `/adm.old`, 700, as it may hold passwords. One that has only what the step itself writes is removed: that is what a cut leaves, and a second run.
+- The user gets `nologin`, as there is no password yet that they could type.
+- It can be done on the host because the card is in use whenever r9 runs from it. There a wrong name could hit another disk. So a device must be a whole disk that can be taken out, an SD card or one that Linux calls removable, not mounted, with the partitions of r9's card, and `--write` wants its size. The files that would be closed are counted by directory first, as some are the user's.
+
+## 102. Memory files have owners, and a window's notes go to who uses it
+
+2026-12-31, M20-T8.
+
+- `ramfs` checks as the disk does. Its root is 755 and belongs to who runs it, and `init` mounts `/tmp` as before. For `none` it is 777, as nothing is `none`'s to change.
+- A script in `/tmp` needs `chmod +x`, as on the disk and in Plan 9. `rc` says so.
+- `consctl` takes any process number, and `wsys` sends the notes as the host's owner. It can't ask who writes, as a mount has one user for all. The first try was to send only to processes of the owner. That took `^C` from the programs of others in a window, and still let them name a process of the owner. Now the process must have a file of the window open, which `/proc` says when the note is sent. A file's number doesn't say whose it is, as any server can give the same, so `/proc/N/fd` also has the number of the connection that a file is mounted by. The kernel counts those up and never uses one again, and `wsys` compares it with that of its own files. It reads that list in pieces and looks only at lines that are whole in one, as a line put together from two reads could say what never was. Only the process that is named must have a file of the window open. Then its whole group gets the note, as `^C` must end all of a pipeline.
+- A program that became another user still has the windows by the mount that it was given. It can delete one, and name any process that uses one, such as a job in the background of the owner's shell. Only a new name space ends that (T9).
+
+## 103. A file isn't changed through a descriptor that another user's mount gave
+
+2026-12-31, M20-T9.
+
+- `none cmd <file` gives the command a descriptor of a file that its owner opened. The mode of the open limits reading and writing, but not a change of the file's mode, name or length: the server does that for the user of the mount. A reader's program changed all three.
+- The kernel now refuses that call on a descriptor of a mounted file, unless the process has the user who made the mount, or is the host's owner's. No message of 9P changes.
+- By a path it stays as before: whoever has a mount of another's in their name space does all there as that user. `none` and `login` have none.
+
+## 104. The salt of a password comes from the clock and the keys
+
+2026-12-31, M20-T9.
+
+- A salt must differ from all others, and needn't be secret. r9 has no `/dev/random` yet. `passwd` takes the clock at each key press, the machine's time, its process number, the name and the list as it was, hashed together.
+- The password isn't among them: that hash is quick, and somebody with the list could try passwords by it.
+- When there is a source of chance it takes the place of all that, and the lists stay as they are.
 
 ## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before
 

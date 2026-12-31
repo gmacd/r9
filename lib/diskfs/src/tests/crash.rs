@@ -148,7 +148,7 @@ impl Op {
 }
 
 /// The writes `log` to `disk` with the steps of each.
-fn in_steps(disk: &Disk, log: Vec<disk::Write>) -> Vec<disk::Write> {
+pub(super) fn in_steps(disk: &Disk, log: Vec<disk::Write>) -> Vec<disk::Write> {
     let mut disk = disk.clone();
     let mut all = Vec::new();
     let mut random = Random::new(log.len() as u64);

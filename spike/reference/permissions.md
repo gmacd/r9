@@ -144,7 +144,7 @@ After the open:
 
 C1 and C2 name the directory of S20 to S28, 755 and `ann`'s: `ann` may, the others not. With 775 and the group `dev` `bob` may too, and `cat` not. The same two are for R1 and R2.
 
-C3 to C10 are so today in `diskfs`. `ramfs` lacks C3, C4 and C10.
+C3 to C10 are so in `diskfs`, and since T8 in `ramfs`, but for C10, whose bits it refuses.
 
 ## 6. Remove
 
@@ -176,7 +176,7 @@ A stat needs nothing on the file. To get a fid one needs W2.
 | S6 | the directory bit | nobody |
 | S7 | group | the owner, if in the new group |
 | S8 | group | a leader of the present group who leads the new one too |
-| S9 | owner | nobody. **Today everybody** with `diskfs`; `ramfs` refuses it |
+| S9 | owner | nobody. **Before T7 everybody** with `diskfs` |
 | S10 | the last changer (`muid`) | nobody. **Today everybody** with `diskfs` |
 | S11 | atime, qid | nobody |
 | S14 | type, dev | not looked at, whatever they are: the kernel puts its own there. A request with only these is granted and changes nothing |

@@ -192,7 +192,12 @@ impl<D: Device> Fs<D> {
 
     /// The disk's block for the block `index` of the file `inode`, or 0 when it has
     /// none.  What `data` has is lost: the pointers are read to it.
-    fn lookup(&mut self, inode: &Inode, index: u32, data: &mut Block) -> Result<u32, &'static str> {
+    pub(crate) fn lookup(
+        &mut self,
+        inode: &Inode,
+        index: u32,
+        data: &mut Block,
+    ) -> Result<u32, &'static str> {
         if let Some(&block) = inode.pointers[..DIRECT].get(index as usize) {
             return Ok(block);
         }

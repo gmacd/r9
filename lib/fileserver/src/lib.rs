@@ -1,5 +1,6 @@
 //! The 9P2000 side of a file server, which is the same whatever keeps the files: that is
-//! a [`Tree`].  It makes no system call: a program gives [`serve`] a way to read from the
+//! a [`Tree`], or for files that a program makes up a [`Live`], see [`LiveServer`].  The rest here is
+//! of the first.  It makes no system call: a program gives [`serve`] a way to read from the
 //! connection and one to write to it, and [`Server`] turns one request into its reply.
 //!
 //! One request is answered at a time, in the order they come, so there is
@@ -36,14 +37,18 @@
 extern crate alloc;
 
 mod access;
+mod live;
 mod server;
 mod table;
 mod tree;
+mod users;
 
 pub use access::*;
+pub use live::{Live, LiveServer, Outcome, add_stat};
 pub use server::*;
 pub use table::{ERR_NOMEM, Table, reserve_one, shrink, trim};
 pub use tree::{By, ERR_GONE, Id, Tree, new_mode};
+pub use users::{ERR_NO_NUMBER, add_user, remove_member};
 
 use ninep::msg::message_len;
 

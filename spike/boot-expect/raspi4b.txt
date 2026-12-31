@@ -116,6 +116,7 @@ history: ok
 tar and dircp: ok
 bc, fmt and file: ok
 ns: ok
+password: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok
@@ -134,6 +135,7 @@ segments: ok
 crashes: ok
 stack: ok
 saves: ok, with acme
+plumbing: ok
 inspect: ok
 stops: ok
 breaks: ok

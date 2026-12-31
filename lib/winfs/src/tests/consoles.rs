@@ -303,18 +303,18 @@ fn a_key_sends_a_note_to_the_group_that_asked() {
     assert!(client.start_read(7, NOTES).is_empty());
     assert_eq!(client.start_read(8, NOTES), [say(8, "file in use")]);
     assert!(client.start_read(9, cons).is_empty());
-    assert_eq!(client.press("ca|c\x03|"), [say(7, "interrupt 41")]);
+    assert_eq!(client.press("ca|c\x03|"), [say(7, "interrupt 41 1")]);
     client.press("c\x7f|c\x03|c\x03|c\x7f|");
     client.put(root, "consctl", "notegroup 42\n").unwrap();
     client.press("c\x03|");
     let mut next = || client.start_read(7, NOTES);
-    assert_eq!(next(), [say(7, "hangup 41")]);
-    assert_eq!(next(), [say(7, "interrupt 41")], "two that are the same are one");
-    assert_eq!(next(), [say(7, "interrupt 42")]);
+    assert_eq!(next(), [say(7, "hangup 41 1")]);
+    assert_eq!(next(), [say(7, "interrupt 41 1")], "two that are the same are one");
+    assert_eq!(next(), [say(7, "interrupt 42 1")]);
     assert!(next().is_empty());
     assert_eq!(replies(&client.send(9, &T::Flush { oldtag: 7 })), [(9, R::Flush)]);
     client.press("c\x03|");
-    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 42")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 42 1")]);
 }
 
 /// The keys of notes drop what was typed in their own window before them, for a read that
@@ -354,7 +354,7 @@ fn a_window_that_is_deleted_hangs_up_on_its_programs() {
     assert!(client.start_read(7, NOTES).is_empty(), "the programs of the first closed it");
     let ctl = [1, 2].map(|at: usize| client.open(windows[at][0], "wctl", OWRITE).unwrap());
     let out = client.send(9, &write(ctl[0], b"delete"));
-    assert_eq!(read_replies(&out), [say(9, "6"), say(7, "hangup 42")]);
+    assert_eq!(read_replies(&out), [say(9, "6"), say(7, "hangup 42 2")]);
     client.write(ctl[1], "delete").unwrap();
     assert!(client.start_read(7, NOTES).is_empty(), "nobody asked for the notes of the last");
 }
@@ -362,9 +362,9 @@ fn a_window_that_is_deleted_hangs_up_on_its_programs() {
 #[test]
 fn a_read_of_notes_has_room_for_one() {
     let mut client = with_notes();
-    let short = T::Read { fid: NOTES, offset: 0, count: 31 };
+    let short = T::Read { fid: NOTES, offset: 0, count: 47 };
     assert_eq!(client.call(&short).unwrap_err(), input::ERR_SMALL);
-    assert!(client.send(7, &T::Read { fid: NOTES, offset: 0, count: 32 }).is_empty());
+    assert!(client.send(7, &T::Read { fid: NOTES, offset: 0, count: 48 }).is_empty());
 }
 
 #[test]
@@ -483,7 +483,7 @@ fn read_anew(client: &mut Client, tag: u16, cons: u32) -> Vec<(u16, String)> {
 /// The read that the note is to end does not get it.
 #[test]
 fn a_line_after_a_note_is_read_when_that_is_sent() {
-    for (key, note) in [("c\x03|", "interrupt 41"), ("c\x7f|", "hangup 41")] {
+    for (key, note) in [("c\x03|", "interrupt 41 1"), ("c\x7f|", "hangup 41 1")] {
         for (keys, line) in [("cb|c\n|", "b\n"), ("c\x04|", "")] {
             for (is_first, is_one_message) in [(true, true), (true, false), (false, true)] {
                 let (mut client, [_, cons]) = with_group();
@@ -513,7 +513,7 @@ fn a_line_after_a_note_is_read_when_that_is_sent() {
     let consctl = client.open(root, "consctl", OWRITE).unwrap();
     client.write(consctl, "rawon").unwrap();
     assert!(client.press("cr|c\x03|").is_empty());
-    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41 1")]);
     assert!(client.start_read(7, NOTES).is_empty());
     assert_eq!(read_anew(&mut client, 9, cons), [say(9, "r\x03")]);
     client.press("cs|");
@@ -531,9 +531,9 @@ fn a_note_holds_up_its_window_alone() {
     assert_eq!(client.press("cb|c\n|"), [say(10, "b\n")]);
     assert!(client.start_read(10, second).is_empty());
     assert!(client.press("c\x03|cc|c\n|").is_empty(), "the same group, by another window");
-    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
-    assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41")]);
-    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41 1")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41 1")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41 2")]);
     assert_eq!(read_anew(&mut client, 9, first), [say(9, "a\n")]);
     assert!(read_anew(&mut client, 10, second).is_empty(), "its own note is not out");
     assert_eq!(client.start_read(7, NOTES), [say(10, "c\n")]);
@@ -542,7 +542,7 @@ fn a_note_holds_up_its_window_alone() {
     client.put(root, "wctl", "top").unwrap();
     client.put(root, "wctl", "current").unwrap();
     client.start_read(9, first);
-    assert_eq!(client.press("c\x03|cd|c\n|"), [say(7, "interrupt 41")]);
+    assert_eq!(client.press("c\x03|cd|c\n|"), [say(7, "interrupt 41 1")]);
     client.point(20, 40, 1);
     client.point(20, 40, 0);
     assert!(!client.drain(mouse).is_empty(), "the mouse is held up");
@@ -560,7 +560,7 @@ fn a_read_that_no_note_ends_goes_on() {
         let (mut client, [_, cons]) = with_group();
         client.server.set_time(start);
         client.press("c\x03|ca|c\n|cb|c\n|cc|c\n|cd|c\n|");
-        assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+        assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41 1")]);
         assert_eq!(client.start_read(10, cons), [], "the note is not out");
         client.server.set_time(start.wrapping_add(20));
         assert_eq!(client.start_read(7, NOTES), [say(10, "a\n")]);
@@ -579,7 +579,7 @@ fn a_note_passes_over_no_read_of_another_window() {
     client.press("c\x03|");
     let [_, second] = with_console(&mut client);
     assert!(client.start_read(10, second).is_empty());
-    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41 1")]);
     assert_eq!(client.press("cb|c\n|"), [say(10, "b\n")]);
 }
 
@@ -670,8 +670,8 @@ fn a_read_that_is_held_up_can_end() {
     let ctl = client.open(root, "wctl", OWRITE).unwrap();
     let out = client.send(8, &write(ctl, b"delete"));
     assert_eq!(read_replies(&out), [say(10, "window is gone"), say(8, "6")]);
-    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41")]);
-    assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "interrupt 41 1")]);
+    assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41 1")]);
     assert!(client.start_read(7, NOTES).is_empty());
 
     let (mut client, [_, cons]) = with_group();
@@ -688,6 +688,8 @@ fn a_read_that_is_held_up_can_end() {
 struct Model {
     /// The tags that have no answer yet, those of reads of `cons` with their window.
     waiting: BTreeMap<u16, Option<u64>>,
+    /// The number that the server gives each window.
+    numbers: BTreeMap<u64, usize>,
     /// The windows that a fid of `consctl` holds raw.
     raw: BTreeSet<u64>,
     is_closed: bool,
@@ -733,7 +735,7 @@ impl Model {
         {
             let (pid, note) = self.queued.remove(0);
             self.sending = Some(pid);
-            given = Some((tag, format!("{note} {pid}")));
+            given = Some((tag, format!("{note} {pid} {}", self.numbers[&pid])));
             let reads = self.waiting.iter().filter(|(_, window)| **window == Some(pid));
             self.noted.extend(reads.map(|(tag, _)| *tag));
         }
@@ -801,6 +803,7 @@ fn every_request_has_one_answer() {
                 let consctl = client.open(root, "consctl", OWRITE).unwrap();
                 let pid = round;
                 client.write(consctl, &format!("notegroup {pid}")).unwrap();
+                model.numbers.insert(pid, model.numbers.len() + 1);
                 windows.push(Opened { pid, cons, consctl, fids: vec![cons, consctl, root] });
             }
             let at = random.below(windows.len());
@@ -816,7 +819,7 @@ fn every_request_has_one_answer() {
                     write(windows[at].fids[0], &data)
                 }
                 5 if random.below(8) == 0 => T::Clunk { fid: NOTES },
-                5 => T::Read { fid: NOTES, offset: 0, count: 40 },
+                5 => T::Read { fid: NOTES, offset: 0, count: 48 },
                 6 => {
                     let key = random.below(5);
                     let last = windows.last().unwrap().pid;
@@ -887,5 +890,48 @@ fn every_request_has_one_answer() {
             answered.for_each(|tag| assert!(model.waiting.remove(&tag).is_some(), "{tag}"));
         }
         assert!(model.waiting.is_empty(), "{:?} have no answer", model.waiting);
+    }
+}
+
+/// A process has a window's file open if the kernel's line for a descriptor has the number of that, and
+/// of the server's connection, whatever the file is called there.
+#[test]
+fn a_process_uses_the_window_whose_files_it_has_open() {
+    let mut client = Client::new();
+    let roots = [(); 2].map(|()| with_console(&mut client)[0]);
+    let mut number = |root: u32, name: &str| {
+        let walk = T::Walk { fid: root, newfid: 999, names: Names::new(&[name]).unwrap() };
+        let out = client.send(1, &walk);
+        let R::Walk { qids } = replies(&out)[0].1 else { panic!("there is no such file") };
+        let number = qids.as_slice()[0].path;
+        client.clunk(999);
+        number
+    };
+    let [cons, wctl] = ["cons", "wctl"].map(|name| number(roots[1], name));
+    let first = number(roots[0], "cons");
+    let line = |connection: u64, path: u64, name| {
+        let letter = if connection == 0 { 'c' } else { 'M' };
+        format!("  5 rw {letter}   12 ({path:016x} 0 00)  8192      345 {connection:>4} {name}\n")
+    };
+    let null = "  0 r  c    0 (0000000000000003 0 00)  8192        0    0 /dev/null\n";
+    for (path, name) in [(cons, "/dev/cons"), (wctl, "/mnt/2/wctl"), (cons, "/tmp/other name")] {
+        let files = format!("/usr/ann\n{null}{}{null}", line(57, path, name));
+        assert!(crate::has_open(&files, 2, 57), "{name}");
+        assert!(!crate::has_open(&files, 1, 57) && !crate::has_open(&files, 3, 57), "{name}");
+        assert_eq!([0, 5, 6].map(|fd| crate::connection(&files, fd)), [None, Some(57), None]);
+    }
+    for (files, what) in [
+        (String::new(), "nothing"),
+        ("/usr/ann\n".into(), "no file"),
+        (line(57, cons, "/dev/cons"), "a directory called like a line"),
+        (format!("/\n{}", line(0, cons, "/dev/cons")), "a device"),
+        (format!("/\n{}", line(57, first, "/dev/cons")), "another window"),
+        (format!("/\n{}", line(58, cons, "/dev/cons")), "another server"),
+        (format!("/\n{}", line(58, cons, "57 /dev/cons 57")), "another server's file of that name"),
+        (format!("/\n{}", line(57, cons & !15, "/mnt/2")), "the directory of the window"),
+        (format!("/\n{}", line(57, 3, "/mnt/mouse")), "a file of no window"),
+        (format!("/\n{}", line(57, cons | 1 << 40, "/dev/cons")), "a number too large"),
+    ] {
+        assert!(!crate::has_open(&files, 2, 57), "{what}");
     }
 }

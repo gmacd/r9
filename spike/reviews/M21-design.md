@@ -251,3 +251,84 @@ All tried. `^` is the click. The program cuts the word at blanks, as a window do
 ## What was done about it
 
 By the author, 2026-12-30: all changes are accepted, and `reference/plumber.md` says at its section 7 that they hold where the two differ. They are worked into the sheet, and that is read again, before M21-T2 and T4 begin.
+
+2026-12-31: worked into section 7 of the sheet, which was written anew. There `rules`, `trial` and `one` are as said here, and what M20, M23-T2 and M18 changed is in it too.
+
+## The second reading
+
+2026-12-31, of the new section 7 and of T1 and T3, by an agent that had seen neither. Verdict: T1 fit to merge, T3 for `acme` too; T2 and T4 not ready to write from the text.
+
+| Finding | What was done |
+|---|---|
+| A dozen places in 7.3 where two authors would differ: quotes and variables in `add`, values that can't be packed, `$3` without a value, a bad `click`, the limit of steps, names that are empty | each is said now |
+| A child that matches also started programs, so two clicks could start two editors | the child only answers, and the plumber decides |
+| `acme` and the plumber gave up at the same 2 s, so a click could act twice | 3 s for `acme`, and it flushes its write first |
+| In `LiveServer` a read that waits held up a write to the same open file | mended, with a test |
+| `> send` truncates, which was refused | it changes nothing |
+| `one/edit` stays taken while a child has the descriptor | `OCEXEC`, and the children close it |
+| 11 of 20 mutations of T1 and T3 survived | a test for each |
+
+It ran the first review's rules on 52 of its texts with a pattern matcher of its own: all agree with the tables.
+
+## The review of the rules (T2)
+
+2026-12-31, by an agent that wrote a second parser and matcher from the design alone: 3 million random files of rules gave the same as the code. It found no way for a text to become an argument, an attribute, a program or a file that 7.3 forbids. Not fit to merge as it was:
+
+| Finding | What was done |
+|---|---|
+| A word of 1000 letters before the click was refused as too slow, by the design's own search | the search goes on where a match ended; 7.3 says so |
+| Names of ports with quotes didn't read back | quoted |
+| A message whose attributes grow by quotes couldn't be packed, and went on all the same | refused at the start |
+| Files that include each other 30 times each took time without limit, and so did a word of many variables | all files read are counted, and variables too |
+| 356 MB while a set was tried | the lines are checked at each change |
+| What wasn't held any more was counted, so good rules were refused | only what is held |
+| `add` told wrong lines for a second write, and ports were lost with new rules | a first line, `only_ports` |
+| 21 of 61 mutations survived | tests for those that matter |
+
+## The review of the plumber (T4)
+
+2026-12-31, by an agent that hadn't seen it, with probes on `virt`. The state machine held up; the processes around it did not. Not fit to merge as it was:
+
+| Finding | What was done |
+|---|---|
+| A program killed with its group while it printed left half a message in the plumber's pipe, which then hung for good | the kernel puts a write of up to 8 KiB in a pipe whole or not at all; a started program has a note group of its own |
+| Looks at a file server that has stopped didn't end when killed, and took all pipes of the machine | they count until they are gone |
+| When the process that takes the requests was killed, every client hung | another waits for its end; a start gives up on a post after 5 s |
+| Two plumbers started at once could both run | a post is made only if there is none, and a number is taken only if another user has the name |
+| Any failed mount counted as a plumber that had ended, whose post was removed | only a closed connection does |
+| A program that printed after the plumber's end was ended by a note | what programs print is read until the last of them ends |
+| Each running program cost a pipe | one for all |
+| `trial` gave control characters as they were | marks, as in `log` |
+| The command said success when the plumber failed at its start | it waits until that is over |
+| 42 of 79 mutations survived | tests for those that matter |
+
+Left as it is: between the look at a dead post and its removal another plumber can post there. Its post is removed then, and it ends, as nobody can reach it; the other one stays.
+
+What users can see of each other: the arguments of a program are public in `/proc`, so a text that a rule gives to a program can be read there by others.
+
+### The second look
+
+2026-12-31, by the same agent, at the mends. They held, and the pipe is fit to merge (S-126). In the plumber it found:
+
+| Finding | What was done |
+|---|---|
+| A look that answered just as its time ran out kept its place for good; after four of them every message was refused | a look that has answered counts as gone |
+| Two plumbers started at once while another user has the name both gave up | the first post stays |
+| Without the process that waits for the one that takes the requests, some went on after the end | that one tells its end too |
+| `gone` needed `/proc` | `#p`, as the kill |
+| A program that prints ends when all processes of the plumber were killed | left so, and in the manual page |
+
+It also saw that a plumber which lost its post ends within 50 ms.
+
+### The third look
+
+2026-12-31, by an agent that hadn't seen the plumber, at the mends since the second look. It went through every order of answer, time limit, close, kill and end, and found no place that is lost any more. Not fit all the same:
+
+| Finding | What was done |
+|---|---|
+| With one look that hung, the 128th message after it got the same token: the plumber read from the wrong pipe, and stood still for 5 s | a token that a look has isn't given again |
+| Two plumbers started at once could still both run: the number of a post was taken before the post was there, so the later one could have the lower number | `devsrv` takes a new number if a higher one is there; a test with a switch at every point |
+| The test of the lost place didn't fail without the mend | what a kill finds is decided in `lib/plumber`, and the test fails without it |
+| Any error of a stat counted as the end of a process | only that it doesn't exist |
+| The selftest rarely started two without a post of one that ended | each second time |
+| An error after the post left it there | removed |

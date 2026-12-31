@@ -127,8 +127,8 @@ enum Link {
     Kbd,
     /// A read waits for a press that a script is for, and `none` is written when there is none.
     Start,
-    /// A read waits for a note that a key sends, and gives it and a process of the group that
-    /// it is for.
+    /// A read waits for a note that a key sends, and gives it, a process of the group that it is
+    /// for, and the window.
     Notes,
 }
 
@@ -182,8 +182,8 @@ impl Node {
             Node::Shared(Shared::Groups) => (12, 0),
             Node::Links => (1, QTDIR),
             Node::Link(link) => (2 + link as u64, 0),
-            Node::Window(id) => (u64::from(id) << 4, QTDIR),
-            Node::File(id, kind) => (u64::from(id) << 4 | (kind as u64 + 1), 0),
+            Node::Window(id) => (u64::from(id) << KIND_BITS, QTDIR),
+            Node::File(id, kind) => (u64::from(id) << KIND_BITS | (kind as u64 + 1), 0),
         };
         Qid { path, version: 0, ty }
     }
@@ -198,6 +198,38 @@ impl Node {
             _ => None,
         }
     }
+}
+
+/// How many low bits of a file's number say which of its window's files it is.
+const KIND_BITS: u32 = 4;
+
+/// The connection and the number of the file of each descriptor in `files`, which is what the `fd` of a
+/// process in `/proc` says.  The connection is 0 for a file that isn't mounted.
+fn mounted(files: &str) -> impl Iterator<Item = (u64, u64, u64)> {
+    files.lines().skip(1).filter_map(|line| {
+        let mut words = line.split_ascii_whitespace();
+        let fd = words.next()?.parse().ok()?;
+        let path = u64::from_str_radix(words.nth(3)?.strip_prefix('(')?, 16).ok()?;
+        Some((fd, words.nth(4)?.parse().ok()?, path))
+    })
+}
+
+/// The number of the connection by which a process has its descriptor `fd`, by its `files` as
+/// [`has_open`] takes them.
+pub fn connection(files: &str, fd: u64) -> Option<u64> {
+    let found = mounted(files).find(|&(other, ..)| other == fd);
+    found.map(|(_, connection, _)| connection).filter(|&connection| connection != 0)
+}
+
+/// Whether a process has a file of `window` open, of the server at the other end of `connection`.
+/// `files` is what its `fd` in `/proc` says.  Whoever writes to a `consctl` can name any process, and
+/// this tells one that uses the window.  A server can give its files any numbers, but the kernel
+/// numbers the connections.
+pub fn has_open(files: &str, window: u32, connection: u64) -> bool {
+    let dir = u64::from(window) << KIND_BITS;
+    mounted(files).any(|(_, by, path)| {
+        by == connection && path != dir && path >> KIND_BITS == u64::from(window)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -228,6 +260,8 @@ struct Flip {
 
 /// The server of one connection and the windows.
 pub struct Server<M: Memory> {
+    /// The user whose files they are, and who alone can attach.
+    owner: String,
     pub(crate) desk: Desk<M>,
     fids: BTreeMap<u32, Fid>,
     msize: usize,
@@ -254,9 +288,10 @@ pub struct Server<M: Memory> {
 }
 
 impl<M: Memory> Server<M> {
-    /// A server without windows, for a screen of `width` by `height` pixels.
-    pub fn new(memory: M, width: usize, height: usize) -> Server<M> {
+    /// A server of `owner`'s without windows, for a screen of `width` by `height` pixels.
+    pub fn new(memory: M, width: usize, height: usize, owner: &str) -> Server<M> {
         Server {
+            owner: owner.into(),
             desk: Desk::new(memory, width, height),
             fids: BTreeMap::new(),
             msize: MSIZE,
@@ -367,7 +402,7 @@ impl<M: Memory> Server<M> {
         let reply = match *request {
             T::Version { msize, version } => self.version(msize, version, out)?,
             T::Auth { .. } => return Err(ERR_NOAUTH),
-            T::Attach { fid, afid, aname, .. } => self.attach(fid, afid, aname)?,
+            T::Attach { fid, afid, uname, aname } => self.attach(fid, afid, uname, aname)?,
             T::Flush { oldtag } => self.flush(oldtag, out),
             T::Walk { fid, newfid, ref names } => self.walk(fid, newfid, names.as_slice())?,
             T::Open { fid, mode } => self.open(fid, mode)?,
@@ -409,7 +444,8 @@ impl<M: Memory> Server<M> {
                 let Fid { node, owned, .. } = self.fid(fid)?;
                 let is_root = node.is_dir() && owned.is_some();
                 self.stat(node, |stat| {
-                    stat.encode_to(if is_root { "/" } else { &stat.name }, data)
+                    let name = if is_root { "/" } else { &stat.name };
+                    stat.encode_to(name, &self.owner, data)
                 })??;
                 R::Stat { stat: Stat::decode(data)? }
             }
@@ -476,12 +512,21 @@ impl<M: Memory> Server<M> {
     }
 
     /// Attach the tree that `spec` asks for, which may be a new window.
-    fn attach(&mut self, fid: u32, afid: u32, spec: &str) -> Result<R<'static>, &'static str> {
+    fn attach(
+        &mut self,
+        fid: u32,
+        afid: u32,
+        user: &str,
+        spec: &str,
+    ) -> Result<R<'static>, &'static str> {
         if !self.has_version {
             return Err(ERR_NOVERSION);
         }
         if afid != NOFID {
             return Err(ERR_NOAUTH);
+        }
+        if user != self.owner {
+            return Err(ERR_PERM);
         }
         self.check_new_fid(fid)?;
         let (node, owned) = match spec.trim().split_once(' ').unwrap_or((spec.trim(), "")) {
@@ -846,7 +891,7 @@ impl<M: Memory> Server<M> {
         let mut record = Vec::new();
         while let Some(node) = self.child(dir.node, dir.index)? {
             record.clear();
-            self.stat(node, |stat| stat.encode_to(&stat.name, &mut record))??;
+            self.stat(node, |stat| stat.encode_to(&stat.name, &self.owner, &mut record))??;
             if data.len() + record.len() > count {
                 if data.is_empty() {
                     return Err(ERR_COUNT);
@@ -1169,8 +1214,8 @@ struct Record {
 }
 
 impl Record {
-    /// Add the record as it is on the wire, of a file called `name`, to `data`.
-    fn encode_to(&self, name: &str, data: &mut Vec<u8>) -> Result<(), &'static str> {
+    /// Add the record as it is on the wire, of a file of `owner`'s called `name`, to `data`.
+    fn encode_to(&self, name: &str, owner: &str, data: &mut Vec<u8>) -> Result<(), &'static str> {
         let stat = Stat {
             ty: 0,
             dev: 0,
@@ -1180,9 +1225,9 @@ impl Record {
             mtime: 0,
             length: self.length,
             name,
-            uid: "wsys",
-            gid: "wsys",
-            muid: "wsys",
+            uid: owner,
+            gid: owner,
+            muid: owner,
         };
         let start = data.len();
         data.resize(start + stat.encoded_len()?, 0);

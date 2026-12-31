@@ -17,6 +17,7 @@ mod bootfs;
 mod config;
 mod cross;
 mod cuts;
+mod device;
 mod disk;
 mod doom;
 mod expect;
@@ -409,6 +410,19 @@ fn main() {
             clap::arg!(-r --repair "Repair what can be repaired"),
             clap::arg!(<image> "The image").value_parser(clap::value_parser!(PathBuf)),
         ]))
+        .subcommand(
+            clap::Command::new("give")
+                .about("Gives all files of an image or a card to a user, and makes /adm new")
+                .args(&[
+                    clap::arg!(-w --write "Do it, and don't only say what would be done"),
+                    clap::arg!(--size <bytes> "The size of the card, which must be right")
+                        .required(false)
+                        .value_parser(clap::value_parser!(u64)),
+                    clap::arg!(<user> "The user, who then owns the machine"),
+                    clap::arg!(<image> "The image or card, which nothing may use")
+                        .value_parser(clap::value_parser!(PathBuf)),
+                ]),
+        )
         .subcommand(image_command())
         .subcommand(cuts_command())
         .subcommand(stop_check_command())
@@ -455,6 +469,12 @@ fn main() {
             let image = m.get_one::<PathBuf>("image").unwrap();
             disk::fsck(image, m.get_flag("repair"), &mut io::stdout())
                 .map(|summary| println!("{summary}"))
+        }
+        Some(("give", m)) => {
+            let image = m.get_one::<PathBuf>("image").unwrap();
+            let user = m.get_one::<String>("user").unwrap();
+            let size = m.get_one::<u64>("size").copied();
+            disk::give(image, user, m.get_flag("write"), size, &mut io::stdout())
         }
         Some(("image", m)) => make_card(m),
         Some(("cuts", m)) => {
@@ -1410,7 +1430,7 @@ struct TestStep {
 }
 
 /// The packages whose tests run on the host.
-const TESTED: [&str; 30] = [
+const TESTED: [&str; 33] = [
     "port",
     "ninep",
     "heap",
@@ -1433,12 +1453,15 @@ const TESTED: [&str; 30] = [
     "bc",
     "tar",
     "man",
+    "password",
     "diskfs",
     "disktable",
     "fileserver",
     "cformat",
     "debug",
     "doomport",
+    "plumb",
+    "plumber",
     "usb",
     "xtask",
 ];
@@ -1545,6 +1568,8 @@ impl TestStep {
         runs.push((strings(&["--package", "cformat"]), vec![]));
         runs.push((strings(&["--package", "debug"]), vec![]));
         runs.push((strings(&["--package", "doomport"]), vec![]));
+        runs.push((strings(&["--package", "plumb"]), vec![]));
+        runs.push((strings(&["--package", "plumber"]), vec![]));
         runs.push((strings(&["--package", "usb"]), vec![]));
         runs.push((strings(&["--package", arch, "--bins", "--target", target]), vec![]));
         runs

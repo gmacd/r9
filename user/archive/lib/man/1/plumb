@@ -1,0 +1,59 @@
+.TH PLUMB 1
+.SH NAME
+plumb \- send a message to the plumber
+.SH SYNOPSIS
+.B plumb
+[
+.B -n
+] [
+.BI -a " attributes"
+] [
+.BI -d " port"
+] [
+.BI -s " source"
+] [
+.BI -t " type"
+] [
+.BI -w " directory"
+]
+.I text ...
+.PP
+.B plumb -i
+[
+.I options
+]
+.SH DESCRIPTION
+.I Plumb
+sends the text, its words joined with blanks, to the plumber, whose rules say which program gets it.
+When none takes it the error says why.
+.TP
+.B -n
+Send nothing, and print which rules would take the text, by file and line, and what they would do.
+For each one before them it prints what didn't fit.
+.TP
+.B -i
+Send all of the input, to be shown as it is.
+.TP
+.B -a
+Add these attributes, each a name, an equals sign and a value.
+.TP
+.B -d
+Send it to this port if no rule takes it, and try no rules for other ports.
+.TP
+.B -s
+Say that it is from this program, and not from
+.BR plumb .
+.TP
+.B -t
+Say that it is of this type, and not
+.BR text .
+.TP
+.B -w
+Look for files from this directory, and not from the current one.
+.SH EXAMPLES
+.TP
+.L "plumb main.rs:12"
+.TP
+.L "plumb -n main.rs:12"
+.SH SEE ALSO
+.IR plumber (4)

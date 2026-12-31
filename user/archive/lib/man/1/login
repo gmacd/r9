@@ -1,0 +1,69 @@
+.TH LOGIN 1
+.SH NAME
+login \- let a user in
+.SH SYNOPSIS
+.B login
+[
+.I name
+]
+.SH DESCRIPTION
+.I Login
+asks for a name, if it isn't given, and for the password of that user, of which it shows nothing.
+If it is right, a shell of that user runs until it ends.
+If not,
+.I login
+waits two seconds and ends.
+It doesn't say whether the name or the password was wrong.
+.L ^C
+while the password is typed ends it, but doesn't shorten that wait.
+A user without a home, or whose home is somebody else's or can't be seen by them, isn't let in, but for the owner
+of the disk:
+.IR newuser (1)
+makes a home.
+Only the owner of the machine can run it.
+.PP
+The shell gets nothing of its caller's but the descriptors 0 to 2.
+Its environment has only
+.LR user ,
+.LR home ,
+.L path
+and
+.LR service ,
+and its name space is made by the lines of
+.BR /boot/lib/namespace ,
+see
+.IR namespace (6).
+It starts in the user's home and reads
+.BR lib/profile ,
+as
+.IR rc (1)
+says.
+.PP
+The disk has to be posted as
+.BR /srv/disk .
+.I Login
+lets nobody in if others than
+.B adm
+and the owner of the disk can have changed the lists in
+.BR /adm ,
+or can read the passwords.
+.SH FILES
+.TF /n/disk/adm/users
+.TP
+.B /n/disk/adm/keys
+the passwords, see
+.IR passwd (1)
+.TP
+.B /n/disk/adm/users
+who can log in
+.SH SEE ALSO
+.IR none (1),
+.IR passwd (1),
+.IR newuser (1),
+.IR rc (1)
+.SH BUGS
+Nothing proves that a prompt is that of
+.IR login :
+a program that is still running can print the same and read what is typed.
+.PP
+What the user started and left running goes on after the shell has ended.

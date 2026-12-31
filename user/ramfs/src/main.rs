@@ -5,6 +5,10 @@
 //! once that is done.  The files may take 64 megabytes, or what `-m` says, with
 //! what it takes to keep track of them; past that the tree is full.
 //!
+//! A file belongs to who makes it, and the directory `old` to who ran the command: others can make
+//! no files there until `chmod` lets them.  Who may do what goes by the owner, the group and the mode, as
+//! `fileserver` says.
+//!
 //! The server is a child, which answers one request at a time.  It ends when nothing is
 //! mounted from it, it is not posted, and nobody has a file of it open, as a program that was
 //! started from it has its own for as long as it runs.  The files end with it.
@@ -48,7 +52,7 @@ extern "C" fn main() {
     let (what, started) = match name {
         Some(name) => {
             let path = format!("/srv/{name}");
-            let started = start(budget).and_then(|server| libr9::post_server(&server, name));
+            let started = start(budget).and_then(|server| libr9::post_server(&server, name, 0o600));
             (path, started)
         }
         None => {
@@ -68,10 +72,11 @@ extern "C" fn main() {
 /// Start the server, with `budget` bytes for the files, and return the connection
 /// to it.
 fn start(budget: usize) -> Result<File, Error> {
+    let owner = libr9::own_user()?;
     libr9::start_server(&[], |connection| {
         let mut clock = Clock::open();
         let read = |buf: &mut [u8]| connection.read(buf).ok();
-        memfs::serve(budget, || clock.now(), read, |buf| connection.write(buf).is_ok())
+        memfs::serve(budget, &owner, || clock.now(), read, |buf| connection.write(buf).is_ok())
     })
 }
 

@@ -682,10 +682,15 @@ fn a_mount_says_whose_it_is() {
     let mut roots = Vec::from([mount(&conn)]);
     for name in ["ann", "none"] {
         let user = crate::proc::User::new(name.as_bytes()).expect("a name");
+        assert!(check_change(&roots[0]).is_ok() == (name == "ann"));
         crate::proc::become_user(user).expect("it may");
         roots.push(mount(&conn));
     }
-    drop(open(&roots[0], "f1", OREAD).expect("it opens"));
+    let files = [0, 1, 2].map(|at| open(&roots[at], "f1", OREAD).expect("it opens"));
+    let may_change = files.each_ref().map(|file| check_change(file).is_ok());
+    assert_eq!(may_change, [false, false, true]);
+    assert_eq!((check_change(&files[0]), check_change(&conn)), (Err(dev::ERR_PERM), Ok(())));
+    drop(files);
     let names = server(&conn, |server| {
         let name = |sent: &Vec<u8>| match T::decode(sent).expect("sent").1 {
             T::Attach { uname, .. } => Some(uname.to_string()),
@@ -887,6 +892,9 @@ fn mounts_of_one_connection_share_a_session() {
     };
     assert_eq!((versions(&conn), sessions()), (1, 1));
     let file = walk(&two, "f1").expect("it walks");
+    let number = session_number(&one);
+    assert!(number != 0 && [&two, &file].map(|chan| session_number(chan)) == [number; 2]);
+    assert_eq!(session_number(&conn), 0);
     drop((one, two));
     assert_eq!(sessions(), 1);
     assert_eq!(name_of(&file), Ok("n1".into()));
@@ -896,6 +904,8 @@ fn mounts_of_one_connection_share_a_session() {
 
     let root = mount(&conn);
     assert_eq!(versions(&conn), 2);
+    assert_ne!(session_number(&root), number);
+    assert_eq!(attach(&conn, "d1\n").err(), Some(crate::dev::ERR_BADCHAR));
     assert_eq!(name_of(&walk(&root, "f2").expect("it walks")), Ok("n2".into()));
     drop(root);
     assert_over(conn);

@@ -645,7 +645,7 @@ fn a_press_beside_a_popup_hangs_up_on_its_program() {
         } else {
             drag(&mut client, &[(5, 5, 1), (5, 5, 0)]);
         }
-        assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41")]);
+        assert_eq!(client.start_read(7, NOTES), [say(7, "hangup 41 1")]);
         assert_eq!(client.open(root, "wctl", OREAD).unwrap_err(), "window is gone");
     }
 }

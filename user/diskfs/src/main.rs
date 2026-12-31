@@ -35,6 +35,11 @@
 //! `diskfs -g user,... new file` gives all files of the users and groups listed to the user `new`, and
 //! says how many those were.  It serves nothing, and wants a file system that needs no repair.
 //!
+//! `diskfs -O user file` gives a whole disk from before r9 had users to `user`, with a new `/adm`, and
+//! serves nothing, so that nobody can act in between.  It repairs the file system first.  When it is
+//! cut short the disk has no `/adm`, and it can be done again.  `diskfs -o user file` changes nothing
+//! and says what that would do.
+//!
 //! The server is a child, which answers one request at a time.  It ends when nothing is
 //! mounted from it, it is not posted, and nobody has a file of it open, as a program that was
 //! started from it has its own for as long as it runs.  Every change is on the disk before its reply is
@@ -87,12 +92,13 @@ const ERR_LOCKED: &str = "needs a repair, but the disk can only be read";
 extern "C" fn main() {
     let mut flags = libr9::flags();
     let (mut name, mut is_repair, mut format) = (None, false, None);
-    let (mut has_checks, mut givers) = (true, None);
+    let (mut has_checks, mut givers, mut heir) = (true, None, None);
     while let Some(flag) = flags.next_flag() {
         match flag {
             's' => name = Some(flags.value().unwrap_or_else(|| usage())),
             'a' => has_checks = false,
             'g' => givers = Some(flags.value().unwrap_or_else(|| usage())),
+            'o' | 'O' => heir = Some((flags.value().unwrap_or_else(|| usage()), flag == 'O')),
             'r' => is_repair = true,
             'f' => format = format.or(Some(false)),
             'F' => format = Some(true),
@@ -103,19 +109,23 @@ extern "C" fn main() {
     let owner = givers.map(|_| names.next().unwrap_or_else(|| usage()));
     let (Some(file), None) = (names.next(), names.next()) else { usage() };
     let serves = is_repair || name.is_some() || !has_checks;
-    let done = match (format, givers.zip(owner)) {
-        (Some(_), Some(_)) => usage(),
-        (Some(_), _) | (_, Some(_)) if serves => usage(),
-        (Some(is_forced), _) => make(file, is_forced),
-        (_, Some((givers, owner))) => give(file, givers, owner),
-        _ => start(file, is_repair, has_checks, name),
+    let done = match (format, givers.zip(owner), heir) {
+        (None, None, None) => start(file, is_repair, has_checks, name),
+        _ if serves => usage(),
+        (Some(is_forced), None, None) => make(file, is_forced),
+        (None, Some((givers, owner)), None) => give(file, givers, owner),
+        (None, None, Some((user, is_done))) => hand_over(file, user, is_done),
+        _ => usage(),
     };
     done.unwrap_or_else(|err| libr9::fail(file, err))
 }
 
 /// Say how the command is used and exit.
 fn usage() -> ! {
-    libr9::usage("diskfs [-ar] [-s name] file | diskfs -f|-F file | diskfs -g user,... new file")
+    libr9::usage(
+        "diskfs [-ar] [-s name] file | diskfs -f|-F file | diskfs -g user,... new file | \
+         diskfs -o|-O user file",
+    )
 }
 
 /// Make an empty file system in `file`, in place of one that is there if `is_forced`.
@@ -138,6 +148,29 @@ fn give(file: &str, givers: &str, owner: &str) -> Result<(), Error> {
     let givers: Vec<&str> = givers.split(',').collect();
     let given = Fs::mount(disk)?.give(&givers, owner)?;
     libr9::println!("diskfs: {file}: files given to {owner}: {given}");
+    Ok(())
+}
+
+/// Say what it takes to give the whole disk in `file` to `user`, and do it if `is_done`.  It is opened
+/// to be written in both cases, which a partition that is served refuses.
+fn hand_over(file: &str, user: &str, is_done: bool) -> Result<(), Error> {
+    let mut disk = Disk::open(file, true)?;
+    let needs_repair = match check(file, &mut disk, is_done) {
+        Err(err) if err == ERR_REPAIR && !is_done => true,
+        checked => checked.map(|_| false)?,
+    };
+    let mut fs = Fs::mount(disk)?;
+    let mut does =
+        if is_done { fs.hand_over(user, Clock::open().now())? } else { fs.plan_hand_over(user)? };
+    let start = format!("diskfs: {file}: ");
+    if needs_repair {
+        libr9::println!("{start}would repair the file system first, which may change the numbers");
+    }
+    does.is_complete &= !needs_repair;
+    libr9::print!("{}", does.describe(&start, user, is_done));
+    if !is_done && !does.is_complete {
+        libr9::println!("{start}nothing is changed: copy the disk, then -O does it");
+    }
     Ok(())
 }
 
@@ -196,10 +229,10 @@ fn start(file: &str, is_repair: bool, has_checks: bool, name: Option<&str>) -> R
         server.set_groups(groups.unwrap_or_default());
         let read = |buf: &mut [u8]| connection.read(buf).ok();
         let served = fileserver::serve(&mut server, read, |buf| connection.write(buf).is_ok());
-        let flushed = server.tree_mut().device_mut().flush();
+        let flushed = server.tree_mut().flush();
         served.and(flushed)
     })?;
-    libr9::post_server(&server, &name)
+    libr9::post_server(&server, &name, if has_checks { 0o666 } else { 0o600 })
 }
 
 /// Print `text` at the console, as a server has no other output.

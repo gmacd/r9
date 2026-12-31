@@ -81,7 +81,7 @@ impl Files {
             input.write(b"o")?;
             result
         })?;
-        Ok(Files { pipe, reader, server: Server::default(), replies: Vec::new() })
+        Ok(Files { pipe, reader, server: Server::new(&libr9::own_user()?), replies: Vec::new() })
     }
 
     /// Whether requests can still come.
@@ -104,13 +104,13 @@ impl Files {
     }
 
     /// Have the windows be as if no program had the files.
-    pub fn end(&mut self, session: &mut Session) {
-        self.server.end(session);
+    pub fn end(&mut self, session: &mut Session, disk: &mut Disk) {
+        self.server.end(session, disk);
     }
 
     /// Reply to what waited for something that has happened now.
-    pub fn answer(&mut self, session: &mut Session) -> Result<(), Error> {
-        self.server.answer(session, &mut self.replies);
+    pub fn answer(&mut self, session: &mut Session, disk: &mut Disk) -> Result<(), Error> {
+        self.server.answer(session, disk, &mut self.replies);
         self.reply()
     }
 

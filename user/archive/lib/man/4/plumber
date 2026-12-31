@@ -1,0 +1,59 @@
+.TH PLUMBER 4
+.SH NAME
+plumber \- pass messages between programs
+.SH SYNOPSIS
+.B plumber
+[
+.I rules
+]
+.SH DESCRIPTION
+.I Plumber
+takes messages, such as the name of a file and a line, and gives each to the program that is to have it, or starts one, as the file of rules says.
+That is
+.B $home/lib/plumbing
+if no other is given, or else
+.BR /lib/plumb/basic .
+The command ends when the plumber is there, which then goes on by itself.
+Each user has one of their own, and nobody else can use it.
+It ends when its post is removed and nobody has its files mounted.
+A program that it has started goes on then.
+But one that prints is ended if all processes of the plumber were killed, as one of them reads that.
+.PP
+It is posted in
+.B /srv
+as
+.B plumb.
+and the user's name, with a number behind that if another user has the name.
+Its files are mounted by
+.LP
+.L "	mount -b /srv/plumb.$user /mnt mnt"
+.PP
+and then are in
+.BR /mnt/plumb :
+.TP
+.B send
+A message that is written here is sent.
+The write has an error if nobody takes it.
+.TP
+.B rules
+Reads as the rules.
+What is written comes after them, or in their place when the file is truncated.
+A line
+.B include
+with the name of a file reads that.
+A set of rules with a fault is refused.
+.TP
+.B trial
+Takes a message, and then reads as what would be done with it.
+.TP
+.B log
+The last hundred messages, and what became of them.
+.TP
+.B one
+A directory of the ports, each of which can be open there only once.
+.PP
+All others are ports.
+Each program that has one open reads every message for it.
+.SH SEE ALSO
+.IR bind (1),
+.IR plumb (1)

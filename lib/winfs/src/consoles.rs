@@ -49,8 +49,8 @@ const NOTES_MAX: usize = 32;
 /// How long after a note was sent, in milliseconds, the reads from before it are passed over.
 pub(crate) const FLUSH_MS: u32 = 1000;
 
-/// Room for a note and a pid, as a read gives them.
-const NOTE_LEN: usize = 32;
+/// Room for a note, a pid and a window, as a read gives them.
+const NOTE_LEN: usize = 48;
 
 const ERR_MESSAGE: &str = "bad console control message";
 const ERR_NOPID: &str = "notegroup needs a pid in a window";
@@ -338,7 +338,7 @@ impl Consoles {
                 Note::Interrupt => "interrupt",
                 Note::Hangup => "hangup",
             };
-            put(tag, &R::Read { data: format!("{note} {pid}").as_bytes() }, out);
+            put(tag, &R::Read { data: format!("{note} {pid} {window}").as_bytes() }, out);
             (self.sender, self.sending) = (None, Some(window));
             let console = self.windows.get_mut(&window);
             let reads = console.into_iter().flat_map(|console| &mut console.reads);

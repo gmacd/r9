@@ -4,9 +4,10 @@ mod common;
 
 use common::client::*;
 use common::disk::{BLOCKS, Disk};
-use diskfs::{ERR_EXISTS, ERR_NOENT, ERR_NOTDIR, ERR_NOTEMPTY, ERR_ROOT, Fs};
+use diskfs::{ERR_EXISTS, ERR_NOENT, ERR_NOTDIR, ERR_NOTEMPTY, ERR_ROOT, Fs, NOPEN};
 use fileserver::{
-    ERR_APPEND, ERR_BADUSER, ERR_EXCL, ERR_FIXED, ERR_ISDIR, ERR_OPEN, ERR_PERM, Groups,
+    ERR_APPEND, ERR_BADUSER, ERR_EXCL, ERR_FIXED, ERR_ISDIR, ERR_MANYOPEN, ERR_OPEN, ERR_PERM,
+    ERR_TOOMANY, Groups, NFID,
 };
 use ninep::msg::{NOFID, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, R, T};
 use ninep::{DMAPPEND, DMDIR, DMEXCL, DMTMP, Qid, Stat};
@@ -740,6 +741,14 @@ fn the_groups_change_with_their_file() {
     assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), Ok(()));
 }
 
+/// A user is listed by a line of their own, not as a member or a leader, nor in a remark.
+#[test]
+fn users_have_lines_of_their_own() {
+    let groups = Groups::new("#0:eve:eve:\n1:adm:cat:bob\n2:ann\nbob:3\n").unwrap();
+    let listed = ["adm", "ann", "3", "eve", "cat", "bob", ""].map(|name| groups.has_line(name));
+    assert_eq!(listed, [true, true, true, false, false, false, false]);
+}
+
 /// Anybody who gets to a file may ask that it be brought to the disk.
 #[test]
 fn a_wstat_that_changes_nothing_needs_no_permission() {
@@ -748,4 +757,58 @@ fn a_wstat_that_changes_nothing_needs_no_permission() {
     for user in NONE..=ZED {
         assert_eq!(try_at(&mut client, user, &["f"], wstat(KEEP)), Ok(()), "{user}");
     }
+}
+
+/// One user gets half of the open files, all together three quarters, and the owner of the root the rest.
+/// What is let go of can be had again.
+#[test]
+fn nobody_takes_all_open_files() {
+    let mut client = new_client();
+    let names: Vec<String> = (0..NOPEN).map(|index| format!("f{index}")).collect();
+    for name in &names {
+        put(&mut client, &[name], "ann", "dev", 0o666);
+    }
+    let mut next = 0;
+    let mut take = |client: &mut Disks, user, count| {
+        for _ in 0..count {
+            let fid = 1000 + next as u32;
+            client.walk(user, fid, &[&names[next]]);
+            client.ok(T::Open { fid, mode: OREAD });
+            next += 1;
+        }
+    };
+    let full = Err(ERR_MANYOPEN.into());
+    take(&mut client, BOB, NOPEN / 2);
+    assert_eq!(try_at(&mut client, BOB, &["f0"], open(OREAD)), full);
+    take(&mut client, CAT, NOPEN / 4);
+    for user in [NONE, BOB, CAT, DAN] {
+        assert_eq!(try_at(&mut client, user, &["f0"], open(OREAD)), full, "{user}");
+    }
+    take(&mut client, ANN, NOPEN / 4);
+    client.ok(T::Clunk { fid: 1000 });
+    assert_eq!(try_at(&mut client, BOB, &["f1"], open(OREAD)), Ok(()));
+    assert_eq!(try_at(&mut client, DAN, &["f1"], open(OREAD)), Ok(()));
+}
+
+/// So it is with the fids.  With the checks off anybody may have all.
+#[test]
+fn nobody_takes_all_fids() {
+    let mut client = new_client();
+    let mut fids = 1000..;
+    let mut take = |client: &mut Disks, user| {
+        let walk = |newfid| T::Walk { fid: user, newfid, names: Default::default() };
+        let refused = |client: &mut Disks, fid| ask(client, walk(fid)).err();
+        let count = fids.by_ref().take_while(|&fid| refused(client, fid).is_none()).count();
+        assert_eq!(refused(client, 999), Some(ERR_TOOMANY.into()));
+        count
+    };
+    let others = USERS.len() - 1;
+    assert_eq!(take(&mut client, BOB), NFID / 2 - 1);
+    assert_eq!(take(&mut client, CAT), NFID / 4 - (others - 1));
+    assert_eq!(take(&mut client, DAN), 0);
+    assert_eq!(take(&mut client, ANN), NFID / 4 - 1);
+    client.ok(T::Version { msize: 8192, version: "9P2000" });
+    client.server.set_checks(false);
+    client.ok(T::Attach { fid: BOB, afid: NOFID, uname: "bob", aname: "" });
+    assert_eq!(take(&mut client, BOB), NFID - 1);
 }

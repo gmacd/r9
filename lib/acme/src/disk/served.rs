@@ -34,7 +34,10 @@ impl Reply {
         match reply {
             R::Error { name } => Reply::Error((*name).into()),
             R::Read { data } => Reply::Data(data.to_vec()),
-            R::Stat { stat } => Reply::Stat(stat.name.into(), stat.length),
+            R::Stat { stat } => {
+                assert_eq!([stat.uid, stat.gid, stat.muid], ["none"; 3]);
+                Reply::Stat(stat.name.into(), stat.length)
+            }
             _ => Reply::Done,
         }
     }
@@ -84,7 +87,7 @@ impl Client {
     fn new(user: User) -> Client {
         let mut client = Client {
             user,
-            server: Server::default(),
+            server: Server::new("none"),
             tag: 0,
             fid: 1,
             is_end: false,
@@ -207,7 +210,9 @@ impl Client {
             let mut left = &data[..];
             while !left.is_empty() {
                 let (record, rest) = left.split_at(ninep::record_len(left).unwrap());
-                names.push(Stat::decode(record).unwrap().name.into());
+                let stat = Stat::decode(record).unwrap();
+                assert_eq!([stat.uid, stat.gid, stat.muid], ["none"; 3]);
+                names.push(stat.name.into());
                 left = rest;
             }
         }
@@ -242,7 +247,7 @@ impl Client {
     /// Have replies come that waited for the user.
     fn answer(&mut self) -> Vec<(u16, Reply)> {
         let mut out = vec![];
-        self.server.answer(&mut self.user.session, &mut out);
+        self.server.answer(&mut self.user.session, &mut self.user.disk, &mut out);
         replies(&out)
     }
 
@@ -621,6 +626,17 @@ fn errors_and_cons_go_to_the_windows_for_messages() {
     assert_eq!(client.user.errors("/w"), "said\n");
 }
 
+/// The files are for the user who runs the editor.
+#[test]
+fn an_attach_of_another_user_is_refused() {
+    let (mut client, _) = Client::with_file("text");
+    for uname in ["ann", ""] {
+        let attach = T::Attach { fid: 9, afid: NOFID, uname, aname: "" };
+        assert_eq!(client.done(&attach), Err("permission denied".into()));
+    }
+    client.attach(9, "").unwrap();
+}
+
 #[test]
 fn an_attach_is_for_a_directory() {
     let mut client = Client::new(User::new(&[]));
@@ -716,6 +732,9 @@ fn events_that_are_written_back_are_done() {
     assert!(!client.is_end);
     client.write(event, "MX10 14\n").unwrap();
     assert!(client.is_end);
+    client.is_end = false;
+    client.write(event, "ML7 7").unwrap();
+    assert!(!client.is_end);
 }
 
 #[test]
@@ -861,6 +880,8 @@ fn a_read_of_events_waits() {
     assert_eq!(client.cat(&format!("{}/body", id.0)).unwrap(), "");
     assert_eq!(client.answer(), []);
     assert_eq!(client.ask(&T::Flush { oldtag: 700 }), Reply::Done);
+    let nothing = T::Read { fid: event, offset: 0, count: 0 };
+    assert_eq!(client.ask(&nothing), Reply::Data(vec![]));
     client.type_all("a");
     assert_eq!(client.answer(), [(701, Reply::Data(b"KI0 1".to_vec()))]);
     assert!(client.read(event).unwrap().starts_with(" 0 1 a\n"));
@@ -869,6 +890,25 @@ fn a_read_of_events_waits() {
     assert_eq!(replies, [(702, Reply::Error("file was closed".into())), (703, Reply::Done)]);
     client.type_all("b");
     assert_eq!(client.answer(), []);
+}
+
+/// What a file said is let go of when it is read again and when it is closed, and until then it
+/// counts to the limit.
+#[test]
+fn what_was_read_is_kept_only_as_long_as_the_file() {
+    let (mut client, _) = Client::with_file("");
+    let held = |client: &Client| client.server.held();
+    for _ in 0..3 {
+        let index = client.open("index", OREAD).unwrap();
+        assert_eq!(held(&client), 0);
+        client.read(index).unwrap();
+        let once = held(&client);
+        assert!(once > 0);
+        client.read(index).unwrap();
+        assert_eq!(held(&client), once);
+        client.close(index);
+        assert_eq!(held(&client), 0);
+    }
 }
 
 /// The event file of a window that goes ends, and all others are errors.
@@ -947,7 +987,7 @@ fn the_end_of_the_files_leaves_the_windows_to_the_user() {
     client.echo("1", &format!("{}/addr", id.0)).unwrap();
     let request = T::Read { fid: event, offset: 0, count: 10 };
     assert_eq!(client.ask_as(700, &request), []);
-    client.server.end(&mut client.user.session);
+    client.server.end(&mut client.user.session, &mut client.user.disk);
     assert_eq!(client.answer(), []);
     assert!(client.user.session.editor.watches.is_empty());
     client.click(TextId::Body(id), 1, 2);

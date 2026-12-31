@@ -68,9 +68,15 @@ fn check_commands() {
         ("grep four /tmp/rc-words && echo in || echo out", "out\n"),
         ("cd /tmp; echo rc-w* /boot/bin/ec?o", "rc-words /boot/bin/echo\n"),
     ]);
-    expect_all("none", "", "rc: none: file does not exist\n", "file does not exist");
+    expect_all("nothing", "", "rc: nothing: file does not exist\n", "file does not exist");
     expect_all(
         "/tmp/rc-words",
+        "",
+        "rc: /tmp/rc-words: file is not executable\n",
+        "file is not executable",
+    );
+    expect_all(
+        "chmod +x /tmp/rc-words; /tmp/rc-words",
         "",
         "rc: /tmp/rc-words: load: the file ends early\n",
         "load: the file ends early",

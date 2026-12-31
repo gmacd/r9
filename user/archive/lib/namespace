@@ -1,0 +1,9 @@
+# How the name space of a login and of none(1) is made: see namespace(6).
+bind /boot/bin /bin
+bind /boot/rc /rc
+bind -a /rc/bin /bin
+bind /boot/lib /lib
+mount -c /srv/disk /n/disk
+bind -a /n/disk/bin /bin
+bind -a /n/disk/lib /lib
+bind -c $home/tmp /tmp

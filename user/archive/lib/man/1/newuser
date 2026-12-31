@@ -1,0 +1,58 @@
+.TH NEWUSER 1
+.SH NAME
+newuser \- add a user to the disk
+.SH SYNOPSIS
+.B newuser
+.I name
+.SH DESCRIPTION
+.I Newuser
+adds the user to the list of the disk and makes their home, with a
+.B tmp
+in it that only they can read.
+Only the owner of the machine can do that.
+The name has 1 to 27 letters, digits,
+.L _
+and
+.LR . ,
+which doesn't come first.
+.PP
+The user can log in once
+.IR passwd (1)
+has set a password.
+.PP
+The user must have no process, and if there is no home yet
+.B none
+must have none either, as such a process can have been the user's and still have their rights.
+Also, nobody but the user and the owner of the machine may be in a group of
+that name.
+If the command or the machine stops in the middle, the same command does what is missing.
+If the disk can't be served after a loss of power,
+.L "diskfs -r"
+mends that first.
+Run one at a time.
+A file such as
+.B users.~12.0
+that a stop leaves in
+.B /adm
+goes when
+.L "diskfs -r"
+repairs the disk.
+An owner of the machine who is in the user's group is taken out of it.
+.PP
+Whoever gets a name that was used before gets the files of that name on the disk, and the password:
+.L "passwd -d"
+takes that away.
+.PP
+The disk has to be posted as
+.BR /srv/disk .
+.SH FILES
+.TF /n/disk/adm/users
+.TP
+.B /n/disk/adm/users
+the users and the groups
+.TP
+.BI /n/disk/usr/ name
+the home
+.SH SEE ALSO
+.IR passwd (1),
+.IR diskfs (4)

@@ -80,7 +80,7 @@
 //! own files have, [`NAME_MAX`](dev::NAME_MAX), is allowed.  A server that answers
 //! neither a request nor its flush holds the process until the connection closes.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -96,6 +96,7 @@ use crate::dev::{
     ERR_NOMEM, ERR_SERVER, Owner,
 };
 use crate::lock::IrqLock;
+use crate::proc::User;
 use crate::qlock::QLock;
 use crate::sleep::{Rendez, Wait};
 use crate::syscall::{IOUNIT, OEXCL, ORCLOSE, OTRUNC, bounce_buffer};
@@ -190,9 +191,11 @@ pub struct Mounted {
 
 /// One file of a session: its fid, the most bytes the server said one read or
 /// write of it takes or 0, what a directory has read ahead, and the next file
-/// whose clunk waits when this one's does.
+/// whose clunk waits when this one's does.  `user` is who mounted it, for whom the server does all
+/// that is asked by way of the fid.
 struct File {
     fid: u32,
+    user: User,
     iounit: AtomicU32,
     listing: QLock<Listing>,
     next: IrqLock<Option<Arc<File>>>,
@@ -311,6 +314,8 @@ impl State {
 /// `n` waits on `waits[n]`.  `state` is taken with none but the process table lock
 /// held, and nothing is woken, and only a file's own link locked, in a hold of it.
 pub(crate) struct Session {
+    /// What tells it from every other session since the start, and nothing else.
+    number: u64,
     conn: Arc<Chan>,
     wire: &'static dyn Connection,
     msize: AtomicU32,
@@ -337,6 +342,9 @@ unsafe impl Send for Entry {}
 static SESSIONS: IrqLock<[Option<Entry>; NSESSION]> =
     IrqLock::new("mnt", [const { None }; NSESSION]);
 
+/// The number of the next [`Session`].  0 stands for none.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
 /// `len` of what `make` gives, made in the heap one by one, since all are large for a stack.
 fn boxed<X>(len: usize, make: impl Fn() -> X) -> crate::Result<Box<[X]>> {
     let mut new = Box::try_new_uninit_slice(len).map_err(|_| ERR_NOMEM)?;
@@ -357,6 +365,7 @@ impl Session {
     #[inline(never)]
     fn new(conn: &Arc<Chan>, wire: &'static dyn Connection) -> crate::Result<Arc<Session>> {
         Arc::try_new(Session {
+            number: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             conn: Arc::clone(conn),
             wire,
             msize: AtomicU32::new(0),
@@ -482,10 +491,11 @@ impl Session {
         self.tag_wait.wakeup();
     }
 
-    /// A new file, not known to the server yet.
-    fn new_file(self: &Arc<Self>) -> crate::Result<Mounted> {
+    /// A new file, not known to the server yet, of a mount of `user`'s.
+    fn new_file(self: &Arc<Self>, user: User) -> crate::Result<Mounted> {
         let file = Arc::try_new(File {
             fid: self.new_fid()?,
+            user,
             iounit: AtomicU32::new(0),
             listing: QLock::new(Listing::new()),
             next: IrqLock::new("fid", None),
@@ -948,16 +958,17 @@ const ROOT_NAME: &[u8] = b"#M";
 /// other end of `conn` serves, with an instance of its own.  Mounts of one
 /// connection share its session.  From the first on, or from a post that is only for mounts, the
 /// connection is the kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
-/// refused before the server is asked.  The server is told the user of the running process, for whom
+/// refused before the server is asked, and so is one with a control character, which would show in `/proc`.  The server is told the user of the running process, for whom
 /// all that is done by way of this mount counts, whichever process does it.
 pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
+    crate::path::check_chars(aname.as_bytes())?;
     let len = ROOT_NAME.len() + aname.len();
     let mut name = [0; NAME_LEN];
     let (start, end) = name.get_mut(..len).ok_or(ERR_LONGNAME)?.split_at_mut(ROOT_NAME.len());
     start.copy_from_slice(ROOT_NAME);
     end.copy_from_slice(aname.as_bytes());
-    let root = Session::on(conn)?.new_file()?;
     let user = crate::proc::user();
+    let root = Session::on(conn)?.new_file(user)?;
     let request = T::Attach { fid: root.file.fid, afid: NOFID, uname: user.as_str(), aname };
     let qid = root.make(&request, |reply| match reply {
         R::Attach { qid } => Some(qid),
@@ -967,11 +978,31 @@ pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     Chan::root(dev::MOUNT, dev::new_instance(), node, &name[..len])
 }
 
+/// Fail if the server would change the file for somebody else than the running process's user.  A
+/// descriptor can come from one who only meant the file to be read, and the server doesn't know that.
+/// The host's owner may all the same.
+pub fn check_change(chan: &Chan) -> crate::Result<()> {
+    match Mounted::of(chan) {
+        Ok(mounted)
+            if mounted.file.user != crate::proc::user() && !crate::proc::is_host_owner() =>
+        {
+            Err(dev::ERR_PERM)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The connection and the `aname` that [`attach`] made `chan` of, or `None` for any other Chan.
 pub fn origin(chan: &Chan) -> Option<(Arc<Chan>, &[u8])> {
     let aname = chan.name().strip_prefix(ROOT_NAME)?;
     let mounted = Mounted::of(chan).ok()?;
     Some((Arc::clone(&mounted.session.conn), aname))
+}
+
+/// The number of the session that `chan` is a file of, or 0 for a file that isn't mounted.  All files
+/// of one connection have the same, by whatever mount, and no server chooses it.
+pub fn session_number(chan: &Chan) -> u64 {
+    Mounted::of(chan).map_or(0, |mounted| mounted.session.number)
 }
 
 /// The most bytes that one read or write of the mounted file `chan` moves, or `None` for a file
@@ -1003,7 +1034,7 @@ impl Mounted {
     /// Walk from this file to a new one by `names`, and give it with the qid of
     /// the last name.
     fn walk(&self, names: &[&str]) -> crate::Result<(Mounted, Option<Qid>)> {
-        let new = self.session.new_file()?;
+        let new = self.session.new_file(self.file.user)?;
         let request =
             T::Walk { fid: self.file.fid, newfid: new.file.fid, names: Names::new(names)? };
         let qid = new.make(&request, |reply| match reply {

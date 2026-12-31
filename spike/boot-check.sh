@@ -1,9 +1,11 @@
 #!/bin/sh
 # Boot the aarch64 kernel under QEMU and check the console output.
-# usage: boot-check.sh <machine> ...   (raspi4b | raspi4b-sd | virt | virt-8g)
-# Several machines run side by side.  Each one's output is printed whole when all have ended, and one that
-# fails, is killed or hangs fails the check.
-# virt is two such boots, since one would take most of the time limit: virt-selftest runs the
+# usage: boot-check.sh <machine> ...   (raspi4b | raspi4b-sd | virt | virt-8g | virt-core |
+# virt-diskfs | virt-modules | virt-texts | virt-tail | virt-typed)
+# Several machines given run side by side.  Each one's output is printed whole when all have ended, and
+# one that fails, is killed or hangs fails the check.
+# virt is the virt boots run one after another, since the whole selftest does not fit the time limit in
+# one boot: virt-core, virt-diskfs, virt-modules, virt-texts and virt-tail each run a slice of the
 # selftest, and virt-typed the USB checks and what is typed.  The others do all of theirs in one boot,
 # so what the selftest leaves behind is found there.
 # raspi4b-sd has an SD card, which is as the first disk of virt-8g.
@@ -39,9 +41,34 @@ machine=${1:?machine}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 1
 . spike/room.sh
-if [ $# -gt 1 ] || [ "$machine" = virt ]; then
+if [ "$machine" = virt ]; then
+    # The virt boots, one after another: side by side they fail on a busy host, as the gate
+    # found, and the whole selftest does not fit the time limit in one boot.
+    failed=
+    logs=
+    if [ -n "${KEEP_LOG:-}" ]; then
+        logs=$(mktemp -d)
+        trap 'rm -rf "$logs"' EXIT
+    fi
+    for part in virt-core virt-diskfs virt-modules virt-texts virt-tail virt-typed; do
+        if [ -n "$logs" ]; then
+            KEEP_LOG="$logs/$part.log" "$root/spike/boot-check.sh" "$part" || failed="$failed $part"
+        else
+            "$root/spike/boot-check.sh" "$part" || failed="$failed $part"
+        fi
+    done
+    if [ -n "$logs" ]; then
+        cat "$logs"/*.log >"$KEEP_LOG"
+        rm -rf "$logs"
+        trap - EXIT
+    fi
+    [ -z "$failed" ] || echo "boot-check: failed:$failed"
+    [ -z "$failed" ]
+    exit
+fi
+if [ $# -gt 1 ]; then
     # shellcheck disable=SC2046
-    set -- $(printf '%s\n' "$@" | sed 's/^virt$/virt-selftest virt-typed/')
+    set -- $(printf '%s\n' "$@" | sed 's/^virt$/virt-core virt-diskfs virt-modules virt-texts virt-tail virt-typed/')
     parts=$(mktemp -d)
     jobs=
     trap 'rm -rf "$parts"' EXIT
@@ -71,7 +98,7 @@ esac
 kernel="$root/target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz"
 
 case "$machine" in
-raspi4b | raspi4b-sd | virt-selftest | virt-typed | virt-8g) ;;
+raspi4b | raspi4b-sd | virt-core | virt-diskfs | virt-modules | virt-texts | virt-tail | virt-typed | virt-8g) ;;
 *)
     echo "boot-check: unknown machine $machine" >&2; exit 2 ;;
 esac
@@ -164,7 +191,7 @@ AGAIN=100
 fifo=$(mktemp -d)/keys
 mkfifo "$fifo"
 monitor=none
-if [ "$machine" = virt-selftest ] || [ "$machine" = virt-typed ]; then
+if [ "$machine" = virt-typed ]; then
     mkfifo "$fifo.in" "$fifo.out"
     # Opened to read as well, so that neither side waits for the other to open its end.
     exec 4<>"$fifo.in" 5<>"$fifo.out"
@@ -197,7 +224,7 @@ plug_as_told() {
         esac
     done
 }
-if [ "$machine" = virt-selftest ] || [ "$machine" = virt-typed ]; then
+if [ "$machine" = virt-typed ]; then
     mkfifo "$fifo.log"
     tail -n +1 --pid=$pid -f "$log" >"$fifo.log" 2>/dev/null &
     followers=$!

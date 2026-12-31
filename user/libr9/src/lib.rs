@@ -66,25 +66,32 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod allocator;
+mod apart;
+mod console;
 mod copy;
 mod dir;
 mod env;
 mod error;
 mod file;
+mod identity;
 mod input;
+mod lists;
 mod newfile;
 pub mod note;
 mod one_thread;
 mod output;
+mod plumber;
 mod process;
 pub mod screen;
 mod server;
 mod syscall;
 
+pub use apart::{run_apart, wait_for};
 pub use command::{
     Date, ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error, Flags, Mode, OwnedStat, Process, Waited,
     columns, expression, path, time,
 };
+pub use console::Unseen;
 pub use copy::{Copying, Fault, each_target, may_be_one};
 pub use dir::Dir;
 pub use env::{getenv, putenv};
@@ -92,13 +99,18 @@ pub use error::{exits, fail, last_error, quiet, report, reported, usage};
 pub use file::{
     ERR_OTHERS_POST, File, TIME, file_number, finish_replace, is_host_owner, open_post, own_user,
     path_bind, path_chdir, path_current, path_mount, path_remove, path_replace, path_replace_with,
-    path_stat, path_unmount, path_wstat,
+    path_stat, path_unmount, path_wstat, read_text,
 };
+pub use identity::{NAMESPACE, become_user};
 pub use input::{Input, each_input};
+pub use lists::{HOMES, KEEPER, KEYS, USERS, check_list, home_of};
 pub use newfile::{NewFile, may_unmark, remove_unfinished, replace_file};
-pub use ninep::{DMAPPEND, DMDIR, DMMOUNT, DMTMP, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
+pub use ninep::{
+    DMAPPEND, DMDIR, DMEXCL, DMMOUNT, DMTMP, HEADER_LEN, STR_HEADER_LEN, Stat, record_len,
+};
 pub use note::on_note;
 pub use output::Output;
+pub use plumber::{PLUMBER, mount_plumber, mount_plumber_at, plumber_posts};
 pub use process::{
     Ended, change_groups, fork, has_ended, new_note_group, own_pid, process, processes, wait,
 };

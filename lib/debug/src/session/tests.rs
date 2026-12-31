@@ -5,8 +5,11 @@ use std::rc::Rc;
 use super::*;
 use crate::stack::tests::table_from;
 
+mod threads;
+
 const TEXT: u64 = 0x1_0000;
 const STACK: u64 = 0x8_0000;
+const PID: u64 = 7;
 const NOP: u32 = 0xd503_201f;
 const CALL: u32 = 0x9400_0001;
 const LDAXR: u32 = 0x885f_fc01;
@@ -62,6 +65,22 @@ struct Shared(Rc<RefCell<Fake>>);
 impl Process for Shared {
     type Error = &'static str;
 
+    fn current(&self) -> u64 {
+        PID
+    }
+
+    fn next(&mut self, after: u64) -> Result<Option<u64>, &'static str> {
+        Ok(Some(PID).filter(|&pid| pid > after))
+    }
+
+    fn select(&mut self, pid: u64) -> Result<bool, &'static str> {
+        panic!("{pid} is the only one")
+    }
+
+    fn follow(&mut self) -> Result<bool, &'static str> {
+        Ok(false)
+    }
+
     fn registers(&mut self) -> Result<Registers, &'static str> {
         let fake = self.0.borrow();
         if fake.is_held { Err("process is running") } else { Ok(fake.registers) }
@@ -95,21 +114,21 @@ impl Process for Shared {
 
     fn send(&mut self, message: &str) -> Result<(), &'static str> {
         let mut fake = self.0.borrow_mut();
-        if message != "stop" {
+        if message != "stopall" {
             fake.messages.push(message.into());
         }
         if fake.reason == "ended" {
             return Err("process does not exist");
         }
-        if !["stop", "kill"].contains(&message) && is_broken(&fake.reason) {
+        if !["stopall", "kill"].contains(&message) && is_broken(&fake.reason) {
             return Err("process not stopped");
         }
         match message {
-            "stop" if fake.reason.is_empty() => fake.reason = "stop".into(),
-            "stop" => fake.is_held = false,
-            "start" => fake.reason = String::new(),
+            "stopall" if fake.reason.is_empty() => fake.reason = "stop".into(),
+            "stopall" => fake.is_held = false,
+            "startall" => fake.reason = String::new(),
             "kill" => fake.reason = "ended".into(),
-            "step" | "startstop" => {
+            "step" | "startstop" | "startstopall" => {
                 assert!(fake.is_stopped(), "it isn't stopped");
                 match fake.events.pop_front() {
                     Some(Event::Reason(reason)) => fake.reason = reason.into(),
@@ -246,7 +265,7 @@ fn it_goes_from_one_breakpoint_to_the_next() {
         expect(session, "mem 10010 1", "10010: d503201fd503201f\n");
         expect(session, "step", "step: ls::show+0x4\n");
         expect(session, "cont", "breakpoint: ls::show+0x8\n");
-        assert_eq!(fake.0.borrow().messages, ["startstop", "step", "startstop"]);
+        assert_eq!(fake.0.borrow().messages, ["startstopall", "step", "startstopall"]);
         expect(session, "delete ls::show+8", "");
         expect(session, "break rc::show+0x4", "break rc::show+0x4\n");
         expect(session, "cont", "breakpoint: rc::show+0x4\n");
@@ -269,8 +288,9 @@ fn it_steps_over_a_sequence() {
         expect(session, "cont", "breakpoint: ls::main+0x8\n");
         expect(session, "step", "step: ls::show+0x4\n");
         expect(session, "step", "step: ls::show+0x8\n");
-        assert_eq!(fake.0.borrow().messages, ["startstop", "startstop", "step"]);
+        assert_eq!(fake.0.borrow().messages, ["startstopall", "startstop", "step"]);
         fake.0.borrow_mut().registers[PC] = TEXT + 8;
+        assert!(run(session, "regs").0.ends_with("ls::main+0x8\n"));
         expect(session, "cont", "breakpoint: ls::show+0x4\n");
         fake.0.borrow_mut().registers[PC] = TEXT + 80;
         let why = "no step: an atomic operation whose end isn't found";
@@ -292,8 +312,9 @@ fn it_tells_of_other_stops() {
         expect(session, "step 3", "broken fault: ls::main+0x0\n");
         fake.0.borrow_mut().reason = "stop".into();
         fake.0.borrow_mut().registers[PC] = TEXT + 16;
+        assert!(run(session, "regs").0.ends_with("ls::show+0x0\n"));
         expect(session, "cont", "note alarm: ls::show+0x0\n");
-        assert_eq!(fake.0.borrow().messages, ["startstop", "step", "step"]);
+        assert_eq!(fake.0.borrow().messages, ["startstopall", "step", "step"]);
         fake.0.borrow_mut().registers[PC] = TEXT;
         fake.0.borrow_mut().events.push_back(Event::Reason("breakpoint"));
         expect(session, "step", "breakpoint: ls::main+0x0\n");
@@ -374,6 +395,7 @@ fn a_sequence_leaves_the_other_breakpoints_in() {
             expect(session, &format!("break {at}"), &format!("break ls::{place}\n"));
         }
         fake.0.borrow_mut().registers[PC] = TEXT + 16;
+        assert!(run(session, "regs").0.ends_with("ls::show+0x0\n"));
         fake.0.borrow_mut().events.push_back(Event::Handler(TEXT + 4));
         expect(session, "cont", "breakpoint: ls::main+0x4\n");
         fake.0.borrow_mut().registers[PC] = TEXT + 16;

@@ -79,6 +79,12 @@ impl Attributes {
     }
 }
 
+/// The user whom the lists of users, groups and passwords of a disk belong to.
+pub const KEEPER: &str = "adm";
+
+/// The most bytes of the list of groups.
+pub const GROUPS_MAX: usize = 64 * 1024;
+
 /// The groups and who is in them: a line `id:name:leader:member,member` for each, and lines that begin
 /// with `#`, which say nothing.  Of two lines
 /// for one name the first counts.  A user is in the group of their own name without a line, and
@@ -105,10 +111,24 @@ impl Groups {
         Groups { text: String::new(), is_unknown: true }
     }
 
+    /// Whether nobody leads or is in the group `name` but some of `users`.
+    pub fn has_only(&self, name: &str, users: &[&str]) -> bool {
+        let (leader, members) = self.find(name);
+        members.split(',').chain([leader]).all(|it| it.is_empty() || users.contains(&it))
+    }
+
+    /// Whether there is a line for `name`, which each user has who can log in.
+    pub fn has_line(&self, name: &str) -> bool {
+        self.lines().any(|line| line.split(':').nth(1) == Some(name))
+    }
+
+    fn lines(&self) -> impl Iterator<Item = &str> {
+        self.text.lines().filter(|line| !line.starts_with('#'))
+    }
+
     /// The leader and the members of the group `name`, both empty when there is no such line.
     fn find(&self, name: &str) -> (&str, &str) {
-        let mut lines = self.text.lines().filter(|line| !line.starts_with('#'));
-        let line = lines.find(|line| line.split(':').nth(1) == Some(name));
+        let line = self.lines().find(|line| line.split(':').nth(1) == Some(name));
         let mut fields = line.unwrap_or("").split(':').skip(2);
         (fields.next().unwrap_or(""), fields.next().unwrap_or(""))
     }
