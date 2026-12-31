@@ -377,7 +377,8 @@ pub const ORCLOSE: u64 = 64;
 
 /// The `create` flag that has the call fail when the file is there, and not open it.  Of several
 /// programs that make one file with it only one succeeds.  A call that fails for want of memory or of
-/// a free descriptor may leave the file, as any create may.
+/// a free descriptor may leave the file, as any create may.  So does a program that ends, also by the fault of another
+/// thread, unless it asked for [`ORCLOSE`] too.
 pub const OEXCL: u64 = 0x1000;
 
 /// The `seek` position that measures from the start of the file.

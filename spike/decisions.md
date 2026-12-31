@@ -723,7 +723,7 @@ period, the next tick comes at once, but how much is left varies, so that doesn'
 
 2026-12-31, S-109. A user who made `/srv/wsys` again and again kept the window system from starting. Now a create by the host's owner takes the place of another user's file, in one hold of the table.
 
-- It is no new right, as the host's owner may remove any name there. But `echo 0 >/srv/x` and `ramfs -s x` of the owner's now replace a name of `ann`'s without a word. A name of the owner's own still gives `file already exists`.
+- It is no new right, as the host's owner may remove any name there. But `echo 0 >/srv/x` and `ramfs -s x` of the owner's now replace a name of `ann`'s without a word. A name of the owner's own still gives `file already exists`. With `OEXCL` (M23-T2) the owner's create fails too, as it asks for that.
 - Who has the old file open or mounted keeps it, with its server. A program that mounted a false server by hand isn't told.
 - It isn't done where something is mounted on the name, nor where the create of a union would go to another device: then the file is opened, as before.
 - Names that only the owner can make would have done it too, but each program would need such a name.
