@@ -215,7 +215,7 @@ number. Without it the call is as today.
 - The child doesn't return from the call. It starts at `entry` with `arg` in x0 **and** in `TPIDR_EL0`, `sp` at the
   top of its stack, all else 0. So no note can come before its thread pointer is set.
 - It has the caller's note handler and doesn't inherit a handler that is running.
-- Errors: `bad flags`, `bad address` (the entry is no text), `interrupted`, out of memory, stacks or processes. Nothing is
+- Errors: `bad flags`, `bad address` (the entry is no text), `bad argument` (the length), `interrupted`, out of memory, stacks or processes. Nothing is
   left then.
 - A plain `rfork` by one of several copies the memory and makes a process that is alone in it. The copy is not of one
   instant, as the others run on.
@@ -244,7 +244,7 @@ segment meet. Not the physical page: a copy on write changes that.
 4. A wake is lost with a process that is killed before it acts on it. In one space all die, so nobody waits for it. In a
    shared segment another program can hang, as with any lock there.
 
-The sleepers are found by a walk of the process table, which has 64 slots. Without contention nobody enters the kernel, which
+The sleepers are found by a walk of the process table, which has 128 slots. Without contention nobody enters the kernel, which
 matters since `procs` is a busy lock (S-37).
 
 ### 7.3 Ends
@@ -269,6 +269,7 @@ matters since `procs` is a busy lock (S-37).
 - **Notes** go to one process. A note to a group goes to each member, threads too. A thread stays in the group, so
   that ^C also reaches the commands it starts.
 - Children belong to the process that forked them. When a thread ends, nobody can wait for its commands.
+- **Until T5** a member that faults ends alone and is never Broken, so what follows can't happen yet.
 - **Open for T5**, from the review of T2: what is attached to a Broken one. 7.3 keeps it, for a debugger; `proc/broken.rs` lets go of it, as the memory of a device may need a close, which may sleep, and freeing a Broken one must need nobody. With two members today neither is done: the faulting one is not alone, so
   it leaves the attached memory, the other is not the last, and `release` finds it there and stops the test build. No program can bring that about before T4, which must not be merged without an answer.
 - `exec` closes the `OCEXEC` descriptors of a shared group for all (`syscall/exec.rs:159`), so whoever starts a command takes `RFFDG`.
@@ -313,7 +314,7 @@ proc::space_of(pid) -> Result<Option<SpaceId>>      None for a kernel process
 proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
 ```
 
-- **Members are not counted, but looked up.** A member is a process in the table that has the space and has not left it. `procs` guards both, so a walk of the 64 slots in one hold tells how many there are, and no count can go
+- **Members are not counted, but looked up.** A member is a process in the table that has the space and has not left it. `procs` guards both, so a walk of the slots in one hold tells how many there are, and no count can go
   wrong. A join (`rfork` with `RFMEM`) puts the child into the table in one hold. So whoever asks `is_alone` and acts on it in the same hold can't have a join come between. M20 asks it like that for a change of user, and in the same
   hold whether the descriptor group is its own.
 - **Leaving** sets `has_left` in one hold, which also tells whether it was the last. The last one unmaps what is attached and the text, as a process. A process that is Broken stays a member until it is freed.
@@ -331,7 +332,7 @@ proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
 as it did before, and nothing is taken inside but `page_alloc`, so there is no cycle. So reads of `mem` take no reference either. A page that the program can write already, as the CPU translates it, needs no lock. A fault for want of a translation looks again, for reads, fetches and writes, by the program and by the kernel's copies. Not tested until T4: a **program** that meets a page in motion, as two
 programs can't have one space before that.
 
-**Settled for T4** (2026-12-30), after the review of T3. None of it can happen while a space has one member, and none of it is written yet.
+**Settled for T4** (2026-12-30), after the review of T3. None of it can happen while a space has one member. All of it is written with T4; point 3 is at `RFORK` in `lib/syscalls.rs`.
 
 1. **A write to text needs all members off their CPUs.** `write_memory` to a text segment looks, in its one hold of `procs`, whether any member of the space has a CPU, and fails with `process is running` if one has. No process gets a CPU without `procs` (`pick_next`), so none can start meanwhile. All come
    back to their programs by an exception return, which does what the `isb` is for. So no CPU is interrupted for this, and an instruction is never changed under one that runs it, which the Arm ARM allows only from and to a few kinds. A write to data needs no such thing.
@@ -445,7 +446,7 @@ T1 to T3 change nothing that a program sees, but for an open `mem` after an exec
 2. **The stack is shared, and the child starts at an entry**, not after the call as in Plan 9. Recommended: safe Rust needs it. C written for Plan 9's `rfork(RFMEM)` would have to change.
 3. **The kernel has `waitword` and `wakeword`; semaphores and `rendezvous` are functions.** Recommended. The other way is Plan 9's three calls,
    closer in name, with more in the kernel and timeouts that are harder to get right. `rendezvous` is written only when a program wants it.
-4. **A thread is a process; no coroutines.** Recommended. The price: a slot, a kernel stack and a stack each. With 64 slots for the whole machine
+4. **A thread is a process; no coroutines.** Recommended. The price: a slot, a kernel stack and a stack each. With the 64 slots of then for the whole machine
    that is little, so `NPROC` should become 128 in T4, once its cost at each tick is measured.
 5. **loom as a dependency from crates.io, for tests only.** Recommended. Nothing of it gets into r9.
 

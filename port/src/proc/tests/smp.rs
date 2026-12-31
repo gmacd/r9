@@ -232,7 +232,7 @@ fn a_child_is_collected_after_all_is_given_back() {
             assert!(!is_dead(child));
             assert_eq!(kill(child), Err(ERR_GONE));
             assert_eq!(note::post(child, &note::INTERRUPT), Err(ERR_GONE));
-            assert!(info(child).is_err() && !pids().contains(&child));
+            assert!(info(child).is_err() && !pids().expect("memory").contains(&child));
             assert_eq!(state_of(child), Some(State::Dead));
         })
     });
@@ -797,7 +797,7 @@ fn threads_make_and_end_processes() {
     let used = |table: &Table| table.procs.iter().filter(|proc| proc.state != State::Free).count();
     let run = |cpu, run: usize| {
         let Some(pid) = pick_next() else {
-            pids().into_iter().filter(|&pid| pid != 0).for_each(wake);
+            pids().expect("memory").into_iter().for_each(wake);
             std::thread::yield_now();
             return;
         };

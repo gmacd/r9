@@ -184,8 +184,11 @@ impl Table {
             cpu
         } else {
             let is_cut = |cpu| mach_of(cpu).preempt_due.load(Ordering::Relaxed);
-            let spent = self.procs.iter().filter(|p| p.state == State::Running && p.is_spent);
-            let spent = spent.filter_map(|proc| proc.cpu).filter(|&cpu| !is_cut(cpu));
+            let is_spent = |cpu: usize| {
+                let proc = &self.procs[self.picked[cpu]];
+                proc.cpu == Some(cpu) && proc.state == State::Running && proc.is_spent
+            };
+            let spent = (0..MAX_CPUS).filter(|&cpu| is_spent(cpu) && !is_cut(cpu));
             let Some(cpu) = spent.min_by_key(|&cpu| cpu != here) else { return };
             mach_of(cpu).preempt_due.store(true, Ordering::Relaxed);
             cpu
@@ -358,10 +361,10 @@ pub(super) extern "C" fn proc_start() -> ! {
             entry(arg);
             exit(pid);
         }
-        Start::User(UserEntry { entry, sp, argc, argv }) => {
+        Start::User(UserEntry { entry, sp, argc, argv, thread }) => {
             // SAFETY: the scheduler loaded the process's address space before the
             // switch here, and whoever made the process gave addresses mapped in it.
-            unsafe { crate::arch::enter_user_args(entry, sp, argc, argv) };
+            unsafe { crate::arch::enter_user_args(entry, sp, argc, argv, thread) };
             unreachable!("enter_user_args returned to the kernel");
         }
         Start::UserState(state) => {
@@ -422,6 +425,7 @@ pub(super) fn pick_next() -> Option<Picked> {
         debug_assert!(proc.state == State::Ready && proc.cpu.is_none());
         proc.state = State::Running;
         proc.cpu = Some(mach.cpu);
+        table.picked[mach.cpu] = idx;
         proc.is_spent &= !goes_ahead;
         if proc.space.is_some() {
             crate::arch::fp_load(&proc.fp);

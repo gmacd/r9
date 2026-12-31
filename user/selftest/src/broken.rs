@@ -18,7 +18,7 @@ const KEPT: usize = 4;
 const WHY: &str = "fault: data abort at 0x0 pc ";
 
 /// More processes than there can be.
-const TOO_MANY: usize = 100;
+const TOO_MANY: usize = 200;
 
 /// The processes in [`stress`] that have children which fault, how many each has, and those that
 /// look at them.

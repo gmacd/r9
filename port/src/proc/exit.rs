@@ -22,14 +22,16 @@ pub fn user_died(reason: DeathReason) -> ! {
 /// End the running process with `reason` as [`user_died`] does, for a fault in user mode whose
 /// trap frame the machine's handle `frame` names, and leave a [record](crash) of it.  Its
 /// parent finds the record once it has collected the process.  The process may be
-/// [kept](broken) with its memory.
+/// [kept](broken) with its memory, but not when others have that memory too.
 pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
     splx(IntrStatus::Enabled);
     crash::record(reason, crate::arch::user_links(frame));
     let pid = up().expect("user_faulted: no process to end");
-    if let Some(space) = space::only_of(pid) {
-        space.detach_all();
-    }
+    let Some(space) = space::only_of(pid) else {
+        user_died(reason);
+    };
+    space.detach_all();
+    drop(space);
     give_up_files(pid);
     if with_table(|table| broken::keep(table, pid, reason)) {
         sched();
@@ -38,10 +40,19 @@ pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
     user_died(reason)
 }
 
-/// Have the process `pid`, which is ending, [leave](space::leave) its space, unmap the shared
+/// Have the process `pid`, which is ending, unmap its own [stack](stacks) if it had joined,
+/// [leave](space::leave) its space, unmap the shared
 /// memory and the text there when it was the last member, and then [close](give_up_files) its
 /// files, since a close may wait.
 pub(super) fn close_files(pid: Pid) {
+    let own = with_table(|table| {
+        let idx = table.slot_of(pid).expect("close_files: process has no slot");
+        let proc = &mut table.procs[idx];
+        proc.thread_stack.take().zip(proc.space.clone())
+    });
+    if let Some((stack, space)) = own {
+        stacks::unmap(&space, stack);
+    }
     if let Some(space) = space::leave(pid) {
         space.detach_all();
         space.drop_text();

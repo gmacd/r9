@@ -117,6 +117,7 @@ impl FpState {
     }
 
     /// The state with such [`word`](FpState::word)s.
+    #[inline(never)]
     pub fn from_words(words: &[u64; FP_WORDS]) -> FpState {
         FpState(core::array::from_fn(|i| words[FpState::place(i)]))
     }
@@ -226,7 +227,7 @@ unsafe extern "Rust" {
     fn arch_aspace_free(aspace: usize);
     fn arch_aspace_switch(aspace: usize);
     fn arch_aspace_kernel();
-    fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize);
+    fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize, thread: usize);
     fn arch_user_start(frame: usize, entry: usize, sp: usize, argc: usize, argv: usize);
     fn arch_fork_state(frame: usize) -> usize;
     fn arch_fork_state_free(handle: usize);
@@ -834,22 +835,23 @@ pub struct TestEntered {
     pub sp: usize,
     pub argc: usize,
     pub argv: usize,
+    pub thread: usize,
     pub masked: bool,
 }
 
 #[cfg(test)]
-unsafe fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize) {
+unsafe fn arch_enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize, thread: usize) {
     if let Some(f) = TEST_ENTRY.take() {
         f();
     }
-    let entered = TestEntered { entry, sp, argc, argv, masked: TEST_MASKED.replace(false) };
+    let entered = TestEntered { entry, sp, argc, argv, thread, masked: TEST_MASKED.replace(false) };
     std::panic::resume_unwind(crate::testalloc::unlimited(|| std::boxed::Box::new(entered)));
 }
 
 #[cfg(test)]
 unsafe fn arch_user_start(_frame: usize, entry: usize, sp: usize, argc: usize, argv: usize) {
     // SAFETY: in a test this enters nothing.
-    unsafe { arch_enter_user_args(entry, sp, argc, argv) };
+    unsafe { arch_enter_user_args(entry, sp, argc, argv, 0) };
 }
 
 /// Mask interrupts, returning their previous state.
@@ -1034,7 +1036,7 @@ pub fn aspace_copy_in(aspace: AddrSpace, addr: usize, src: &[u8]) -> bool {
 }
 
 /// Copy what `aspace` has at the user address `addr` into `dst`, or give `false` when the range is
-/// not mapped there.  The space is one that no process runs in meanwhile, on any CPU, and this
+/// not mapped there.  A process may run in the space meanwhile, and write what is copied.  This
 /// leaves loaded what was.  Interrupts are masked for as long as it takes.
 pub fn aspace_copy_out(aspace: AddrSpace, addr: usize, dst: &mut [u8]) -> bool {
     // SAFETY: the handle came from aspace_make and has not been freed, and the slice names the
@@ -1044,8 +1046,8 @@ pub fn aspace_copy_out(aspace: AddrSpace, addr: usize, dst: &mut [u8]) -> bool {
 
 /// Write `src` at the user address `addr` of `aspace`, all in one page, for a debugger.  The page
 /// is the space's own first, as [`own_page`] says, and so is one of text, which no other space sees
-/// the change of.  The space is one that no process runs in meanwhile, on any CPU, and
-/// this leaves loaded what was.  Interrupts are masked for as long as it takes.
+/// the change of.  A process may run in the space meanwhile, unless it is text that is written.
+/// This leaves loaded what was.  Interrupts are masked for as long as it takes.
 pub fn aspace_write(aspace: AddrSpace, addr: usize, src: &[u8]) -> Owned {
     // SAFETY: as for `aspace_copy_in`.
     unsafe { arch_aspace_write(aspace.0, addr, src.as_ptr(), src.len()) }
@@ -1056,7 +1058,9 @@ pub fn aspace_write(aspace: AddrSpace, addr: usize, src: &[u8]) -> Owned {
 /// either space first writes them, as [`own_page`] says, so each space sees only what it
 /// writes itself.
 /// One call takes a fixed number of pages at most, with interrupts masked, and leaves
-/// `from` loaded.  Nothing may change either space until the last call.  What a call that
+/// `from` loaded.  Nothing may be mapped or unmapped in either space until the last call.  Other
+/// processes may run in `from` and write there: each page is copied as it is when it loses its
+/// write permission.  What a call that
 /// fails has mapped is in `to`, to be freed with it, and `from` can write what it could.
 pub fn aspace_fork_pages(from: AddrSpace, to: AddrSpace, at: usize) -> Forked {
     // SAFETY: the handles came from aspace_make and have not been freed.
@@ -1079,14 +1083,14 @@ pub fn is_user_page(addr: usize) -> bool {
     unsafe { arch_is_user_page(addr) }
 }
 
-/// Copy from the user address `addr` into `dst`, until a fault.  The running process's address space
-/// is loaded.  The machine allows the copy what it allows the program.
+/// Copy from the user address `addr` into `dst`, until a fault.  The address is in the space
+/// that is loaded.  The machine allows the copy what it allows the program.
 pub fn user_copy_in(addr: usize, dst: &mut [u8]) -> Copied {
     // SAFETY: the slice names the bytes this may write, and a fault on user memory ends the copy.
     unsafe { arch_user_copy_in(addr, dst.as_mut_ptr(), dst.len()) }
 }
 
-/// Copy `src` to the user address `addr`, until a fault.  The running process's address space is
+/// Copy `src` to the user address `addr`, until a fault.  The address is in the space that is
 /// loaded.  The machine allows the copy what it allows the program.
 pub fn user_copy_out(addr: usize, src: &[u8]) -> Copied {
     // SAFETY: the slice names the bytes this reads, and a fault on user memory ends the copy.
@@ -1121,7 +1125,7 @@ pub fn aspace_kernel() {
 /// Enter the user mode at the user address `entry`, with the user stack
 /// pointer `sp`, starting the program with `argc` arguments: the machine
 /// holds the argument count in x0 and the user address of the (pointer,
-/// length) pair array in x1, and every other register is cleared.
+/// length) pair array in x1, the thread pointer is `thread`, and every other register is cleared.
 /// This never returns to the caller: the machine runs user code until an
 /// exception takes it back to the kernel, which returns through the trap
 /// frame.
@@ -1129,10 +1133,10 @@ pub fn aspace_kernel() {
 /// # Safety
 /// The process's user address space must be the one loaded, and `entry`,
 /// `sp` and the pair array at `argv` must name addresses mapped in it.
-pub unsafe fn enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize) {
+pub unsafe fn enter_user_args(entry: usize, sp: usize, argc: usize, argv: usize, thread: usize) {
     fp_clear();
     // SAFETY: as the function's safety comment says.
-    unsafe { arch_enter_user_args(entry, sp, argc, argv) };
+    unsafe { arch_enter_user_args(entry, sp, argc, argv, thread) };
 }
 
 /// Change `frame`, the machine's handle to the trap frame of the running process's current system

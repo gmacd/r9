@@ -75,4 +75,14 @@ My worktree had no changes and is removed. I changed no tracked file.
 
 ## What was done (by the author)
 
-Nothing in the round that merged it: no finding is a fault of the code, and the parts belong to the author of M18, who has this report. Open there: the count of `Fork` rounds (1), a page that is taken over, or the gap named in `smp-audit.md` (2), an end of the rounds by time (3), the word "owned" (4), a test that no record is made for an untraced process (5), the long line (6), and `db` after an exec with no breakpoint (7).
+Nothing in the round that merged it. With T4:
+
+| # | What was done |
+|---|---|
+| 1 | The writes that fault during a fork are counted and printed. No check asks that a count isn't 0, as a busy host can make it so |
+| 2 | A fourth sort of round, in which the children have ended before both write. QEMU passes without the flush; the Pi has to tell |
+| 3 | No round begins after 2 s, and the line says how many there were |
+| 4 | It says "writes faulted" |
+| 5 | A test has a call that nobody traces fail if it is recorded |
+| 6 | Mended |
+| 7 | The case is there again |

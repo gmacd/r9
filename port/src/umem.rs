@@ -83,9 +83,10 @@ fn own_page(addr: usize) -> crate::Result<()> {
 /// A range that fails gives [`ERR_BADADDR`].
 ///
 /// The pages of the range that other spaces have too are copied, which gives
-/// [`ERR_NOMEM`] when there is no memory for that.  Only a fork of the process
-/// itself shares them again, so once this has passed, a copy-out to the range in
-/// the same system call does not fail, however long the call sleeps in between.
+/// [`ERR_NOMEM`] when there is no memory for that.  So once this has passed, a copy-out to the range
+/// in the same system call does not fail, however long the call sleeps in between, unless another
+/// process has the same memory.  That one can fork, which has the pages copied once more, or unmap
+/// them.  Then the copy-out can fail, and with it the call, though what it read is gone.
 /// What the program sees in its memory does not change.
 pub fn check_writable(user_addr: usize, len: usize) -> crate::Result<()> {
     check_current(user_addr, len, true).map_err(|_| ERR_BADADDR)?;

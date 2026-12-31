@@ -22,6 +22,7 @@ use super::*;
 use crate::arch::{aspace_free, aspace_kernel, aspace_switch, splhi, splx};
 use crate::dev::ERR_NOMEM;
 use crate::qlock::QLock;
+use crate::segment::Segment;
 use core::sync::atomic::AtomicU64;
 
 /// The number of a space, which no other ever has.
@@ -36,6 +37,8 @@ pub(super) struct Contents {
     pub(super) segments: Segments,
     /// The shared memory.
     pub(super) attached: Vec<Attached>,
+    /// The [stacks](stacks) of those who joined.
+    pub(super) stacks: Vec<Segment>,
     /// The hold on the text, for a program that was loaded.
     pub(super) text: Option<Hold>,
 }
@@ -58,7 +61,7 @@ impl Space {
         segments: Segments,
         text: Option<Hold>,
     ) -> crate::Result<Arc<Space>> {
-        let contents = Contents { segments, attached: Vec::new(), text: None };
+        let contents = Contents { segments, attached: Vec::new(), stacks: Vec::new(), text: None };
         let space = Space {
             number: SpaceId(NEXT_NUMBER.fetch_add(1, Ordering::Relaxed)),
             aspace,
@@ -182,6 +185,13 @@ pub fn space_of(pid: Pid) -> crate::Result<Option<SpaceId>> {
 }
 
 impl Table {
+    /// Whether a CPU has a member of `space`.  None gets one while this hold lasts.
+    pub(super) fn is_running(&self, space: &Arc<Space>) -> bool {
+        self.procs.iter().any(|proc| {
+            proc.cpu.is_some() && proc.space.as_ref().is_some_and(|its| Arc::ptr_eq(its, space))
+        })
+    }
+
     /// Whether no other process is a member of the space of the one in the slot `idx`.
     pub(super) fn is_alone(&self, idx: usize) -> bool {
         let Some(space) = &self.procs[idx].space else {
@@ -217,6 +227,8 @@ pub struct Replaced {
     pub(super) space: Arc<Space>,
     /// Whether it was the last member.
     pub(super) was_alone: bool,
+    /// Its own [stack](stacks), if it had joined.
+    pub(super) stack: Option<usize>,
     pub(super) file: Option<Arc<Chan>>,
 }
 
@@ -224,6 +236,8 @@ pub struct Replaced {
 pub fn free_replaced(old: Replaced) {
     if old.was_alone {
         old.space.detach_all();
+    } else if let Some(stack) = old.stack {
+        stacks::unmap(&old.space, stack);
     }
     let status = splhi();
     aspace_kernel();

@@ -39,30 +39,40 @@ impl Attached {
     }
 }
 
-/// All that is in a [`Space`]: the segments of the program and what is attached.
+/// All that is in a [`Space`]: the segments of the program, what is attached, and the
+/// [stacks](super::stacks) of those who joined.
 pub struct Layout<'a> {
     own: &'a Segments,
     attached: &'a [Attached],
+    stacks: &'a [Segment],
 }
 
 impl<'a> Layout<'a> {
     pub(super) fn of(contents: &'a Contents) -> Layout<'a> {
-        Layout { own: &contents.segments, attached: &contents.attached }
+        Layout { own: &contents.segments, attached: &contents.attached, stacks: &contents.stacks }
     }
 
     /// That of a process with no user memory.
     pub(super) fn empty() -> Layout<'static> {
         static NONE: Segments = Segments::new();
-        Layout { own: &NONE, attached: &[] }
+        Layout { own: &NONE, attached: &[], stacks: &[] }
     }
 
     /// The segments of the program.
+    #[cfg(test)]
     pub(super) fn own(&self) -> &'a Segments {
         self.own
     }
 
-    fn iter(&self) -> impl Iterator<Item = &'a Segment> + Clone {
-        self.own.iter().chain(self.attached.iter().map(|held| &held.segment))
+    /// How many bytes it has that no other space has, but for pages of a fork.
+    pub(super) fn own_size(&self) -> usize {
+        self.own.iter().chain(self.stacks).map(Segment::size).sum()
+    }
+
+    /// All segments.
+    pub(super) fn iter(&self) -> impl Iterator<Item = &'a Segment> + Clone + use<'a> {
+        let attached = self.attached.iter().map(|held| &held.segment);
+        self.own.iter().chain(attached).chain(self.stacks)
     }
 
     /// The segment that holds `addr`, or `None` when none does.
@@ -74,20 +84,22 @@ impl<'a> Layout<'a> {
     pub(super) fn readable(&self, addr: usize) -> Option<&'a Segment> {
         let holds = |held: &&Attached| held.segment.contains(addr) && !held.memory.is_device();
         let attached = || self.attached.iter().find(holds).map(|held| &held.segment);
-        self.own.find(addr).or_else(attached)
+        let stacks = || self.stacks.iter().find(|stack| stack.contains(addr));
+        self.own.find(addr).or_else(attached).or_else(stacks)
     }
 
-    /// The segment of the stack, or `None` for a process without one.
-    pub fn stack(&self) -> Option<&'a Segment> {
-        self.own.find_kind(Kind::Stack)
+    /// The stack that holds `addr`, whoever's it is, or `None` when none does.
+    pub fn stack_at(&self, addr: usize) -> Option<&'a Segment> {
+        self.find(addr).filter(|seg| matches!(seg.kind, Kind::Stack | Kind::Thread))
     }
 
     /// The [`segment::brk_move`] of the process, which is refused too when it would map
-    /// pages where something is attached.
+    /// pages where something is attached or a stack is.
     pub fn brk_move(&self, new_top: usize) -> crate::Result<BrkMove> {
         let mv = segment::brk_move(self.own, new_top)?;
         let meets = |(base, top): (usize, usize)| {
-            self.attached.iter().any(|held| held.segment.base < top && base < held.segment.top)
+            let others = self.attached.iter().map(|held| &held.segment).chain(self.stacks);
+            others.into_iter().any(|seg| seg.lowest() < top && base < seg.top)
         };
         if mv.grow().is_some_and(meets) {
             return Err("brk_move: the end is in another segment");

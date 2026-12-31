@@ -109,6 +109,7 @@ mod inspect;
 pub mod note;
 mod sched;
 mod space;
+mod stacks;
 mod stop;
 pub mod text;
 mod times;
@@ -122,7 +123,7 @@ pub use exec::{
     load_image, load_program, replace_image,
 };
 pub use exit::{Ended, check_interrupted, kill, user_died, user_faulted, wait, wait_ended};
-pub use fork::{kproc, regroup, rfork, uproc_loaded};
+pub use fork::{Thread, kproc, regroup, rfork, rfork_thread, uproc_loaded};
 pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, ProgramFile, args, info, pids};
 pub use inspect::{
@@ -132,6 +133,7 @@ pub use inspect::{
 };
 pub use sched::{preempt_check, sched, scheduler, yield_now};
 pub use space::{Replaced, Space, SpaceId, current_space, discard_aspace, free_replaced, space_of};
+pub use stacks::MAX_STACKS;
 pub use stop::{
     ERR_IN_USE, ERR_NOT_STOPPED, Reason, set_hang, start, start_and_wait, step, stop,
     stop_after_step, stop_at_breakpoint, stop_reason, wait_stopped,
@@ -146,7 +148,7 @@ pub use user::{
 include!("../../../lib/syscalls.rs");
 
 /// The number of process table slots.
-pub const NPROC: usize = 64;
+pub const NPROC: usize = 128;
 
 /// How many of them only the host's owner can use.
 const NPROC_KEPT: usize = 6;
@@ -295,6 +297,8 @@ struct UserEntry {
     sp: usize,
     argc: usize,
     argv: usize,
+    /// The thread pointer.
+    thread: usize,
 }
 
 /// One process table slot: the process and its kernel stack.  Its saved context is apart, in
@@ -391,6 +395,9 @@ pub(crate) struct Proc {
     space: Option<Arc<Space>>,
     /// Whether it is a member of that space no more, as it is ending.
     has_left: bool,
+    /// Where its own [stack](stacks) is, if it has joined the space of another or is the child of
+    /// one that has.
+    thread_stack: Option<usize>,
     /// The file that program was loaded from, open since the exec, or `None` for a program that
     /// was loaded from memory.  It goes as `cwd` does.
     file: Option<Arc<Chan>>,
@@ -461,6 +468,7 @@ impl Proc {
             has_registers: false,
             space: None,
             has_left: false,
+            thread_stack: None,
             file: None,
             fdg: None,
             cwd: None,
@@ -510,6 +518,7 @@ impl Proc {
         self.reason = DeathReason::new();
         self.has_registers = false;
         self.has_left = false;
+        self.thread_stack = None;
         self.broken_number = 0;
         self.stops = stop::Stops::NONE;
         self.state = State::Free;
@@ -553,6 +562,8 @@ pub(crate) struct Table {
     /// Whether each CPU found the run queue empty when it last looked, and has not been called
     /// since.  One that does not run the scheduler is never marked.
     is_idle: [bool; MAX_CPUS],
+    /// The slot of the process that each CPU picked last, which it may have let go of since.
+    picked: [usize; MAX_CPUS],
     /// How many [`Broken`](State::Broken) processes are kept at most: none until
     /// [`set_broken_limit`] says so.
     broken_limit: usize,
@@ -572,6 +583,7 @@ impl Table {
             procs: [const { Proc::new() }; NPROC],
             runq: sched::RunQueue::new(),
             is_idle: [false; MAX_CPUS],
+            picked: [0; MAX_CPUS],
             broken_limit: 0,
             next_broken: 1,
             freed_broken: 0,
@@ -835,6 +847,9 @@ pub(crate) fn set_cpu_for_test(pid: Pid, cpu: Option<usize>) {
     with_table(|table| {
         let idx = table.slot_of(pid).expect("it has a slot");
         table.procs[idx].cpu = cpu;
+        if let Some(cpu) = cpu {
+            table.picked[cpu] = idx;
+        }
     });
 }
 
