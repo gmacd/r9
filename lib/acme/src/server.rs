@@ -256,6 +256,7 @@ impl Server {
 
 /// The server of one connection.
 pub struct Server {
+    owner: Rc<str>,
     fids: BTreeMap<u32, Fid>,
     controls: Vec<Control>,
     waiting: Vec<Waiting>,
@@ -265,9 +266,11 @@ pub struct Server {
     is_end: bool,
 }
 
-impl Default for Server {
-    fn default() -> Server {
+impl Server {
+    /// A server of `owner`'s, who alone can attach.
+    pub fn new(owner: &str) -> Server {
         Server {
+            owner: owner.into(),
             fids: BTreeMap::new(),
             controls: Vec::new(),
             waiting: Vec::new(),
@@ -364,7 +367,7 @@ impl Server {
         let reply = match *request {
             T::Version { msize, version } => self.version(msize, version, session)?,
             T::Auth { .. } => return Err(ERR_NOAUTH.into()),
-            T::Attach { fid, afid, aname, .. } => self.attach(fid, afid, aname)?,
+            T::Attach { fid, afid, uname, aname } => self.attach(fid, afid, uname, aname)?,
             T::Flush { oldtag } => {
                 self.waiting.retain(|waiting| waiting.tag != oldtag);
                 R::Flush
@@ -395,7 +398,7 @@ impl Server {
             }
             T::Stat { fid } => {
                 let node = self.fid(fid)?.node;
-                add_stat(node, &session.editor, data)?;
+                add_stat(node, &session.editor, &self.owner, data)?;
                 R::Stat { stat: Stat::decode(data)? }
             }
         };
@@ -447,12 +450,15 @@ impl Server {
         Ok(R::Version { msize: msize as u32, version: VERSION })
     }
 
-    fn attach(&mut self, fid: u32, afid: u32, dir: &str) -> Result<R<'static>, Reason> {
+    fn attach(&mut self, fid: u32, afid: u32, user: &str, dir: &str) -> Result<R<'static>, Reason> {
         if !self.has_version {
             return Err(ERR_NOVERSION.into());
         }
         if afid != NOFID {
             return Err(ERR_NOAUTH.into());
+        }
+        if *user != *self.owner {
+            return Err(ERR_PERM.into());
         }
         self.check_new_fid(fid)?;
         let is_path = dir.starts_with(['/', '#']) && names::resolve("/", dir.as_bytes()).is_ok();
@@ -584,10 +590,11 @@ impl Server {
         data: &mut Vec<u8>,
     ) -> Result<bool, Reason> {
         let number = fid;
+        let owner = Rc::clone(&self.owner);
         let fid = self.open_fid(fid, OWRITE)?;
         let node = fid.node;
         if node.is_dir() {
-            return read_dir(fid, offset, count, &session.editor, data).map(|()| true);
+            return read_dir(fid, offset, count, &session.editor, &owner, data).map(|()| true);
         }
         match node {
             Node::File(id, Kind::Event) => {
@@ -843,12 +850,13 @@ fn step(node: Node, name: &str, editor: &Editor) -> Result<Node, &'static str> {
     }
 }
 
-/// Add records of the directory `fid` to `data`.
+/// Add records of the directory `fid`, whose files are `owner`'s, to `data`.
 fn read_dir(
     fid: &mut Fid,
     offset: u64,
     count: usize,
     editor: &Editor,
+    owner: &str,
     data: &mut Vec<u8>,
 ) -> Result<(), Reason> {
     if offset == 0 {
@@ -861,7 +869,7 @@ fn read_dir(
     let mut record = Vec::new();
     while let Some((node, next)) = child(fid.node, fid.next, editor)? {
         record.clear();
-        add_stat(node, editor, &mut record)?;
+        add_stat(node, editor, owner, &mut record)?;
         if data.len() + record.len() > count {
             if data.is_empty() {
                 return Err(ERR_COUNT.into());
@@ -898,8 +906,8 @@ fn child(dir: Node, next: u64, editor: &Editor) -> Result<Option<(Node, u64)>, R
     Ok(found.map(|node| (node, next + 1)))
 }
 
-/// Add the record of `node` to `data`.
-fn add_stat(node: Node, editor: &Editor, data: &mut Vec<u8>) -> Result<(), Reason> {
+/// Add the record of `node`, which is `owner`'s, to `data`.
+fn add_stat(node: Node, editor: &Editor, owner: &str, data: &mut Vec<u8>) -> Result<(), Reason> {
     let number;
     let (name, mode) = match node {
         Node::Root => ("/", 0o555),
@@ -933,9 +941,9 @@ fn add_stat(node: Node, editor: &Editor, data: &mut Vec<u8>) -> Result<(), Reaso
         mtime: 0,
         length: length as u64,
         name,
-        uid: "acme",
-        gid: "acme",
-        muid: "acme",
+        uid: owner,
+        gid: owner,
+        muid: owner,
     };
     let start = data.len();
     data.resize(start + stat.encoded_len()?, 0);

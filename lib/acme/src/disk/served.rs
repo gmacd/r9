@@ -84,7 +84,7 @@ impl Client {
     fn new(user: User) -> Client {
         let mut client = Client {
             user,
-            server: Server::default(),
+            server: Server::new("none"),
             tag: 0,
             fid: 1,
             is_end: false,
@@ -601,6 +601,17 @@ fn errors_and_cons_go_to_the_windows_for_messages() {
     client.write(1001, "own\n").unwrap();
     assert_eq!(client.user.errors("/d"), "wrong\nown\n");
     assert_eq!(client.user.errors("/w"), "said\n");
+}
+
+/// The files are for the user who runs the editor.
+#[test]
+fn an_attach_of_another_user_is_refused() {
+    let (mut client, _) = Client::with_file("text");
+    for uname in ["ann", ""] {
+        let attach = T::Attach { fid: 9, afid: NOFID, uname, aname: "" };
+        assert_eq!(client.done(&attach), Err("permission denied".into()));
+    }
+    client.attach(9, "").unwrap();
 }
 
 #[test]

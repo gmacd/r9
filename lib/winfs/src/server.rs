@@ -228,6 +228,8 @@ struct Flip {
 
 /// The server of one connection and the windows.
 pub struct Server<M: Memory> {
+    /// The user whose files they are, and who alone can attach.
+    owner: String,
     pub(crate) desk: Desk<M>,
     fids: BTreeMap<u32, Fid>,
     msize: usize,
@@ -254,9 +256,10 @@ pub struct Server<M: Memory> {
 }
 
 impl<M: Memory> Server<M> {
-    /// A server without windows, for a screen of `width` by `height` pixels.
-    pub fn new(memory: M, width: usize, height: usize) -> Server<M> {
+    /// A server of `owner`'s without windows, for a screen of `width` by `height` pixels.
+    pub fn new(memory: M, width: usize, height: usize, owner: &str) -> Server<M> {
         Server {
+            owner: owner.into(),
             desk: Desk::new(memory, width, height),
             fids: BTreeMap::new(),
             msize: MSIZE,
@@ -367,7 +370,7 @@ impl<M: Memory> Server<M> {
         let reply = match *request {
             T::Version { msize, version } => self.version(msize, version, out)?,
             T::Auth { .. } => return Err(ERR_NOAUTH),
-            T::Attach { fid, afid, aname, .. } => self.attach(fid, afid, aname)?,
+            T::Attach { fid, afid, uname, aname } => self.attach(fid, afid, uname, aname)?,
             T::Flush { oldtag } => self.flush(oldtag, out),
             T::Walk { fid, newfid, ref names } => self.walk(fid, newfid, names.as_slice())?,
             T::Open { fid, mode } => self.open(fid, mode)?,
@@ -402,7 +405,7 @@ impl<M: Memory> Server<M> {
             }
             T::Stat { fid } => {
                 let node = self.fid(fid)?.node;
-                self.stat(node, |stat| stat.encode_to(data))??;
+                self.stat(node, |stat| stat.encode_to(&self.owner, data))??;
                 R::Stat { stat: Stat::decode(data)? }
             }
         };
@@ -468,12 +471,21 @@ impl<M: Memory> Server<M> {
     }
 
     /// Attach the tree that `spec` asks for, which may be a new window.
-    fn attach(&mut self, fid: u32, afid: u32, spec: &str) -> Result<R<'static>, &'static str> {
+    fn attach(
+        &mut self,
+        fid: u32,
+        afid: u32,
+        user: &str,
+        spec: &str,
+    ) -> Result<R<'static>, &'static str> {
         if !self.has_version {
             return Err(ERR_NOVERSION);
         }
         if afid != NOFID {
             return Err(ERR_NOAUTH);
+        }
+        if user != self.owner {
+            return Err(ERR_PERM);
         }
         self.check_new_fid(fid)?;
         let (node, owned) = match spec.trim().split_once(' ').unwrap_or((spec.trim(), "")) {
@@ -838,7 +850,7 @@ impl<M: Memory> Server<M> {
         let mut record = Vec::new();
         while let Some(node) = self.child(dir.node, dir.index)? {
             record.clear();
-            self.stat(node, |stat| stat.encode_to(&mut record))??;
+            self.stat(node, |stat| stat.encode_to(&self.owner, &mut record))??;
             if data.len() + record.len() > count {
                 if data.is_empty() {
                     return Err(ERR_COUNT);
@@ -1161,8 +1173,8 @@ struct Record {
 }
 
 impl Record {
-    /// Add the record as it is on the wire to `data`.
-    fn encode_to(&self, data: &mut Vec<u8>) -> Result<(), &'static str> {
+    /// Add the record of a file of `owner`'s as it is on the wire to `data`.
+    fn encode_to(&self, owner: &str, data: &mut Vec<u8>) -> Result<(), &'static str> {
         let stat = Stat {
             ty: 0,
             dev: 0,
@@ -1172,9 +1184,9 @@ impl Record {
             mtime: 0,
             length: self.length,
             name: &self.name,
-            uid: "wsys",
-            gid: "wsys",
-            muid: "wsys",
+            uid: owner,
+            gid: owner,
+            muid: owner,
         };
         let start = data.len();
         data.resize(start + stat.encoded_len()?, 0);

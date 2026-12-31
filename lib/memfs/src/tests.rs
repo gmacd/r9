@@ -30,7 +30,7 @@ const BUDGET: usize = 64 * 1024 * 1024;
 const CYCLES: usize = if cfg!(miri) { 20 } else { 10_000 };
 
 fn new_tree() -> Tree {
-    Tree::new(BUDGET).expect("room for the root")
+    Tree::new(BUDGET, "none").expect("room for the root")
 }
 
 fn new_client() -> Client<Tree> {
@@ -39,7 +39,7 @@ fn new_client() -> Client<Tree> {
 
 /// A client of a server with a budget of `budget` bytes.
 fn client_with(budget: usize) -> Client<Tree> {
-    Client::new(Tree::new(budget).expect("room for the root"))
+    Client::new(Tree::new(budget, "none").expect("room for the root"))
 }
 
 trait Usage {
@@ -242,7 +242,9 @@ fn a_full_tree_refuses_more_and_goes_on() {
 
 #[test]
 fn a_tree_of_many_small_files_fills_too() {
-    let mut client = client_with(64 * 1024);
+    /// Room for one more long name when it is full, and not for two.
+    const FULL: usize = 64 * 1024 + 200;
+    let mut client = client_with(FULL);
     let mut made = 0;
     let refused = loop {
         client.walk(0, 1, &[]);
@@ -256,7 +258,7 @@ fn a_tree_of_many_small_files_fills_too() {
         assert!(made < 100);
     };
     assert_eq!(R::decode(&refused).unwrap().1, R::Error { name: ERR_FULL });
-    assert_eq!(made, (64 * 1024 - Budget::FOR_FIDS - ROOT_COST - 2 * FID_COST) / (NODE_COST + 2));
+    assert_eq!(made, (FULL - Budget::FOR_FIDS - ROOT_COST - 2 * FID_COST) / (NODE_COST + 2));
     client.walk(0, 1, &["0"]);
     let rename = |name| T::Wstat { fid: 1, stat: Stat { name, ..Stat::unchanged() } };
     let taken = "x".repeat(NAME_MAX);
@@ -282,8 +284,8 @@ fn a_fid_over_the_budget_is_refused() {
 
 #[test]
 fn a_budget_with_no_room_for_the_root_starts_nothing() {
-    assert_eq!(Tree::new(ROOT_COST + Budget::FOR_FIDS - 1).err(), Some(ERR_FULL));
-    assert_eq!(serve(0, || 0, |_| Some(0), |_| true), Err(ERR_FULL));
+    assert_eq!(Tree::new(ROOT_COST + Budget::FOR_FIDS - 1, "none").err(), Some(ERR_FULL));
+    assert_eq!(serve(0, "none", || 0, |_| Some(0), |_| true), Err(ERR_FULL));
 }
 
 #[test]
@@ -419,6 +421,7 @@ fn serve_bytes(mut input: &[u8], step: usize) -> (Result<(), &'static str>, Vec<
     };
     let served = serve(
         BUDGET,
+        "none",
         || 0,
         read,
         |reply| {
@@ -473,7 +476,7 @@ fn a_message_of_a_size_the_connection_does_not_allow_ends_it() {
 
 #[test]
 fn a_connection_that_does_not_read_or_write_fails() {
-    assert_eq!(serve(BUDGET, || 0, |_| None, |_| true), Err(ERR_READ));
+    assert_eq!(serve(BUDGET, "none", || 0, |_| None, |_| true), Err(ERR_READ));
     let mut input = HELLO;
     let read = |buf: &mut [u8]| {
         let (now, rest) = input.split_at(buf.len());
@@ -481,7 +484,7 @@ fn a_connection_that_does_not_read_or_write_fails() {
         input = rest;
         Some(now.len())
     };
-    assert_eq!(serve(BUDGET, || 0, read, |_| false), Err(ERR_WRITE));
+    assert_eq!(serve(BUDGET, "none", || 0, read, |_| false), Err(ERR_WRITE));
 }
 
 /// A request that is held gets no reply, and its flush does, after which the tag is
@@ -520,4 +523,73 @@ fn a_flush_overtakes_a_reply_that_is_held() {
 /// Whether `reply` is an Rerror.
 fn is_refused(reply: &[u8]) -> bool {
     matches!(R::decode(reply).unwrap().1, R::Error { .. })
+}
+
+/// A file has who made it as its owner and who wrote it last, and the group of its directory.  Only
+/// the owner of the root makes files there, until its mode lets others.
+#[test]
+fn files_belong_to_who_makes_them() {
+    const BOB: u32 = 90;
+    const NONE: u32 = 91;
+    let mut client = Client::new(Tree::new(BUDGET, "ann").expect("room for the root"));
+    client.server.set_checks(true);
+    for (fid, uname) in [(ROOT_FID + 1, "ann"), (BOB, "bob"), (NONE, "none")] {
+        client.ok(T::Attach { fid, afid: NOFID, uname, aname: "" });
+    }
+    const ANN: u32 = ROOT_FID + 1;
+    let keep = Stat::unchanged();
+    let make = |name, perm| T::Create { fid: 2, name, perm, mode: OWRITE };
+    let owners = |client: &mut Client<Tree>, name| {
+        client.walk(ANN, 3, &[name]);
+        let reply = client.ask(T::Stat { fid: 3 });
+        client.ok(T::Clunk { fid: 3 });
+        let R::Stat { stat } = R::decode(&reply).unwrap().1 else { panic!("no stat of {name}") };
+        (String::from(stat.uid), String::from(stat.gid), String::from(stat.muid))
+    };
+    let are = |uid: &str, gid: &str, muid: &str| (uid.into(), gid.into(), muid.into());
+
+    for user in [BOB, NONE] {
+        client.walk(user, 2, &[]);
+        client.refused(make("theirs", 0o600), ERR_PERM);
+        client.ok(T::Clunk { fid: 2 });
+    }
+    client.walk(ANN, 2, &[]);
+    client.ok(make("shared", 0o666));
+    client.ok(T::Wstat { fid: 2, stat: Stat { mode: 0o666, ..keep } });
+    client.ok(T::Clunk { fid: 2 });
+    client.walk(ANN, 2, &[]);
+    client.ok(make("own", 0o600));
+    client.ok(T::Clunk { fid: 2 });
+    assert_eq!(owners(&mut client, "own"), are("ann", "ann", "ann"));
+
+    client.walk(BOB, 2, &["own"]);
+    client.refused(T::Open { fid: 2, mode: OREAD }, ERR_PERM);
+    client.refused(T::Wstat { fid: 2, stat: Stat { mode: 0o666, ..keep } }, ERR_PERM);
+    client.refused(T::Remove { fid: 2 }, ERR_PERM);
+    client.walk(BOB, 2, &["shared"]);
+    client.ok(T::Open { fid: 2, mode: OWRITE });
+    client.write(2, 0, b"bob's");
+    client.ok(T::Clunk { fid: 2 });
+    assert_eq!(owners(&mut client, "shared"), are("ann", "ann", "bob"));
+
+    client.walk(ANN, 2, &[]);
+    client.ok(T::Wstat { fid: 2, stat: Stat { mode: DMDIR | 0o777, ..keep } });
+    client.ok(T::Clunk { fid: 2 });
+    for (user, name) in [(BOB, "bobs"), (NONE, "nobodys")] {
+        client.walk(user, 2, &[]);
+        client.ok(make(name, 0o600));
+        client.refused(T::Wstat { fid: 2, stat: Stat { uid: "ann", ..keep } }, ERR_PERM);
+        client.ok(T::Clunk { fid: 2 });
+    }
+    assert_eq!(owners(&mut client, "bobs"), are("bob", "ann", "bob"));
+    assert_eq!(owners(&mut client, "nobodys"), are("none", "ann", "none"));
+}
+
+/// The root of a tree that nobody owns is open to all.
+#[test]
+fn a_root_of_nobody_is_for_all() {
+    for (owner, mode) in [("none", 0o777), ("ann", 0o755)] {
+        let mut tree = Tree::new(BUDGET, owner).expect("room for the root");
+        assert_eq!(fileserver::Tree::attributes(&mut tree, ROOT).unwrap().mode, DMDIR | mode);
+    }
 }

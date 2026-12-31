@@ -81,7 +81,7 @@ impl Files {
             input.write(b"o")?;
             result
         })?;
-        Ok(Files { pipe, reader, server: Server::default(), replies: Vec::new() })
+        Ok(Files { pipe, reader, server: Server::new(&libr9::own_user()?), replies: Vec::new() })
     }
 
     /// Whether requests can still come.

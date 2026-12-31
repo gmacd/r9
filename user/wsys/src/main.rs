@@ -271,17 +271,20 @@ fn pass_on(from: &File, to: &File) -> Result<(), Error> {
 }
 
 /// Send each note that `notes` gives, with a process whose group it is for.  When that has
-/// ended nobody gets it.
+/// ended nobody gets it, nor if it is another user's: the host's owner could send that, and whoever
+/// names a process to a window may not.
 fn send_notes(notes: &File) -> Result<(), Error> {
     let own = libr9::file_number(&format!("#p/{}/noteid", libr9::own_pid()?))?;
+    let user = libr9::own_user()?;
     let mut message = [0; 64];
     loop {
         let len = notes.read(&mut message)?;
         let message = core::str::from_utf8(&message[..len]).unwrap_or("");
         let Some((note, pid)) = message.split_once(' ') else { return Ok(()) };
         if libr9::file_number(&format!("#p/{pid}/noteid")).is_ok_and(|group| group != own) {
-            let _ = File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE)
-                .and_then(|group| group.write(note.as_bytes()));
+            let group = File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE);
+            let is_own = |group: &File| group.stat().is_ok_and(|stat| stat.uid == user);
+            let _ = group.ok().filter(is_own).map(|group| group.write(note.as_bytes()));
         }
     }
 }
@@ -351,8 +354,9 @@ fn serve(connection: File, pixels: Pixels) -> Result<(), &'static str> {
     keep_only(&[&[connection.fd()], &pixels.fds()[..]].concat()).map_err(|_| "no /dev/null")?;
     libr9::path_chdir("/").map_err(|_| "no root")?;
     let pid = libr9::file_number("#c/pid").map_err(|_| "no pid")?;
+    let owner = libr9::own_user().map_err(|_| "no user")?;
     let screen = pixels.screen();
-    let server = Server::new(Segments { pid, last: 0 }, screen.width, screen.height);
+    let server = Server::new(Segments { pid, last: 0 }, screen.width, screen.height, &owner);
     let read = |buf: &mut [u8]| connection.read(buf).ok();
     let write = |buf: &[u8]| connection.write(buf).is_ok();
     let clock = || (libr9::nsec() / 1_000_000) as u32;

@@ -69,8 +69,9 @@ fn check_commands() {
         ("cd /tmp; echo rc-w* /boot/bin/ec?o", "rc-words /boot/bin/echo\n"),
     ]);
     expect_all("none", "", "rc: none: file does not exist\n", "file does not exist");
+    expect_all("/tmp/rc-words", "", "rc: /tmp/rc-words: permission denied\n", "permission denied");
     expect_all(
-        "/tmp/rc-words",
+        "chmod +x /tmp/rc-words; /tmp/rc-words",
         "",
         "rc: /tmp/rc-words: load: the file ends early\n",
         "load: the file ends early",

@@ -167,7 +167,7 @@ impl Client {
     fn unopened() -> Client {
         let segments = Segments::default();
         let buffers = [0x1111_1111, 0x2222_2222].map(|junk| Buffer(vec![junk; WIDTH * HEIGHT]));
-        let server = Server::new(segments.clone(), WIDTH, HEIGHT);
+        let server = Server::new(segments.clone(), WIDTH, HEIGHT, "test");
         let mut client = Client { server, segments, buffers, shown: 0, last_fid: 0 };
         let version = T::Version { msize: MSIZE as u32, version: VERSION };
         assert_eq!(replies(&client.send(NOTAG, &version)).len(), 1);
@@ -1401,6 +1401,19 @@ fn a_remove_lets_go_of_the_fid() {
     assert_eq!(client.call(&T::Remove { fid: root }).unwrap_err(), "permission denied");
     assert_eq!(client.segments.live.get(), 0);
     assert_eq!(client.call(&T::Clunk { fid: root }).unwrap_err(), "unknown fid");
+}
+
+/// The windows are for the user who runs the window system, and so nobody else makes one.
+#[test]
+fn an_attach_of_another_user_is_refused() {
+    let mut client = Client::new();
+    for uname in ["ann", "none", ""] {
+        for aname in ["", "private", "new -r 0 0 100 100"] {
+            let attach = T::Attach { fid: 9, afid: NOFID, uname, aname };
+            assert_eq!(client.call(&attach).map(drop), Err("permission denied".into()));
+        }
+    }
+    client.attach("").unwrap();
 }
 
 #[test]
