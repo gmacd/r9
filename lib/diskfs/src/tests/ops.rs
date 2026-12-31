@@ -456,7 +456,9 @@ fn a_wstat_changes_all_it_is_asked_or_nothing() {
     });
     assert_eq!(fs.walk(ROOT, "file"), Err(ERR_NOENT));
     fs.wstat(id, &Stat { name: "new", ..wanted() }, LATER).unwrap();
-    with_stat(&mut fs, id, |stat| assert_eq!((stat.mtime, stat.muid), (5, "bootes")));
+    with_stat(&mut fs, id, |stat| assert_eq!((stat.mtime, stat.muid), (5, "adm")));
+    fs.wstat(id, &Stat { mtime: 6, ..wanted() }, LATER).unwrap();
+    with_stat(&mut fs, id, |stat| assert_eq!((stat.mtime, stat.muid), (6, "bootes")));
     fs.wstat(ROOT, &Stat { gid: "sys", mode: DMDIR | 0o700, ..wanted() }, BY).unwrap();
     let child = fs.create(ROOT, "child", 0, BY).unwrap();
     with_stat(&mut fs, child, |stat| assert_eq!(stat.gid, "sys"));

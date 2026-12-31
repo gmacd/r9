@@ -32,7 +32,9 @@
 //! A shell that ends with `halt` ends the machine's work, and so does the note `halt` to `init`,
 //! whose pid is in the variable `init`: that is for the shells that others have started, such as
 //! those in windows.  The note can be `halt pid`.  Then that process, a shell that has something to
-//! do as it ends, has a short time for it.  `init` ends every other process, and then itself, with
+//! do as it ends, has some seconds for it, and so have the programs in windows, as [`waiting`]
+//! says.  `shutdown` and `reboot` do the same, and the kernel then switches the machine off or
+//! starts it again.  `init` ends every other process, and then itself, with
 //! nothing left behind.  The servers of disks come last, and have time to end by themselves, so
 //! that a disk is left in order.
 
@@ -41,6 +43,8 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
+
+mod waiting;
 
 use alloc::{format, string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,15 +59,25 @@ const NO_SHELL: &str = "init: no shell";
 /// The status that a shell ends with to stop the machine, and the note that does so too.
 const HALT: &str = "halt";
 
+/// The same, where the kernel then does more: it switches the machine off, or starts it again.
+const ENDS: [&str; 3] = [HALT, "shutdown", "reboot"];
+
+/// Which of [`ENDS`] was asked for first, counted from 1, or 0 before that.  A later one only ends
+/// a wait.
+static END: AtomicU64 = AtomicU64::new(0);
+
 /// Whether the note [`HALT`] has come, and whether the machine's work ends already.
 static IS_HALTED: AtomicBool = AtomicBool::new(false);
 static IS_ENDING: AtomicBool = AtomicBool::new(false);
 
+/// How many such notes have come.
+static HALTS: AtomicU64 = AtomicU64::new(0);
+
+/// The process that [`run`] started last, which is the shell once the first one runs.
+static STARTED: AtomicU64 = AtomicU64::new(0);
+
 /// The processes that such notes name, and 0 where there is none.  More are not waited for.
 static HALTING: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-
-/// How long those have to end at a halt, all together, in nanoseconds.
-const HALTING_LIMIT: i64 = 2_000_000_000;
 
 /// How long, in milliseconds, such a note that came just before a wait began goes unseen.
 const HALT_MS: u64 = 100;
@@ -140,7 +154,7 @@ extern "C" fn main() {
         let is_missing = ended.as_ref().is_ok_and(|status| status == NO_SHELL);
         failures = if is_missing { failures + 1 } else { 0 };
         match ended.as_deref() {
-            Ok(HALT) => break,
+            Ok(status) if ask_end(status) => break,
             Ok(NO_SHELL) if failures == TRIES => libr9::exits(NO_SHELL),
             Ok(NO_SHELL) => {}
             Ok("") => libr9::println!("init: rc ended"),
@@ -156,7 +170,7 @@ extern "C" fn main() {
     }
     IS_ENDING.store(true, Ordering::Relaxed);
     libr9::alarm(0);
-    await_halting();
+    waiting::await_programs(STARTED.load(Ordering::Relaxed));
     let halted = libr9::nsec();
     let mut is_late = false;
     while !end_all(is_late).unwrap_or_else(|err| {
@@ -169,44 +183,38 @@ extern "C" fn main() {
         }
         libr9::sleep(1);
     }
-    libr9::exits("init: halt")
+    let end = (END.load(Ordering::Relaxed) as usize).saturating_sub(1);
+    libr9::exits(&format!("init: {}", ENDS[end]))
+}
+
+/// Whether `word` is one of [`ENDS`].  If none was asked for before, it is what the machine's work
+/// ends with.
+fn ask_end(word: &str) -> bool {
+    let Some(at) = ENDS.iter().position(|end| *end == word) else { return false };
+    let _ = END.compare_exchange(0, at as u64 + 1, Ordering::Relaxed, Ordering::Relaxed);
+    true
 }
 
 /// Handle a note.  None ends `init`.  A note doesn't end a wait that begins after it, so once
-/// [`HALT`] has come an alarm ends each, until `init` ends the machine's work.
+/// one of [`ENDS`] has come an alarm ends each, until `init` ends the machine's work.
 fn handle(note: &str) -> bool {
     let mut words = note.split_ascii_whitespace();
     let kind = words.next().unwrap_or("");
-    if kind == HALT {
+    let is_end = ask_end(kind);
+    if is_end {
         if let Some(pid) = words.next().and_then(|pid| pid.parse().ok())
             && let Some(slot) = HALTING.iter().find(|slot| slot.load(Ordering::Relaxed) == 0)
         {
             slot.store(pid, Ordering::Relaxed);
         }
+        HALTS.fetch_add(1, Ordering::Relaxed);
         IS_HALTED.store(true, Ordering::Relaxed);
     }
     let is_unseen = IS_HALTED.load(Ordering::Relaxed) && !IS_ENDING.load(Ordering::Relaxed);
-    if is_unseen && [HALT, "alarm"].contains(&kind) {
+    if is_unseen && (is_end || kind == "alarm") {
         libr9::alarm(HALT_MS);
     }
     true
-}
-
-/// Wait until the processes of [`HALTING`] have ended, also those that are named meanwhile, but
-/// no longer than [`HALTING_LIMIT`].  Say which ones are ended before they are done.
-fn await_halting() {
-    let end = libr9::nsec() + HALTING_LIMIT;
-    let is_there = |slot: &AtomicU64| {
-        let pid = slot.load(Ordering::Relaxed);
-        pid != 0 && !libr9::has_ended(pid)
-    };
-    while HALTING.iter().any(is_there) && libr9::nsec() < end {
-        libr9::sleep(10);
-    }
-    for slot in HALTING.iter().filter(|slot| is_there(slot)) {
-        let pid = slot.load(Ordering::Relaxed);
-        libr9::eprintln!("init: no longer waits for process {pid}");
-    }
 }
 
 /// Make the name space and the environment.  What fails is reported, and a shell without
@@ -371,6 +379,7 @@ fn run_to(path: &str, args: &[&str], flags: u64, output: Option<&File>) -> Resul
         }
         Forked::Parent(pid) => pid,
     };
+    STARTED.store(pid, Ordering::Relaxed);
     loop {
         if IS_HALTED.load(Ordering::Relaxed) {
             return Ok(HALT.into());

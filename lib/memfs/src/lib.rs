@@ -46,5 +46,7 @@ pub fn serve(
     read: impl FnMut(&mut [u8]) -> Option<usize>,
     write: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), &'static str> {
-    fileserver::serve(&mut Server::new(Tree::new(budget)?, now), read, write)
+    let mut server = Server::new(Tree::new(budget)?, now);
+    server.set_checks(false);
+    fileserver::serve(&mut server, read, write)
 }

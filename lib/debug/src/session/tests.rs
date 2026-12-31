@@ -29,6 +29,8 @@ struct Fake {
     is_late: bool,
     /// Whether the user has interrupted the command.
     is_interrupted: bool,
+    /// Whether it has executed another program.
+    is_other: bool,
 }
 
 impl Fake {
@@ -135,6 +137,7 @@ impl Process for Shared {
                     Some(Event::Exec) => {
                         fake.text.fill(NOP + 1);
                         (fake.registers[PC], fake.reason) = (TEXT, "hang".into());
+                        fake.is_other = true;
                     }
                     None if message == "step" => {
                         let pc = fake.registers[PC];
@@ -177,6 +180,10 @@ impl Process for Shared {
         Ok(())
     }
 
+    fn is_same_program(&mut self) -> Result<bool, &'static str> {
+        Ok(!self.0.borrow().is_other)
+    }
+
     fn is_interrupted(&mut self) -> bool {
         self.0.borrow().is_interrupted
     }
@@ -200,6 +207,7 @@ fn with(text: &[u32], f: impl FnOnce(&mut Session<Shared>, &Shared)) {
         is_held: false,
         is_late: false,
         is_interrupted: false,
+        is_other: false,
     })));
     f(&mut Session::new(fake.clone(), Some(&names)), &fake);
     let is_broken = is_broken(&fake.0.borrow().reason);
@@ -423,10 +431,27 @@ fn an_exec_takes_the_breakpoints_away() {
     with(&[NOP; 24], |session, fake| {
         expect(session, "break ls::show", "break ls::show+0x0\n");
         fake.0.borrow_mut().events.push_back(Event::Exec);
-        expect(session, "cont", "hang: ls::main+0x0\n");
+        let said = "it may run another program now, so there are no names\n";
+        expect(session, "cont", &format!("{said}hang: 0x10000\n"));
         assert!(fake.0.borrow().text.iter().all(|&word| word == NOP + 1));
         expect_wrong(session, "cont", "another program is there: delete the breakpoints");
+        expect(session, "break", "10010 0x10010\n");
+        expect_wrong(session, "break ls::show", "the program has no names");
     });
+}
+
+/// One that crashed after an exec, or that nobody has looked at since, has no names either.
+#[test]
+fn no_command_has_the_names_of_another_program() {
+    for command in ["stack", "regs", "break", "break 10010"] {
+        with(&[NOP; 24], |session, fake| {
+            fake.0.borrow_mut().is_other = true;
+            let (text, done) = run(session, command);
+            assert_eq!(done, Ok(Next::Command), "{command}");
+            assert!(text.starts_with("it may run another program now"), "{text}");
+            assert!(!text.contains("::"), "{text}");
+        });
+    }
 }
 
 #[test]

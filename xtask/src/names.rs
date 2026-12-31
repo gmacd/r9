@@ -1,8 +1,10 @@
-//! Writes the table of names that a program carries, whose format `lib/debug` defines, from the
-//! symbol table that the linker made.  `llvm-nm` reads that and demangles the names.
+//! Writes the table of names and [lines](crate::lines) that a program carries, whose format
+//! `lib/debug` defines.  The names are from the symbol table that the linker made.  `llvm-nm`
+//! reads that and demangles the names.
 
+use crate::lines::{self, Call, Parts};
 use crate::{Result, llvm_tool, output_text};
-use debug::names::{ENTRY_LEN, HEADER_LEN, LEN_MAX, MAGIC, SUMMED, checksum};
+use debug::names::{BLOCK_LEN, ENTRY_LEN, HEADER_LEN, LEN_MAX, MAGIC, SUMMED, checksum};
 use debug::{Error, Names, names_range};
 use std::{collections::HashMap, path::Path, process::Command};
 
@@ -75,8 +77,8 @@ fn plain(name: &str) -> String {
     name.split(" (.llvm.").next().unwrap_or(name).to_string()
 }
 
-/// The table of `functions`, which are in the order of their addresses.
-pub fn table(functions: &[Function]) -> Result<Vec<u8>> {
+/// The table of `functions` and `calls`, which are in the order of their addresses.
+pub fn table(functions: &[Function], calls: &[Call]) -> Result<Vec<u8>> {
     let base = functions.first().map_or(0, |function| function.start);
     let mut entries = Vec::with_capacity(functions.len() * ENTRY_LEN);
     let mut names = Vec::new();
@@ -96,14 +98,19 @@ pub fn table(functions: &[Function]) -> Result<Vec<u8>> {
             entries.extend(number.to_le_bytes());
         }
     }
-    let mut table = Vec::with_capacity(HEADER_LEN + entries.len() + names.len());
+    let Parts { blocks, files, rows } = lines::parts(base, calls)?;
+    let mut table = Vec::new();
     table.extend(MAGIC.to_le_bytes());
     table.extend([0; 4]);
     table.extend(base.to_le_bytes());
     table.extend(u32::try_from(functions.len())?.to_le_bytes());
-    table.extend(u32::try_from(names.len())?.to_le_bytes());
-    table.extend(entries);
-    table.extend(names);
+    for len in [names.len(), blocks.len() / BLOCK_LEN, files.len(), rows.len()] {
+        table.extend(u32::try_from(len)?.to_le_bytes());
+    }
+    debug_assert!(table.len() == HEADER_LEN);
+    for part in [entries, names, blocks, files, rows] {
+        table.extend(part);
+    }
     if table.len() > LEN_MAX {
         return Err(format!("a table of {} bytes is too long", table.len()).into());
     }
@@ -113,8 +120,8 @@ pub fn table(functions: &[Function]) -> Result<Vec<u8>> {
 }
 
 /// Fail unless the program `file`, read as r9 reads it, has a table with just `functions`, and
-/// finds each by its first address and its last.
-pub fn check(file: &[u8], functions: &[Function]) -> Result<()> {
+/// finds each by its first address and its last, and the place of each of `calls`.
+pub fn check(file: &[u8], functions: &[Function], calls: &[Call]) -> Result<()> {
     let range = names_range(|at, buf| {
         let from = usize::try_from(at).ok().and_then(|at| file.get(at..)?.get(..buf.len()));
         buf.copy_from_slice(from.ok_or(Error::NotElf)?);
@@ -134,7 +141,19 @@ pub fn check(file: &[u8], functions: &[Function]) -> Result<()> {
             }
         }
     }
+    for Call { address, place } in calls {
+        let found = names.line(*address).map(|line| (line.file, line.line));
+        if found != place.as_ref().map(|(file, line)| (file.as_str(), *line)) {
+            return Err(format!("{address:#x} is at {place:?}, not at {found:?}").into());
+        }
+    }
     Ok(())
+}
+
+/// A function for a test.
+#[cfg(test)]
+pub fn function(start: u64, len: u64, name: &str) -> Function {
+    Function { start, len, name: name.into() }
 }
 
 #[cfg(test)]
@@ -155,10 +174,6 @@ other               |0000000000010040|   t  |              FUNC|0000000000000008
 main                |0000000000010040|   t  |              FUNC|0000000000000008|     |.text
 a::DATA             |0000000000053000|   R  |            OBJECT|0000000000000008|     |.rodata
 ";
-
-    fn function(start: u64, len: u64, name: &str) -> Function {
-        Function { start, len, name: name.into() }
-    }
 
     #[test]
     fn the_functions_are_read_and_put_in_order() {
@@ -214,9 +229,9 @@ a::DATA             |0000000000053000|   R  |            OBJECT|0000000000000008
     #[test]
     fn a_program_whose_table_says_something_else_is_an_error() {
         let functions = parse(LINES).unwrap();
-        let shipped = file(&table(&functions).unwrap());
-        check(&shipped, &functions).unwrap();
-        assert!(check(&shipped, &functions[1..]).is_err());
+        let shipped = file(&table(&functions, &[]).unwrap());
+        check(&shipped, &functions, &[]).unwrap();
+        assert!(check(&shipped, &functions[1..], &[]).is_err());
         let changes: [fn(&mut Function); 3] = [
             |function| function.start -= 1,
             |function| function.len += 1,
@@ -225,14 +240,14 @@ a::DATA             |0000000000053000|   R  |            OBJECT|0000000000000008
         for change in changes {
             let mut other = functions.clone();
             change(&mut other[1]);
-            assert!(check(&shipped, &other).is_err(), "{:?}", other[1]);
+            assert!(check(&shipped, &other, &[]).is_err(), "{:?}", other[1]);
         }
     }
 
     #[test]
     fn a_table_is_read_as_it_was_written() {
         let functions = parse(LINES).unwrap();
-        let bytes = table(&functions).unwrap();
+        let bytes = table(&functions, &[]).unwrap();
         let names = Names::parse(&bytes).unwrap();
         let found: Vec<_> = names
             .functions()
@@ -241,17 +256,17 @@ a::DATA             |0000000000053000|   R  |            OBJECT|0000000000000008
         assert_eq!(found, functions);
         let text = String::from_utf8_lossy(&bytes);
         assert_eq!(text.matches("main\0").count(), 1);
-        assert_eq!(Names::parse(&table(&[]).unwrap()).unwrap().functions().count(), 0);
+        assert_eq!(Names::parse(&table(&[], &[]).unwrap()).unwrap().functions().count(), 0);
     }
 
     #[test]
     fn what_a_table_cannot_hold_is_an_error() {
-        assert!(table(&[function(0, 1 << 32, "a")]).is_err());
-        assert!(table(&[function(0, 1, "a"), function(1 << 32, 1, "b")]).is_err());
-        assert!(table(&[function(0, 1, "")]).is_err());
+        assert!(table(&[function(0, 1 << 32, "a")], &[]).is_err());
+        assert!(table(&[function(0, 1, "a"), function(1 << 32, 1, "b")], &[]).is_err());
+        assert!(table(&[function(0, 1, "")], &[]).is_err());
         for name in ["a\0b", "a\nb", "a\x1b[2Jb", "a\u{9b}b"] {
-            assert!(table(&[function(0, 1, name)]).is_err(), "{name:?}");
+            assert!(table(&[function(0, 1, name)], &[]).is_err(), "{name:?}");
         }
-        assert!(table(&[function(0, 1, &"a".repeat(LEN_MAX))]).is_err());
+        assert!(table(&[function(0, 1, &"a".repeat(LEN_MAX))], &[]).is_err());
     }
 }

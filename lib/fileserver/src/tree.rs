@@ -1,6 +1,8 @@
 //! What keeps the files.
 
-use ninep::{DMDIR, Qid, Stat};
+use ninep::{DMDIR, Stat};
+
+use crate::access::Attributes;
 
 /// The error for a file that has been removed.
 pub const ERR_GONE: &str = "file has been removed";
@@ -28,13 +30,13 @@ pub trait Tree {
     /// The root directory.
     fn root(&self) -> Id;
 
-    /// Fail with [`ERR_GONE`] when the file `id` is in no directory.
-    fn check_there(&mut self, id: Id) -> Result<(), &'static str>;
+    /// The directory the file `id` is in, where the root's is itself.  Fails with
+    /// [`ERR_GONE`] when it is in none.
+    fn parent(&mut self, id: Id) -> Result<Id, &'static str>;
 
-    fn qid(&mut self, id: Id) -> Result<Qid, &'static str>;
-
-    /// The mode, as in a stat record.
-    fn mode(&mut self, id: Id) -> Result<u32, &'static str>;
+    /// What the file `id` is.  The server looks at the owner, the group and the mode before it has
+    /// the tree do anything, so the tree need not.
+    fn attributes(&mut self, id: Id) -> Result<Attributes, &'static str>;
 
     /// The file `name` leads to from the directory `dir`, where `..` is the directory
     /// above, and the root's is itself.

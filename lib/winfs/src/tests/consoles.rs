@@ -411,6 +411,7 @@ fn the_wheel_moves_the_text_unless_a_program_has_the_mouse() {
     expect_text(&mut client, text, 3);
     client.clunk(mouse);
     let fb = client.open(root, "fb", OWRITE).unwrap();
+    client.write(fb, "abcd").unwrap();
     client.point(100, 85, 16);
     client.clunk(fb);
     client.point(159, 119, 0);

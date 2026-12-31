@@ -1,5 +1,5 @@
 use super::*;
-use crate::names::{ENTRY_LEN, HEADER_LEN, MAGIC, SUMMED, checksum};
+use crate::names::{ENTRY_LEN, HEADER_LEN, MAGIC, ROW_FAR, ROW_FILE, ROW_NONE, SUMMED, checksum};
 use crate::records;
 
 /// A table of `functions`, each a start, a length and a name.
@@ -20,12 +20,68 @@ pub(crate) fn table_from(base: u64, functions: &[(u32, u32, &str)]) -> Vec<u8> {
     bytes[..4].copy_from_slice(&MAGIC.to_le_bytes());
     bytes[8..16].copy_from_slice(&base.to_le_bytes());
     bytes[16..20].copy_from_slice(&((entries.len() / ENTRY_LEN) as u32).to_le_bytes());
-    bytes[20..].copy_from_slice(&(names.len() as u32).to_le_bytes());
+    bytes[20..24].copy_from_slice(&(names.len() as u32).to_le_bytes());
     bytes.extend(entries);
     bytes.extend(names);
     let sum = checksum(&bytes[SUMMED..]);
     bytes[4..SUMMED].copy_from_slice(&sum.to_le_bytes());
     bytes
+}
+
+/// The table `bytes`, which has no lines, with the call at `from` on in line 41 of `a/b.rs`, and
+/// those from `to` on nowhere.
+fn with_lines(bytes: Vec<u8>, from: u32, to: u32) -> Vec<u8> {
+    with_files(bytes, from, to, b"a/b.rs\0")
+}
+
+/// The same with the first of `files`, which may break the format.
+fn with_files(mut bytes: Vec<u8>, from: u32, to: u32, files: &[u8]) -> Vec<u8> {
+    let none = u8::try_from((to - from) / 4).expect("it is near");
+    let rows = [ROW_FILE, 0, ROW_FAR, 0, 82, ROW_NONE, none];
+    for (at, len) in [(24, 1), (28, files.len()), (32, rows.len())] {
+        bytes[at..at + 4].copy_from_slice(&(len as u32).to_le_bytes());
+    }
+    bytes.extend(from.to_le_bytes());
+    bytes.extend([0; 4]);
+    bytes.extend(files);
+    bytes.extend(rows);
+    let sum = checksum(&bytes[SUMMED..]);
+    bytes[4..SUMMED].copy_from_slice(&sum.to_le_bytes());
+    bytes
+}
+
+/// A line is that of a call, so the one of a return address is of the instruction before it, and
+/// that of a crash has none.
+#[test]
+fn a_call_has_its_line() {
+    let table = with_lines(functions(), 0x20c, 0x214);
+    let text = "crash 7 p\nwhy x\npc 0x20c\nlr 0x210\nat 0x210\nat 0x214\nat 0x218\nat 0x20c";
+    let place = "a/b.rs:41";
+    let calls = format!("    never+0x10 {place}\n    never+0x14 {place}\n");
+    let want = format!("7 p: x\n    never+0xc\n{calls}    never+0x18\n    never+0xc\n");
+    assert_eq!(written(text, Ok(&table), |_| true), want);
+    let old = "crash 7 p\nwhy x\npc 0x304\nlr 0x214\nat 0x210\nat 0x110";
+    let want = format!(
+        "    deep+0x4\n    never+0x14 perhaps {place}\n    never+0x10 {place}\n    start+0x10\n"
+    );
+    assert_eq!(written(old, Ok(&table), |_| true), format!("7 p: x\n{want}"));
+    let lost = written(text, Ok(&table), |_| false);
+    assert!(!lost.contains(place), "{lost}");
+}
+
+/// A path that is long is cut as a name is, and one that isn't whole makes no table.
+#[test]
+fn a_path_is_cut_or_refused() {
+    let table = |files: &[u8]| with_files(functions(), 0x20c, 0x214, files);
+    let long = "é".repeat(2000);
+    let text = "crash 7 p\nwhy x\npc 0x300\nlr 0x210\nat 0x210";
+    let found = written(text, Ok(&table(format!("{long}\0").as_bytes())), |_| true);
+    let want = format!("    never+0x10 {}...:41\n", "é".repeat(NAME_MAX / 2));
+    assert!(found.ends_with(&want), "{found}");
+    assert!(Names::parse(&table(b"a\0b\0")).is_ok());
+    for files in [&b"\0"[..], b"a", b"a\0b", b"a\0\0", b"\0a\0", b"a\n\0"] {
+        assert!(Names::parse(&table(files)).is_err(), "{files:?}");
+    }
 }
 
 /// What is written for the record `text`, whose last lines come as the kernel ends them.
