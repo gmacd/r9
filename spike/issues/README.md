@@ -109,3 +109,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-121 | A program can't ask how much memory is free | open |
 | S-122 | `acme` said nothing of a save whose name may not be on the disk | closed |
 | S-123 | A test of the TFTP server failed when its thread was late | closed |
+| S-127 | A process that changes its user while it is debugged | open, before M20-T9 is merged |
