@@ -93,6 +93,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-94 | Near the end of its stack, a panic can't print the stack | open |
 | S-95 | A read or write of 8 KiB spends most of its time zeroing a buffer | done, but for the time on the board |
 | S-96 | `stop-check` failed once with "not all stopped", and nobody knows why | open |
+| S-97 | `brk`, an attach and the start of a member wait while a neighbour copies a large program | open, rare |
 | S-100 | A panic inside a note handler can hang, or end without a record | done |
 | S-101 | A command can have only 64 arguments | done |
 | S-102 | A window shows the last program's picture before the next one draws | done |
