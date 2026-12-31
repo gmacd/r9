@@ -289,6 +289,17 @@ fn check_login() {
             }
         });
     });
+    mount(&["-a", IMAGE], "tmpimage");
+    let aside = Stat { name: "keys.~old", ..Stat::unchanged() };
+    let is_cut = libr9::path_wstat("/mnt/adm/keys", &aside);
+    is_cut.unwrap_or_else(|err| libr9::fail("/mnt/adm/keys", err));
+    unmount();
+    write_file(CONSOLE[0].0, b"tr0ub4dor\n");
+    with_disk(|| {
+        bind_console();
+        capture("/boot/bin/passwd", &["-d", "r9"], b"").expect_ok("");
+        capture(LOGIN, &["ann"], b"").expect_error("profile\n", asked, "");
+    });
     let set_keys = |mode| {
         mount(&["-a", IMAGE], "tmpimage");
         let change = Stat { mode, ..Stat::unchanged() };

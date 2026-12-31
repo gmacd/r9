@@ -52,10 +52,7 @@ extern "C" fn main() {
     }
     check_listed(name);
     let _ = libr9::on_note(libr9::remove_unfinished);
-    let keys = match read_list(KEYS) {
-        Err(err) if err.is_not_found() => String::new(),
-        keys => keys.unwrap_or_else(|err| libr9::fail(KEYS, err)),
-    };
+    let keys = read_keys().unwrap_or_else(|err| libr9::fail(KEYS, err));
     let keys = if is_removed {
         password::remove(&keys, name)
     } else {
@@ -127,6 +124,16 @@ fn ask(console: &Unseen, prompt: &str, typed: &mut Typed, times: &mut Vec<u8>) {
 
 fn read_list(path: &str) -> Result<String, Error> {
     libr9::read_text(path, LIST_MAX)
+}
+
+/// The list of passwords, which is empty if there is none.  One that a cut left under another name while it was
+/// replaced gets its name back first, or all passwords in it would be lost.
+fn read_keys() -> Result<String, Error> {
+    libr9::finish_replace(KEYS)?;
+    match read_list(KEYS) {
+        Err(err) if err.is_not_found() => Ok(String::new()),
+        keys => keys,
+    }
 }
 
 /// Replace the list of passwords, which nobody but its owner can read at any time.

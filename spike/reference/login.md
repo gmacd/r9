@@ -75,6 +75,7 @@ Plan 9's asks for the old password, then twice for the new one, and has the auth
 - The keys that correct are those of the console: Backspace and Delete take a character back, `^U` all. `^C` ends it, and so does `^D` before anything else. `login` has the same keys.
 - The user must be in `/adm/users`, which is looked at before it asks and again as `adm`.
 - The salt is made of the clock at each key, the machine's time, the process number, the name and the list as it was, and never of the password. r9 has no source of chance yet. A salt must differ from others and needn't be secret (decision 104).
+- A list that isn't there counts as an empty one, but one that a cut left aside gets its name back first, or all other passwords would be lost.
 - Of two that run at once the last one counts, and what the other did can be lost. Only the host's owner runs it.
 
 ## newuser
