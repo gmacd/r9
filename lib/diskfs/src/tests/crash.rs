@@ -560,6 +560,7 @@ fn a_cut_leaves_no_unfinished_file() {
                     assert_eq!(name, "large.~7.0");
                     done[1] += 1;
                 }
+                Settled::Kept(name) => panic!("{name} was kept"),
             })
             .unwrap();
             assert_eq!(done[0] == 1, is_put_aside, "step {at}");
@@ -640,9 +641,42 @@ fn settling_removes_only_what_has_the_mark_and_the_name() {
     let mut gone = Vec::new();
     let aside = check_disk(&mut fs.dev).1.aside;
     fs.settle(&aside, BY, |settled| gone.push(format!("{settled:?}"))).unwrap();
-    assert_eq!(gone, ["Removed(\"a.~1.2.~30.4\")", "Removed(\"a.~1.2\")"]);
+    assert_eq!(gone, ["Removed(\"a.~1.2.~30.4\")", "Removed(\"a.~1.2\")", "Kept(\"gone.~1.2\")"]);
     assert_eq!(all_files(&mut fs).len(), names.len() - 2 + 7);
     assert_clean(&mut fs);
+}
+
+/// A whole copy that was kept, as nothing had its name, is there at the next start too, when the
+/// name has been used again.
+#[test]
+fn a_copy_that_was_kept_stays() {
+    let mut fs = new_fs(100);
+    let id = fs.create(ROOT, "f.~7.1", DMTMP | 0o644, BY).unwrap();
+    fs.write(id, 0, b"the only copy", BY).unwrap();
+    for said in [&["Kept(\"f.~7.1\")"][..], &[]] {
+        let aside = check_disk(&mut fs.dev).1.aside;
+        let mut settled = Vec::new();
+        fs.settle(&aside, BY, |what| settled.push(format!("{what:?}"))).unwrap();
+        assert_eq!(settled, said);
+        assert_eq!(all_files(&mut fs)["/f.~7.1"], Some(b"the only copy".to_vec()));
+        if !said.is_empty() {
+            add(&mut fs, "f", b"short");
+        }
+    }
+}
+
+/// When the flush fails after a new name was written, a wstat that changes nothing fails as long as
+/// the flush does, so that a program can tell.
+#[test]
+fn a_name_that_was_not_flushed_is_told_of() {
+    let mut fs = new_fs(100);
+    let id = fs.create(ROOT, "f.~7.0", DMTMP | 0o644, BY).unwrap();
+    fs.dev.is_flush_failing = true;
+    assert!(fs.wstat(id, &Stat { name: "f", mode: 0o644, ..Stat::unchanged() }, BY).is_err());
+    assert_eq!(find(&mut fs, "/f"), id);
+    assert!(fs.wstat(id, &Stat::unchanged(), BY).is_err());
+    fs.dev.is_flush_failing = false;
+    assert!(fs.wstat(id, &Stat::unchanged(), BY).is_ok());
 }
 
 /// Unless a file is one to be removed before or after a wstat, no cut in that has it removed, with

@@ -357,6 +357,8 @@ enum Unsaved {
     Damaged(Reason, Option<String>),
     /// Maybe nothing of its name, but the new file.
     Aside(Reason, String),
+    /// The new text, which may not be on the disk yet.
+    Placed(Reason),
 }
 
 /// What is said of a save that didn't go as it should, and where the text is then.  `held` says it
@@ -369,6 +371,7 @@ fn told(path: &str, result: Result<Saved, Unsaved>, held: &str) -> Option<String
         Err(Unsaved::Damaged(why, Some(new))) => {
             format!("{why}; the file is damaged, and the whole text is in {new}")
         }
+        Err(Unsaved::Placed(why)) => format!("{why}; the new text may not be on the disk yet"),
         Err(Unsaved::Damaged(why, None)) => format!("{why}{held}"),
         Err(Unsaved::Aside(why, new)) => format!(
             "{why}; if there is no such file now, the old one is {path}{ASIDE} and the new one \
@@ -945,7 +948,10 @@ impl Session {
         if let Ok(stat) = files.stat(path) {
             self.know(id, path, &stat);
         }
-        let Err(Unsaved::Damaged(why, _) | Unsaved::Aside(why, _)) = result else { return Ok(()) };
+        let Err(Unsaved::Damaged(why, _) | Unsaved::Aside(why, _) | Unsaved::Placed(why)) = result
+        else {
+            return Ok(());
+        };
         Err(Fault { end: DAMAGED, ..with(path)(why) })
     }
 
@@ -1042,7 +1048,9 @@ impl Session {
         })
     }
 
-    /// Have the file `new`, which was just written, take the place of `path`.
+    /// Have the file `new`, which was just written, take the place of `path`.  If that fails with
+    /// the file in its place, the mode is set once more, which also has the server bring the name to
+    /// its disk.
     fn replace(
         &mut self,
         source: Source,
@@ -1065,7 +1073,9 @@ impl Session {
         let mode = if mark == 0 { Stat::unchanged().mode } else { mode };
         let Err(why) = files.replace(path, new, mode) else { return Ok(()) };
         match (stat(path, files), old) {
-            (Ok(Some(now)), _) if now.is_same_file(&made) => Ok(()),
+            (Ok(Some(now)), _) if now.is_same_file(&made) => {
+                files.set_mode(path, mode).map_err(Unsaved::Placed)
+            }
             (Ok(Some(now)), Some(old)) if now.is_same_file(old) => {
                 if let Source::Body(id) = source
                     && (now.length, now.mtime) == (old.length, old.mtime)

@@ -99,6 +99,7 @@ its name back if nothing has that, as
 says.
 Then it removes what is left of a new file that did not get its name, if there is a file of that
 name.
+If there is none, it keeps the new file and takes the mark off.
 Such a file has both the mark for temporary ones, as
 .L "chmod +t"
 sets it, and a name of the form

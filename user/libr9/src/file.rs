@@ -327,14 +327,17 @@ pub(crate) fn check_beside(new: &str, name: &str) -> Result<(), Error> {
     Err(ERR_ELSEWHERE.into())
 }
 
-/// Give the file at `new` the name `name` and `mode`.  If only the mode can't be set once it has the
-/// name, it is in its place, and that is no error.
+/// Give the file at `new` the name `name` and `mode`.  If that fails with the file in its place, the
+/// mode is set once more, which also has the server bring the name to its disk.
 fn set_place(new: &str, name: &str, mode: u32) -> Result<(), Error> {
     let made = path_stat(new)?;
     path_wstat(new, &Stat { name, mode, ..Stat::unchanged() }).or_else(|err| {
         let path = format!("{}/{name}", split(new).0);
         let is_placed = path_stat(&path).is_ok_and(|placed| placed.is_same_file(&made));
-        if is_placed { Ok(()) } else { Err(err) }
+        if !is_placed {
+            return Err(err);
+        }
+        path_wstat(&path, &Stat { mode, ..Stat::unchanged() })
     })
 }
 
