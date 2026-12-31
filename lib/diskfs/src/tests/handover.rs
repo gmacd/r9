@@ -112,7 +112,14 @@ fn a_disk_is_given_whole() {
     assert_eq!(fs.dev.log.take(), Some(vec![]));
     assert_eq!(
         plan,
-        HandOver { files: files.len() + 1, others: 6, open: 6, is_complete: false, old: None }
+        HandOver {
+            files: files.len() + 1,
+            others: 6,
+            open: 6,
+            open_in: vec![("/".into(), 2), ("/usr".into(), 4)],
+            is_complete: false,
+            old: None
+        }
     );
     let modes = |fs: &mut Fs<Disk>| {
         let mut mode = |path: &String| {
@@ -129,7 +136,14 @@ fn a_disk_is_given_whole() {
     let after = fs.plan_hand_over(USER).unwrap();
     assert_eq!(
         after,
-        HandOver { files: files.len() + 1, others: 0, open: 0, is_complete: true, old: None }
+        HandOver {
+            files: files.len() + 1,
+            others: 0,
+            open: 0,
+            open_in: vec![],
+            is_complete: true,
+            old: None
+        }
     );
 }
 

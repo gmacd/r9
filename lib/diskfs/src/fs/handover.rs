@@ -9,7 +9,7 @@
 //! this was cut short has none, and it can be done again: what the first time left of its own is
 //! removed.  An `/adm` that is there proves nothing by itself, as it may be an old one.
 
-use alloc::{format, string::String};
+use alloc::{collections::BTreeMap, format, string::String};
 
 use super::*;
 
@@ -61,6 +61,8 @@ pub struct HandOver {
     pub others: usize,
     /// How many of them others could write, by their modes.
     pub open: usize,
+    /// The directories that those are in, in the order of their paths, and how many are in each.
+    pub open_in: Vec<(String, usize)>,
     /// Whether nothing of this is left to do: no file is another's or open to others, and `/adm` is just
     /// what this makes.
     pub is_complete: bool,
@@ -84,9 +86,12 @@ impl HandOver {
         let old = self.old.as_ref();
         let old = old.map_or(String::new(), |old| format!(", and the old one is called /{old}"));
         let HandOver { files, others, open, .. } = self;
+        let dirs = if is_done { &[][..] } else { &self.open_in };
+        let dirs = dirs.iter().map(|(dir, count)| format!("{start}  {count} in {dir}\n"));
+        let dirs: String = dirs.collect();
         format!(
             "{start}{gave} {others} of {files} files and directories to {user}\n\
-             {start}{closed} {open} of them that others could write\n\
+             {start}{closed} {open} of them that others could write\n{dirs}\
              {start}{made} /adm new, with {user} as the owner of the machine{old}\n"
         )
     }
@@ -160,6 +165,7 @@ impl<D: Device> Fs<D> {
         let found = self.find_adm(user)?;
         let mut plan = HandOver::default();
         let (mut free, mut blocks) = (0, self.free);
+        let mut open_in = BTreeMap::new();
         self.each_inode(|ino, inode| {
             if !inode.is_used {
                 free += 1;
@@ -171,7 +177,11 @@ impl<D: Device> Fs<D> {
                 plan.files += 1;
                 plan.others +=
                     usize::from(![inode.uid, inode.gid, inode.muid].iter().all(is_users));
-                plan.open += usize::from(inode.mode & OTHERS_WRITE != 0);
+                if inode.mode & OTHERS_WRITE != 0 {
+                    plan.open += 1;
+                    let parent = if ino == ROOT_INO { ROOT_INO } else { inode.parent };
+                    *open_in.entry(parent).or_insert(0) += 1;
+                }
             }
             Ok(())
         })?;
@@ -179,6 +189,10 @@ impl<D: Device> Fs<D> {
         if free < FILES_WANTED || blocks < wanted {
             return Err(ERR_NO_ROOM);
         }
+        for (dir, count) in open_in {
+            plan.open_in.push((self.path_of(dir)?, count));
+        }
+        plan.open_in.sort();
         plan.is_complete =
             found.is_made && found.begun.is_none() && (plan.others, plan.open) == (0, 0);
         plan.old = found.adm.filter(|&(_, is_own)| !is_own).map(|_| found.old.clone());
@@ -244,6 +258,22 @@ impl<D: Device> Fs<D> {
             has_place |= (1..SLOTS).contains(&names);
         }
         Ok(has_place)
+    }
+
+    /// The path of the directory with the inode `ino`.
+    fn path_of(&mut self, mut ino: u32) -> Result<String, &'static str> {
+        let mut path = String::new();
+        for _ in 0..self.layout.inodes {
+            if ino == ROOT_INO {
+                return Ok(if path.is_empty() { "/".into() } else { path });
+            }
+            let parent = self.read_used(ino)?.parent;
+            let above = self.read_used(parent)?;
+            let (_, entry) = self.find_ino(&above, ino)?;
+            path = format!("/{}{path}", entry.name());
+            ino = parent;
+        }
+        Err(ERR_DAMAGED)
     }
 
     /// The file `name` of the root, if there is one.

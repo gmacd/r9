@@ -38,8 +38,8 @@ Do it right before the first start of the r9 that checks permissions, and start 
 1. Halt r9, put the card into the PC, and find its name, as `checkpoints/S-69.md` says: it must be the card of 16039018496 bytes. Below it is `/dev/sdX`.
 2. If the PC has mounted a part of the card by itself, unmount it with `sudo umount /dev/sdX1`, and don't eject it. A command that says `Device or resource busy` wants that.
 3. Copy the card with the `dd` that is there, twice: one copy to keep, and one to try steps 4 and 5 on, with its path in place of `/dev/sdX`, and then step 4 again.
-4. `cargo build -p xtask`, and then `sudo target/debug/xtask give r9 /dev/sdX`. The `sudo` is needed because a card belongs to root. This changes nothing. It prints the size, which must be that of step 1, how much of it is for the files of r9, which must be less than the 512 MiB that you copied, how many files would become yours, how many others can write now, and under which name an `/adm` that is there would be kept.
-5. `sudo target/debug/xtask give --write r9 /dev/sdX` does it.
+4. `cargo build -p xtask`, and then `sudo target/debug/xtask give r9 /dev/sdX`. The `sudo` is needed because a card belongs to root. This changes nothing. It prints the name and the size of the card, which must be that of step 1, how much of it is for the files of r9, which must be less than the 512 MiB that you copied, how many files would become yours, how many others can write now and in which directories those are, and under which name an `/adm` that is there would be kept.
+5. `sudo target/debug/xtask give --write --size 16039018496 r9 /dev/sdX` does it. The size is there so that no other disk is taken for the card.
 6. Take the card out, put it in again, unmount it as in step 2, and type the command of step 4 once more. It must say `all is done`. If it doesn't, do step 5 again.
 
 What it does:
@@ -51,4 +51,4 @@ What it does:
 - If the power goes in the middle, or it ends with an error, type the same command again. If the card is too full, it says so before it changes anything.
 - Done again later it does all of it again: passwords and groups that you have set since are then in `/adm.old` or `/adm.old1`, and no longer count.
 
-It refuses a card that is mounted on the PC. It can't see that QEMU has an image open, so don't use it on one that runs. In r9 `diskfs -o` and `diskfs -O` do the same to a disk that isn't in use.
+It refuses a disk that can't be taken out, one that is mounted on the PC, a single partition, and one that isn't a card of r9's. It can't see that QEMU has an image open, so don't use it on one that runs. In r9 `diskfs -o` and `diskfs -O` do the same to a disk that isn't in use.

@@ -16,7 +16,7 @@ use diskfs::{BLOCK, Block, By, Device, Finding, Fs, Id, ROOT, Summary};
 use disktable::{Partition, Table};
 use ninep::{DMDIR, Stat};
 
-use crate::{Result, fat};
+use crate::{Result, device, fat};
 
 /// The user and group of the files `mkfs` makes.
 const OWNER: &str = "r9";
@@ -317,22 +317,72 @@ pub fn fsck(image: &Path, is_repair: bool, out: &mut impl Write) -> Result<Strin
 /// it.
 const O_EXCL: i32 = 0o200;
 
+/// Fail unless `file`, which starts a disk of `bytes`, has the partitions that [`card`] makes.
+fn check_is_card(file: &File, bytes: u64) -> Result<()> {
+    let mut table = [0; disktable::SECTOR_LEN];
+    file.read_exact_at(&mut table, disktable::SECTOR * disktable::SECTOR_LEN as u64)?;
+    let table = Table::decode(&table, bytes / disktable::SECTOR_LEN as u64)?;
+    let names: Vec<_> = table.partitions().iter().map(|part| part.name).collect();
+    if names == [BOOT, FS] { Ok(()) } else { Err("not a card of r9's".into()) }
+}
+
 /// Give all of the file system in `image`, which nothing may serve, to `user`, as `diskfs -O` does, or
-/// only say to `out` what that would do unless `is_done`.  It is repaired first.  A card that is in use
-/// on this machine is refused, but not an image that another program has open.
-pub fn give(image: &Path, user: &str, is_done: bool, out: &mut impl Write) -> Result<()> {
-    let named = |err: &str| format!("{}: {err}", image.display());
-    let is_device = fs::metadata(image).is_ok_and(|data| data.file_type().is_block_device());
-    let flags = if is_device && cfg!(target_os = "linux") { O_EXCL } else { 0 };
-    let file = OpenOptions::new()
-        .read(true)
-        .write(is_done)
-        .custom_flags(flags)
-        .open(image)
-        .map_err(|err| named(&err.to_string()))?;
+/// only say to `out` what that would do unless `is_done`.  It is repaired first.
+///
+/// A device must be a card of r9's that can be taken out, as [`device::check`] says, and to change it
+/// `size` must be its bytes.  An image that another program has open isn't noticed.
+pub fn give(
+    image: &Path,
+    user: &str,
+    is_done: bool,
+    size: Option<u64>,
+    out: &mut impl Write,
+) -> Result<()> {
+    let start = format!("{}: ", image.display());
+    give_to(image, user, is_done, size, &start, out).map_err(|err| format!("{start}{err}").into())
+}
+
+fn give_to(
+    image: &Path,
+    user: &str,
+    is_done: bool,
+    size: Option<u64>,
+    start: &str,
+    out: &mut impl Write,
+) -> Result<()> {
+    let named = |err: &str| err.to_string();
+    let data = fs::metadata(image)?;
+    let is_device = !data.is_file();
+    if is_device {
+        if !data.file_type().is_block_device() || !cfg!(target_os = "linux") {
+            return Err("neither a file nor a disk that this can judge".into());
+        }
+        let mounts = fs::read_to_string(device::MOUNTS)?;
+        let name = device::check(Path::new(device::SYS), &mounts, &device::number(data.rdev()))?;
+        writeln!(out, "{start}{name}")?;
+    }
+    let flags = if is_device { O_EXCL } else { 0 };
+    let file = OpenOptions::new().read(true).write(is_done).custom_flags(flags).open(image)?;
+    let opened = file.metadata()?;
+    if (opened.rdev(), opened.ino(), opened.dev()) != (data.rdev(), data.ino(), data.dev()) {
+        return Err("another file has the name now".into());
+    }
     let bytes = (&file).seek(SeekFrom::End(0))?;
+    if is_device {
+        check_is_card(&file, bytes)?;
+    }
+    match size {
+        Some(size) if size != bytes => {
+            return Err(
+                format!("it has {bytes} bytes, and not {size}: is it the right one?").into()
+            );
+        }
+        None if is_device && is_done => {
+            return Err(format!("say that it is the right one, by its size: --size {bytes}").into());
+        }
+        _ => {}
+    }
     let mut disk = Image::new(file)?;
-    let start = named("");
     let mib = u64::from(disk.count) * BLOCK as u64 >> 20;
     writeln!(out, "{start}{bytes} bytes in all, and {mib} MiB of them for the files of r9")?;
     disk.is_ordered = is_done;
@@ -361,7 +411,7 @@ pub fn give(image: &Path, user: &str, is_done: bool, out: &mut impl Write) -> Re
     let does = if is_done { fs.hand_over(user, time) } else { fs.plan_hand_over(user) };
     let mut does = does.map_err(named)?;
     does.is_complete &= found.repairable == 0;
-    write!(out, "{}", does.describe(&start, user, is_done))?;
+    write!(out, "{}", does.describe(start, user, is_done))?;
     if !is_done && !does.is_complete {
         writeln!(out, "{start}nothing is changed: copy the disk, then --write does it")?;
     }
@@ -578,11 +628,16 @@ mod tests {
         mkfs(image, "1M", None, Some("fs")).unwrap();
         let say = |is_done| {
             let mut out = Vec::new();
-            give(image, "ann", is_done, &mut out).map_err(|err| err.to_string()).map(|()| {
+            give(image, "ann", is_done, None, &mut out).map_err(|err| err.to_string()).map(|()| {
                 String::from_utf8(out).unwrap().replace(&format!("{}: ", image.display()), "")
             })
         };
         let before = fs::read(image).unwrap();
+        let wrong = give(image, "ann", true, Some(1 << 21), &mut Vec::new()).unwrap_err();
+        assert!(wrong.to_string().ends_with("and not 2097152: is it the right one?"), "{wrong}");
+        assert!(give(Path::new("/dev/null"), "ann", false, None, &mut Vec::new()).is_err());
+        let file = File::open(image).unwrap();
+        assert!(check_is_card(&file, 1 << 20).is_err(), "it has no part to start from");
         let plan = say(false).unwrap();
         let (size, plan) = plan.split_once('\n').unwrap();
         assert!(size.starts_with("1048576 bytes in all"), "{size}");
@@ -606,8 +661,8 @@ mod tests {
         let mut text = [0; 32];
         let len = fs.read(owner, 0, &mut text).unwrap();
         assert_eq!(&text[..len], b"ann nologin\n");
-        assert!(give(image, "none", true, &mut Vec::new()).is_err());
-        assert!(give(&dir.path().join("none"), "ann", true, &mut Vec::new()).is_err());
+        assert!(give(image, "none", true, None, &mut Vec::new()).is_err());
+        assert!(give(&dir.path().join("none"), "ann", true, None, &mut Vec::new()).is_err());
     }
 
     #[test]

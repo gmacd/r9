@@ -180,21 +180,22 @@ fn check_users() {
     expect(uid.is_ok_and(|uid| uid == "bob"), "it isn't bob's");
     unmount();
 
-    let say = |gave: &str, closed: &str, made: &str, end: &str| {
+    let say = |gave: &str, closed: &str, dirs: &str, made: &str, end: &str| {
         let start = format!("diskfs: {IMAGE}:");
         format!(
             "{start} {gave} 5 of 7 files and directories to r9\n\
-             {start} {closed} 2 of them that others could write\n\
+             {start} {closed} 2 of them that others could write\n{dirs}\
              {start} {made} /adm new, with r9 as the owner of the machine, \
              and the old one is called /adm.old\n{end}"
         )
     };
     let end = format!("diskfs: {IMAGE}: nothing is changed: copy the disk, then -O does it\n");
-    let would = say("would give", "would close", "would make", &end);
+    let dirs = format!("diskfs: {IMAGE}:   2 in /\n");
+    let would = say("would give", "would close", &dirs, "would make", &end);
     for _ in 0..2 {
         capture(DISKFS, &["-o", "r9", IMAGE], b"").expect_ok(&would);
     }
-    capture(DISKFS, &["-O", "r9", IMAGE], b"").expect_ok(&say("gave", "closed", "made", ""));
+    capture(DISKFS, &["-O", "r9", IMAGE], b"").expect_ok(&say("gave", "closed", "", "made", ""));
     capture(DISKFS, &["-o", "r9", IMAGE], b"").expect_ok(&format!(
         "diskfs: {IMAGE}: all is done: 7 files and directories are r9's, and /adm is right\n"
     ));

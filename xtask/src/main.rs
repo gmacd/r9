@@ -17,6 +17,7 @@ mod bootfs;
 mod config;
 mod cross;
 mod cuts;
+mod device;
 mod disk;
 mod doom;
 mod expect;
@@ -405,6 +406,9 @@ fn main() {
                 .about("Gives all files of an image or a card to a user, and makes /adm new")
                 .args(&[
                     clap::arg!(-w --write "Do it, and don't only say what would be done"),
+                    clap::arg!(--size <bytes> "The size of the card, which must be right")
+                        .required(false)
+                        .value_parser(clap::value_parser!(u64)),
                     clap::arg!(<user> "The user, who then owns the machine"),
                     clap::arg!(<image> "The image or card, which nothing may use")
                         .value_parser(clap::value_parser!(PathBuf)),
@@ -460,7 +464,8 @@ fn main() {
         Some(("give", m)) => {
             let image = m.get_one::<PathBuf>("image").unwrap();
             let user = m.get_one::<String>("user").unwrap();
-            disk::give(image, user, m.get_flag("write"), &mut io::stdout())
+            let size = m.get_one::<u64>("size").copied();
+            disk::give(image, user, m.get_flag("write"), size, &mut io::stdout())
         }
         Some(("image", m)) => make_card(m),
         Some(("cuts", m)) => {

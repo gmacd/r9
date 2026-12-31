@@ -737,7 +737,7 @@ period, the next tick comes at once, but how much is left varies, so that doesn'
 - An `/adm` that is there proves nothing. It may be an old one that the step hasn't reached, and an older r9, which serves with `-a`, lets anybody change the owners afterwards. No sign on the disk can change that. What shows that the step is done is a second look, which then says `all is done`: each file is the user's and closed, and `/adm` is just what the step makes. It goes through all inodes, so `init` can't do it at each start (T10).
 - An `/adm` that is there becomes `/adm.old`, 700, as it may hold passwords. One that has only what the step itself writes is removed: that is what a cut leaves, and a second run.
 - The user gets `nologin`, as there is no password yet that they could type.
-- It can be done on the host because the card is in use whenever r9 runs from it.
+- It can be done on the host because the card is in use whenever r9 runs from it. There a wrong name could hit another disk. So a device must be a whole disk that can be taken out, an SD card or one that Linux calls removable, not mounted, with the partitions of r9's card, and `--write` wants its size. The files that would be closed are counted by directory first, as some are the user's.
 
 ## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before
 
