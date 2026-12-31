@@ -138,8 +138,9 @@ pub use sched::{preempt_check, sched, scheduler, yield_now};
 pub use space::{Replaced, Space, SpaceId, current_space, discard_aspace, free_replaced, space_of};
 pub use stacks::MAX_STACKS;
 pub use stop::{
-    ERR_IN_USE, ERR_NOT_STOPPED, Reason, set_hang, start, start_and_wait, step, stop,
-    stop_after_step, stop_at_breakpoint, stop_reason, wait_stopped,
+    ERR_IN_USE, ERR_NOT_STOPPED, Reason, members, set_hang, start, start_all, start_all_and_wait,
+    start_and_wait, step, stop, stop_after_step, stop_all, stop_at_breakpoint, stop_reason,
+    wait_stopped,
 };
 pub(crate) use times::Clock;
 pub use times::{Spent, Times, enter_kernel};

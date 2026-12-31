@@ -40,13 +40,18 @@ Three messages for `ctl`, which mean all that share the memory of the process:
 | `startall` | has each go on, or takes back a stop that is to come |
 
 - **Still** is as today: stopped, or asleep in a call with a stop to come, and on no CPU. Most threads of a program are asleep at any moment, so this must not wait for them.
-- **A reason of its own**: a breakpoint, a note, an exec that hangs, a fault. An `exits` of one isn't, unless it was the last; then the wait fails as it does today.
+- **A reason of its own**: a breakpoint, a note, a fault. An `exits` of one isn't, unless it was the last; then the wait fails as it does today.
 - **A new member** gets what the others have: the stop that is asked for, and the one who waits. So none is born running into a program that is stopped, and none hits a breakpoint that nobody waits for.
 - **Two at one breakpoint** at the same moment: both stop with that reason, as a stop that is asked for already turns into it today.
-- An exec takes a member out: it is told of as a stop of its own only if it hangs, and else it is nobody's concern any more. A plain fork's child isn't a member.
+- An exec takes a member out, and it goes on without the stop that was to come, as nobody would start it. If it hangs after an exec it stops by itself, which ends no wait of the others. Only a process that is alone keeps its waiter through an exec. A plain fork's child isn't a member.
 - The wait is noted in each member's slot, as now, and all of it changes in one hold of `procs`. No new lock.
+- **With a process that shares with nobody** each of the three does what `stop`, `startstop` and `start` do.
+- **A member that is born, ends or is killed meanwhile** is stopped or gone when the message returns, never running.
+- **A sleep that nothing can interrupt** counts as still too. The member may still finish its call in the kernel, but it stops before its next instruction. So `stopall` doesn't wait for a sleep. It waits only for members that a CPU has, and each of those comes to its way to user mode, to a sleep or to its end.
+- **Who may write them** must be allowed to control every member, by the check that `ctl` makes for one. If one is refused, nothing is done to any.
+- **If the debugger ends or is killed** while all are stopped, they stay so. `echo startall >/proc/<pid>/ctl` has them go on, and `kill` ends them. If it is killed during a `startstopall`, all are asked to stop.
 - `stop`, `startstop` and `step` stay as they are, for one process. `ratrace` and `stack` use them.
-- A file `/proc/<pid>/members`: the pids that share the memory, one in a line, taken in one hold. `acid` finds them in the library's data; `db` shouldn't need to know a library.
+- A file `/proc/<pid>/members`: the pids that share the memory, its own too, in decimal, one in a line, the lowest first, taken in one hold. `acid` finds them in the library's data; `db` shouldn't need to know a library.
 
 ### In `db`
 
@@ -77,4 +82,4 @@ Three messages for `ctl`, which mean all that share the memory of the process:
 ## 4. Open, for whoever reads the plan
 
 - **Text of a program that only sleeps.** Today `db` can't write a breakpoint into a process that is asleep in a call; it must be stopped. With several, one that is stopped is enough. If all sleep, it waits as before. The kernel could allow a write to the **text** when all are still, as a call in progress never uses the text. Recommended, but as a change of its own, after these.
-- **The names** `stopall`, `startstopall` and `startall` are ours. Plan 9 has none to follow.
+- **The names** `stopall`, `startstopall` and `startall` are ours. Plan 9 has none to follow. They are texts for our own device's `ctl`, as `startsyscall` is, and add nothing to 9P. The orchestrator agreed to them on 2026-12-31. The user may still say otherwise, so the kernel's part is in commits of its own.

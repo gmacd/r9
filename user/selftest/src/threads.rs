@@ -6,10 +6,11 @@
 use core::arch::{asm, naked_asm};
 
 use super::broken::{KEPT, LIMIT, find};
-use super::harness::{expect, write_file};
-use super::inspect::{PC, SP, is_in, registers, segments};
+use super::harness::{expect, read_file, write_file};
+use super::inspect::{PC, SP, is_in, open, registers, segments};
 use super::interrupt::wait_asleep;
 use super::notes::{collect, send, wait_status};
+use super::stops::expect_sent;
 use super::*;
 
 /// The numbers of the system calls that a member makes.
@@ -57,6 +58,7 @@ pub fn check() {
     check_start();
     check_refused();
     check_ends();
+    check_stops(STOPS);
     check_first_ends();
     check_exec();
     check_fork();
@@ -321,6 +323,115 @@ fn check_kept(pid: u64, status: &str) {
     send(pid, "ctl", "kill");
 }
 
+/// How often [`check`] has a program stopped and started.
+const STOPS: usize = 20;
+
+/// What the members of [`check_stops`] count.
+static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Count for ever.
+extern "C" fn count_on(own: usize) -> ! {
+    READY.fetch_add(1, Ordering::Release);
+    loop {
+        COUNTS[own].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+extern "C" fn count_once(own: usize) -> ! {
+    COUNTS[own].fetch_add(1, Ordering::Relaxed);
+    end("")
+}
+
+/// Start others for ever, which count and end.
+extern "C" fn breed_on(own: usize) -> ! {
+    READY.fetch_add(1, Ordering::Release);
+    let mut message = [0u8; 256];
+    let flags = (libr9::RFPROC | libr9::RFMEM) as usize;
+    loop {
+        call(RFORK, [flags, count_once as extern "C" fn(usize) -> ! as usize, SMALL, own]);
+        call(AWAIT, [message.as_mut_ptr() as usize, message.len(), 0, 0]);
+    }
+}
+
+/// What the `ctl` of the process `pid` says of its stop.
+fn stop_of(pid: u64) -> String {
+    let text = read_file(&alloc::format!("/proc/{pid}/ctl"));
+    let text = String::from_utf8_lossy(&text);
+    text.trim_end().split_once(' ').map_or(String::new(), |(_, reason)| reason.into())
+}
+
+/// The processes that have the memory of `pid`.
+fn members(pid: u64) -> Vec<u64> {
+    let text = read_file(&alloc::format!("/proc/{pid}/members"));
+    let text = String::from_utf8_lossy(&text);
+    text.lines().map(|line| line.parse().unwrap_or(0)).collect()
+}
+
+/// Members that count, sleep, start others and copy the program are stopped together `rounds`
+/// times.  None of them does anything until they are started, and a note to one stops all.
+fn check_stops(rounds: usize) {
+    READY.store(0, Ordering::Relaxed);
+    let (from, to) = libr9::pipe().unwrap_or_else(|| libr9::exits("selftest: no pipe"));
+    let first = notes::child(libr9::RFFDG, || {
+        expect(libr9::close(from), "a close failed");
+        let counter = start(count_on, SMALL, 0);
+        start(count_on, SMALL, 1);
+        start(breed_on, SMALL, 2);
+        start(copy_on, SMALL, 0);
+        start(sleep_on, SMALL, 0);
+        while READY.load(Ordering::Acquire) < 5 {
+            libr9::sleep(1);
+        }
+        expect(libr9::write_all(to, &counter.to_ne_bytes()), "a write failed");
+        sleep_long()
+    });
+    expect(libr9::close(to), "a close failed");
+    let mut counter = [0; 8];
+    expect(libr9::read(from, &mut counter) == Some(8), "a program did not start");
+    let counter = u64::from_ne_bytes(counter);
+
+    let memory = open(first, "mem");
+    let counts = || {
+        let mut bytes = [0; 24];
+        let len = libr9::pread(memory.fd(), &mut bytes, COUNTS.as_ptr() as i64);
+        expect(len == Some(24), "no memory of those that are stopped");
+        bytes
+    };
+    let mut before = [0; 24];
+    for round in 0..rounds {
+        expect_sent(if round % 2 == 0 { first } else { counter }, "stopall");
+        let all = members(counter);
+        let is_right = all.len() >= 6
+            && all.is_sorted()
+            && [first, counter].iter().all(|pid| all.contains(pid));
+        expect(is_right, "the members of a program");
+        for &pid in &all {
+            let reason = stop_of(pid);
+            expect(["stop", "pending"].contains(&reason.as_str()), &reason);
+        }
+        let found = counts();
+        libr9::sleep(round as u64 % 3);
+        expect(counts() == found, "one of those that are stopped runs");
+        expect(found != before, "none ran");
+        before = found;
+        expect_sent(first, "startall");
+        libr9::sleep(1 + round as u64 % 2);
+    }
+
+    expect_sent(first, "stopall");
+    send(counter, "note", "a note");
+    expect_sent(first, "startstopall");
+    expect(stop_of(counter) == "note a note", "a note did not stop its process");
+    let rest = members(first).into_iter().filter(|&pid| pid != counter);
+    rest.map(stop_of).for_each(|reason| {
+        expect(["stop", "pending"].contains(&reason.as_str()), &reason);
+    });
+    send(first, "ctl", "kill");
+    collect("killed");
+    expect(libr9::read(from, &mut [0]) == Some(0), "one that was left wrote");
+    expect(libr9::close(from), "a close failed");
+}
+
 /// Put the stack pointer where the argument says, and use more stack than there is.
 #[unsafe(naked)]
 extern "C" fn overflow(_at: usize) -> ! {
@@ -444,6 +555,7 @@ pub fn stress() {
     write_file(LIMIT, alloc::format!("{KEPT}").as_bytes());
     (0..ENDS).for_each(|_| check_ends());
     write_file(LIMIT, b"0");
+    check_stops(10 * STOPS);
     WORD.store(0, Ordering::Relaxed);
     for number in 0..MANY {
         if number >= AT_ONCE {
