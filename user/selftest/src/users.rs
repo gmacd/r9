@@ -199,7 +199,7 @@ fn check_none() {
     let both = format!("/tmp/lines:2: file does not exist\n{unknown}");
     capture("/boot/bin/none", &args, b"").expect_error("/boot/lib\n", &both, "");
     let ran = capture("/boot/bin/none", &["-n", "/tmp/no", "/boot/bin/echo", "a"], b"");
-    ran.expect_error("", "none: /tmp/no: file does not exist\n", "file does not exist");
+    ran.expect_error("", "none: /tmp/no: file does not exist\n", "none: file does not exist");
 
     in_child(OWN, || {
         let given =
@@ -215,8 +215,13 @@ fn check_none() {
         check_own_change();
     });
     check_own_change();
-    let ended = interrupt(&["sleep", "4321"], "/bin/sleep 4321");
-    expect(ended == "interrupted", "an interrupt doesn't end what none runs");
+    let halts = capture("/boot/bin/none", &["rc", "-c", "exit halt"], b"");
+    halts.expect_error("", "", "none: halt");
+    let ended = interrupt(&["sleep", "4321"], "/bin/sleep 4321", None);
+    expect(ended == "none: interrupted", "an interrupt doesn't end what none runs");
+    for ms in 0..40 {
+        interrupt(&["sleep", "4321"], "/bin/sleep 4321", Some(ms));
+    }
 }
 
 /// Whoever opened a file on a mount of their own changes its mode and its length by the descriptor, and
@@ -236,9 +241,10 @@ fn check_own_change() {
     in_child(0, || change(0o640, 2));
 }
 
-/// Have `none` run `args`, send an interrupt to its own note group once a process has the arguments
-/// `command`, and return the status that it ends with when that process has gone.
-fn interrupt(args: &[&str], command: &str) -> String {
+/// Have `none` run `args`, send an interrupt to its own note group, and return the status that it ends
+/// with when no process has the arguments `command`.  The interrupt comes once one has them, or `after`
+/// so many milliseconds, whatever has been done by then.
+fn interrupt(args: &[&str], command: &str, after: Option<u64>) -> String {
     let child = libr9::fork(RFPROC | RFFDG | libr9::RFNOTEG);
     let Forked::Parent(pid) = child.unwrap_or_else(|err| libr9::fail("none", err)) else {
         libr9::exec("/boot/bin/none", args);
@@ -248,7 +254,10 @@ fn interrupt(args: &[&str], command: &str) -> String {
         let all = libr9::processes().unwrap_or_default();
         all.iter().any(|one| read(&format!("/proc/{}/args", one.pid)).trim_end() == command)
     };
-    expect(wait_quietly(runs), "none doesn't run its command");
+    match after {
+        Some(ms) => _ = libr9::sleep(ms),
+        None => expect(wait_quietly(runs), "none doesn't run its command"),
+    }
     write_file(&format!("/proc/{pid}/notepg"), b"interrupt");
     let ended = libr9::wait().unwrap_or_else(|err| libr9::fail("none", err));
     expect(ended.pid == pid && !runs(), "none ended before its command");

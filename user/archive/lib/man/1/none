@@ -30,7 +30,9 @@ that is there for
 too.
 Interrupts from the console are passed on to it, and
 .I none
-ends with its status.
+ends with its status, with
+.L "none: "
+before one that isn't empty.
 Its environment has only
 .LR user ,
 .LR home ,
@@ -68,7 +70,6 @@ keep the console raw, and take
 for itself.
 What it started in a note group of its own isn't ended by
 .LR ^C .
-For what isn't trusted at all there is a window.
 .PP
 In a window
 .B /dev/cons
@@ -80,6 +81,10 @@ The arguments of all programs can be read by everybody in
 and
 .B none
 can use up memory and processes, but for those that are kept for the host's owner.
+.PP
+If
+.I none
+is killed the command goes on, and has to be killed too.
 .PP
 .L ^C
 reaches the command only if the host's owner runs

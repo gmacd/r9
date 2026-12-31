@@ -43,10 +43,10 @@ A line is a command with arguments, with blanks and tabs between them. Empty lin
 **r9**
 - The environment is empty but for `user`, `home`, `path` and `service`: the owner's variables can have what isn't for others. Plan 9 keeps them.
 - All descriptors but 0 to 2 are closed. Those can be files of the owner's, as whoever types the command chose them.
-- The kernel gives the command a note group of its own when it becomes `none`, so that two programs of `none` can't look at each other. `none` itself waits as its caller, in the caller's group, passes interrupts and hangups on, and ends with the command's status. The kernel lets only the host's owner do that. For other users who run `none` this is open until they can log in (T10).
+- The kernel gives the command a note group of its own when it becomes `none`, so that two programs of `none` can't look at each other. `none` itself waits as its caller, in the caller's group, passes interrupts and hangups on, and ends with the command's status, with `none: ` before it: a status such as `halt` means something to `init`. The kernel lets only the host's owner do that. For other users who run `none` this is open until they can log in (T10).
 - A program can still write `notegroup` to `consctl` and so take `^C` from a script that ran it, until the next prompt of the shell.
 - `/tmp` is a `ramfs` that the command starts as `none`, and the home.
-- The file is `/boot/lib/namespace` by that path, as `/lib` is a union. The caller can have bound something over `/boot` too. That gives only another name space and not the owner's rights, as the lines are done as `none`. A name of the root device by `#` would avoid it, but r9 has none. `ramfs` is looked up in the new name space, where nothing is bound over `/boot`.
+- The file is `/boot/lib/namespace` by that path, as `/lib` is a union. The caller can have bound something over `/boot` too. That gives only another name space and not the owner's rights, as the lines are done as `none`. A name of the root device by `#` would avoid it, but r9 has none. `ramfs` is looked up in the new name space, where only a `-n` file can have bound something over `/boot`, and is run as `none`.
 - The command keeps the console, and with it can read what is typed there: the page says so.
 - The order: open the file; a child; new descriptors and environment; an empty name space; close the rest; become `none`; do the lines, so that each mount is `none`'s; run the command.
 - If any step up to `none` fails, or the start of `ramfs`, nothing is run.

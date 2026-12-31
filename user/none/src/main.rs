@@ -4,8 +4,9 @@
 //! only descriptors 0 to 2.  `-d` says which of the lines failed.
 //!
 //! The command is in a note group of its own.  `none` waits for it in that of its caller, passes on the
-//! interrupts and hangups that come, and ends with its status.  A command whose name has no `/` is in
-//! `/bin`.
+//! interrupts and hangups that come, and ends with its status, with `none: ` before one that isn't empty:
+//! some mean something to who started this, such as `halt` to `init`.  A command whose name has no `/` is
+//! in `/bin`.
 
 #![no_std]
 #![no_main]
@@ -50,8 +51,14 @@ extern "C" fn main() {
         args = Vec::from(["rc", "-i"]);
     }
     let _ = libr9::on_note(pass_on);
-    let pid = match libr9::fork(libr9::RFPROC | libr9::RFFDG) {
-        Ok(Forked::Child) => become_command(args[0], &args[1..], file, is_told),
+    let pid = match libr9::fork(libr9::RFPROC | libr9::RFFDG | libr9::RFNOTEG) {
+        Ok(Forked::Child) => {
+            libr9::notify(None);
+            if IS_EARLY.load(Ordering::Relaxed) {
+                libr9::exits("interrupt")
+            }
+            become_command(args[0], &args[1..], file, is_told)
+        }
         Ok(Forked::Parent(pid)) => pid,
         Err(err) => libr9::fail("fork", err),
     };
@@ -59,7 +66,10 @@ extern "C" fn main() {
     if IS_EARLY.load(Ordering::Relaxed) {
         pass_on("interrupt");
     }
-    libr9::exits(&wait(pid).status)
+    match &*wait(pid).status {
+        "" => libr9::exits(""),
+        status => libr9::exits(&format!("{USER}: {status}")),
+    }
 }
 
 /// Send `note` to the command's note group, if it is one that ends programs.  This runs in the handler of

@@ -94,7 +94,7 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 
 **As `none`** a program can't end one that it started in a new note group. `db` can't debug and `acme` can't end its commands. That is accepted, and is on `none`'s page.
 
-**At the console** a program run by `none` beside the owner's shell can read what is typed, have the console raw for as long as it lives, and take `^C`. That is accepted for now and is on `none`'s page: for what one doesn't trust there is a window. `none` and `login` claim `^C` for the new note group.
+**At the console** a program run by `none` beside the owner's shell can read what is typed, have the console raw for as long as it lives, and take `^C`. That is accepted for now and is on `none`'s page; a window doesn't help, as `/dev/cons` there is the machine's console after the change of the name space. `none` stays as the parent and passes `^C` on (`login.md`).
 
 **A false server.** Anybody can make `/srv/wsys` before the owner's window system does, and then has the keys of who mounts it. So `libr9` gets a function that opens a posted name only if it belongs to the one who asks or to the host. `window`, `menu`, `wsys` and `init` use it (T4).
 
