@@ -42,4 +42,17 @@ Commits edf42e7b to cd292099, by another agent that did not write them (claude-o
 | 9 | A `cont` that failed changed the current thread without a word | It stays, and the message has the thread. Test |
 | 10 | By reading: `db` ended when only another thread was gone; a second hangup made it leave breakpoints in; the list of threads could be cut between two reads | It ends when none is left; it tries until that is done; one read has all |
 
+### The mends once more
+
+Commits 6f417628 and f8f1810f, by the same reviewer. Verdict: the kernel's part can be merged, `db` not before findings 1 and 2 are mended. 100 rounds of `db` with interrupts every few milliseconds, and hangups in half of them, left no program stopped and none stuck.
+
+| # | Finding | What was done |
+|---|---|---|
+| 1 | High. A `step` from the entry of a call, where a `cont` that failed had left a thread, went into the new program of its exec, or into the child of its fork, and left that stopped (tried in QEMU) | A trace of one that is held with all others is for that one alone. Host tests, and a self-test that fails without it |
+| 2 | Medium. A note that was due at a breakpoint at a call was delivered without a word (tried in QEMU) | It stops one that is held, and is told. Host tests, and the reviewer's own case in QEMU |
+| 3 | Medium. The note's handler passed that breakpoint unseen, as it was left out (tried in QEMU) | The handler begins when all go on, with all breakpoints in. Test, and the same case in QEMU |
+| 4 | Low, by reading: `kill` could go to a new program; an error could count as the end of all; a call that was done was told as a stop | `kill` goes by a stopped thread; only an empty list is the end; it isn't told |
+
+Two faults that no test had noticed have one now: a place with a breakpoint that counts as shown, and an entry that counts as standing at a breakpoint. Not noticed by host tests: a `leave` that doesn't look again, a `command` that doesn't go back to its thread, a `startstopall` by the current thread, and a hold after a wait for one. These mends were tested, not reviewed a third time.
+
 `quit` with a program that only sleeps had no test, and has one. These faults are noticed by the boot alone: `members` by the pid instead of the memory, and `startstopall` that keeps the hold.

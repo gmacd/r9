@@ -45,10 +45,10 @@ const NO_MEMORY: &str = "bad address";
 /// The error for memory that the process had before an exec.
 const REPLACED: &str = "process runs another program now";
 
-/// Whether a note came since the last command, and whether one said that the window is gone.
 /// The room for the pids of all threads, so that one read has them as they are at one moment.
 const MEMBERS_LEN: usize = 4096;
 
+/// Whether a note came since the last command, and whether one said that the window is gone.
 static IS_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static IS_HUNG_UP: AtomicBool = AtomicBool::new(false);
 
@@ -458,7 +458,10 @@ impl Process for Files {
     }
 
     fn next(&mut self, after: u64) -> Result<Option<u64>, Error> {
-        Ok(self.members()?.into_iter().find(|&pid| pid > after))
+        match self.members() {
+            Err(err) if err == GONE => Ok(None),
+            members => Ok(members?.into_iter().find(|&pid| pid > after)),
+        }
     }
 
     /// The files are opened first, since those of one that is still a thread after that are the

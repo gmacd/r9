@@ -140,7 +140,6 @@ impl Process for Program {
 
     fn next(&mut self, after: u64) -> Result<Option<u64>, &'static str> {
         let team = self.0.borrow();
-        team.index(team.current)?;
         Ok(team.threads.iter().map(|thread| thread.pid).filter(|&pid| pid > after).min())
     }
 
@@ -178,6 +177,9 @@ impl Process for Program {
             }
             "startsyscall" => {
                 assert_eq!(team.word(team.threads[own].pc), SVC, "it does no call");
+                if let Some(act) = team.events.pop_front() {
+                    return act(&mut team);
+                }
                 team.run_one(own);
                 team.threads[own].reason = "syscall";
             }
@@ -543,6 +545,23 @@ fn a_sequence_on_the_way_is_not_told_of() {
         ]);
         expect(session, "cont", "7 note alarm: ls::main+0x0\n");
 
+        expect(session, "break ls::show+8", "break ls::show+0x8\n");
+        (team.borrow_mut().thread(5).pc, team.borrow_mut().thread(5).reason) = (AT, "stop");
+        assert_eq!(run(session, "thread 5").1, Ok(Next::Command));
+        team.borrow_mut().events.extend([
+            (|team| {
+                (team.thread(5).pc, team.thread(5).reason) = (AT + 8, "breakpoint");
+                Ok(())
+            }) as Act,
+            |team| {
+                team.thread(7).reason = "note alarm";
+                Ok(())
+            },
+        ]);
+        let told = "7 note alarm: ls::main+0x0\n5 breakpoint: ls::show+0x8\n";
+        expect(session, "cont", told);
+        expect(session, "delete ls::show+8", "");
+
         team.borrow_mut().text[5] = NOP;
         (team.borrow_mut().thread(5).pc, team.borrow_mut().thread(5).reason) = (AT, "stop");
         assert_eq!(run(session, "thread 5").1, Ok(Next::Command));
@@ -551,5 +570,44 @@ fn a_sequence_on_the_way_is_not_told_of() {
         let told = "5 can't leave its breakpoint\n";
         assert_eq!(run(session, "cont"), (told.into(), Err(Failure::Command(why))));
         assert_eq!(program.0.borrow().current, 7);
+    });
+}
+
+/// A note that is due when a thread leaves a breakpoint at a call is told first.  A step delivers it
+/// then, and the handler begins with the breakpoints there.
+#[test]
+fn a_note_is_told_before_a_call() {
+    with(&[5, 7], |session, program| {
+        program.0.borrow_mut().text[4] = SVC;
+        program.0.borrow_mut().thread(5).pc = AT;
+        expect(session, "break ls::show", "break ls::show+0x0\n");
+        expect(session, "thread 5", "5 stop: ls::show+0x0\n");
+        program.0.borrow_mut().events.push_back(|team| {
+            team.thread(5).reason = "note alarm";
+            Ok(())
+        });
+        expect(session, "cont", "5 note alarm: ls::show+0x0\n");
+        program.0.borrow_mut().events.push_back(|team| {
+            (team.thread(5).pc, team.thread(5).reason) = (TEXT + 12, "step");
+            Ok(())
+        });
+        expect(session, "cont", "5 breakpoint: ls::show+0x0\n");
+        let messages = ["startsyscall", "step", "startstopall"];
+        assert_eq!(program.0.borrow().messages, messages);
+        assert_eq!(program.0.borrow_mut().thread(5).count, 0);
+    });
+}
+
+/// One that is at the entry of a call right before a breakpoint has yet to come to that.
+#[test]
+fn an_entry_is_before_the_next_instruction() {
+    with(&[5, 7], |session, program| {
+        program.0.borrow_mut().thread(5).pc = AT;
+        program.0.borrow_mut().thread(5).reason = "syscall";
+        expect(session, "break ls::show", "break ls::show+0x0\n");
+        expect(session, "thread 5", "5 syscall: ls::show+0x0\n");
+        expect(session, "cont", "5 breakpoint: ls::show+0x0\n");
+        assert_eq!(program.0.borrow().messages, ["startstopall"]);
+        assert_eq!(program.0.borrow_mut().thread(5).count, 0);
     });
 }

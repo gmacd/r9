@@ -47,6 +47,9 @@ const BREAK: u32 = 0xd420_0000 | 0xdb << 5;
 /// Why a thread is stopped that has come to the entry of a system call, which isn't begun.
 const AT_CALL: &str = "syscall";
 
+/// Why it is stopped once a call is done to whose entry it had come.
+const CALL_DONE: &str = "syscall done";
+
 /// The commands, for one who asks for another.
 const COMMANDS: &str = "stack, regs, mem address [words], break [address], delete [address], \
                         step [count], cont, threads, thread pid, stacks, kill, quit";
@@ -76,7 +79,7 @@ pub trait Process {
     /// The pid of the current thread.
     fn current(&self) -> u64;
 
-    /// The thread with the lowest pid above `after`.
+    /// The thread with the lowest pid above `after`.  There is none when all have ended.
     fn next(&mut self, after: u64) -> Result<Option<u64>, Self::Error>;
 
     /// Have the thread `pid` be the current one, or return false when it is none of the program's any
@@ -229,7 +232,7 @@ impl<'a, P: Process> Session<'a, P> {
 
     /// Whether no thread is left.
     pub fn is_over(&mut self) -> bool {
-        !matches!(self.next(0), Ok(Some(_)))
+        matches!(self.next(0), Ok(None))
     }
 
     fn command_of_current(&mut self, line: &str, out: &mut dyn Write) -> Done<Next, P> {
@@ -259,7 +262,12 @@ impl<'a, P: Process> Session<'a, P> {
             "stacks" if rest.is_empty() => self.threads(true, out)?,
             "thread" => self.thread(rest, out)?,
             "kill" if rest.is_empty() => {
-                self.process.send("kill").map_err(Failure::Process)?;
+                self.settle()?;
+                if self.find(State::Stopped)?.is_some() {
+                    self.on_stopped(|session| session.send("kill"))?;
+                } else {
+                    self.send("kill")?;
+                }
                 return Ok(Next::Quit);
             }
             "quit" if rest.is_empty() => {
@@ -284,9 +292,9 @@ impl<'a, P: Process> Session<'a, P> {
             if self.find(State::Stopped)?.or(self.find(State::Asleep)?).is_none() {
                 return Ok(());
             }
-            let sent = self.process.send("startall");
+            let sent = self.send("startall");
             if !self.follow()? {
-                return sent.map_err(Failure::Process);
+                return sent;
             }
         }
     }
@@ -294,7 +302,11 @@ impl<'a, P: Process> Session<'a, P> {
     /// Wait until no processor has any of the threads, which are to be stopped, or asleep.  One
     /// shows as stopped a little before that, and can't be read then.
     fn settle(&mut self) -> Done<(), P> {
-        self.process.send("stopall").map_err(Failure::Process)
+        self.send("stopall")
+    }
+
+    fn send(&mut self, message: &str) -> Done<(), P> {
+        self.process.send(message).map_err(Failure::Process)
     }
 
     /// Go to another thread if the current one has left, and say whether that was so.
@@ -453,9 +465,9 @@ impl<'a, P: Process> Session<'a, P> {
         let is_moved = |pid: u64| message == "startstopall" || pid == own;
         self.shown.iter_mut().filter(|(pid, _)| is_moved(*pid)).for_each(|shown| *shown = (0, 0));
         let sent = if message == "startstopall" {
-            self.on_stopped(|session| session.process.send(message).map_err(Failure::Process))
+            self.on_stopped(|session| session.send(message))
         } else {
-            self.process.send(message).map_err(Failure::Process)
+            self.send(message)
         };
         self.follow()?;
         let has_left = self.process.current() != own;
@@ -473,7 +485,7 @@ impl<'a, P: Process> Session<'a, P> {
     /// wanted elsewhere are in the memory too.
     fn step_once(&mut self) -> Done<bool, P> {
         if self.is_reason(AT_CALL)? {
-            return Ok(self.go("startsyscall")? && self.is_reason("syscall done")?);
+            return Ok(self.go("startsyscall")? && self.is_reason(CALL_DONE)?);
         }
         let pc = self.pc()?;
         let mut bytes = [0; 4 * (REACH + 1)];
@@ -504,16 +516,17 @@ impl<'a, P: Process> Session<'a, P> {
 
     /// Have the current thread, which is stopped, leave the breakpoint that it is at, and say whether it
     /// did.  A system call may wait for what another thread does, or start or be another program.  So
-    /// when there are others it isn't done but come to, and begins when all go on.
+    /// when there are others it isn't done but come to, and begins when all go on.  A note that is due
+    /// stops the thread before that, and is told.  One that was told is delivered by a step, so that
+    /// its handler begins when all go on, with the breakpoints there.
     fn leave_break(&mut self) -> Done<bool, P> {
         let pc = self.pc()?;
-        if self.word(pc)? & CALL_MASK != CALL || !self.has_several()? {
+        let mut buf = [0; REASON_LEN];
+        let reason = self.process.reason(&mut buf).map_err(Failure::Process)?;
+        let has_note = reason.split(' ').next() == Some("note");
+        if has_note || self.word(pc)? & CALL_MASK != CALL || !self.has_several()? {
             return self.step_once();
         }
-        let mut breaks = Breaks::NONE;
-        let others = self.wanted.all().iter().filter(|wanted| wanted.at != pc);
-        others.for_each(|&wanted| breaks.push(wanted));
-        self.put_in(&breaks)?;
         Ok(self.go("startsyscall")? && self.is_reason(AT_CALL)?)
     }
 
@@ -557,9 +570,11 @@ impl<'a, P: Process> Session<'a, P> {
                 }
                 Ok(false) => return self.tell(out),
                 Err(failure) => {
-                    self.tell_pid(true, out)?;
-                    writeln!(out, "can't leave its breakpoint")?;
-                    self.back_to(own)?;
+                    if matches!(failure, Failure::Command(_)) {
+                        self.tell_pid(true, out)?;
+                        writeln!(out, "can't leave its breakpoint")?;
+                        self.back_to(own)?;
+                    }
                     return Err(failure);
                 }
             }
@@ -589,7 +604,7 @@ impl<'a, P: Process> Session<'a, P> {
     fn has_reason(&mut self) -> Done<bool, P> {
         let mut buf = [0; REASON_LEN];
         let reason = self.process.reason(&mut buf).map_err(Failure::Process)?;
-        Ok(!["", "pending", "stop", "step", AT_CALL].contains(&reason))
+        Ok(!["", "pending", "stop", "step", AT_CALL, CALL_DONE].contains(&reason))
     }
 
     /// Remember that the current thread was shown to be at `pc`.
