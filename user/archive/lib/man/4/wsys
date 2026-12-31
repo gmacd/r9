@@ -88,6 +88,10 @@ A program that has something to save when the machine is halted writes
 and its process number to
 .BR /dev/consctl ,
 and keeps that open.
+.PP
+The windows are for the user who runs
+.IR wsys :
+a mount by anybody else is refused.
 .SH SEE ALSO
 .IR window (1),
 .IR menu (1),

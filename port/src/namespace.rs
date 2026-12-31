@@ -519,7 +519,7 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 /// member bound with [`MCREATE`].  When the device does not make it and the
 /// file is there after all, because another process made it since, that one is
 /// opened.  The other way round there is no second try: a file that another
-/// process removes after the walk found it fails the call.  A walk that ran out
+/// process removes after the walk found it fails the call, unless it is one that is replaced.  A walk that ran out
 /// of memory or was interrupted says nothing about the file, so it fails the call
 /// too, and so does a create that is interrupted or has no memory, or an interrupted second walk.
 ///
@@ -567,7 +567,7 @@ fn place_to_create<'a>(
 /// Where a create of `path` makes a file in the place of `chan`, which it names, if the device is to do
 /// that.  It isn't when the new file would be in another directory of a union, so that the old one
 /// would still have the name, nor when something is mounted on the name, which could not be
-/// unmounted any more.  When its owner has removed `chan` meanwhile, the place is free.
+/// unmounted any more.  When somebody has removed `chan` meanwhile, the place is free.
 fn place_to_replace<'a>(
     ns: &Nspace,
     path: &'a [u8],
