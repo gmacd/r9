@@ -22,6 +22,7 @@ Updated: 2026-12-30
 | M22, networking | a review and Graham's decisions; after M17 to M21 |
 | M23, all of 9P | planned on 2026-12-31 (`milestones/M23.md`); a list of what is missing comes first |
 | M24, drivers as programs | planned on 2026-12-31 (`milestones/M24.md`), low priority, after M20 |
+| M25, the page allocator | a review, planned on 2026-12-31 (`milestones/M25.md`); after M18 |
 
 ## Waiting for Graham
 

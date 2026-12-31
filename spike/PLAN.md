@@ -68,6 +68,7 @@ the `origin/aarch64-*` branches (the spike is clean-room from this fork).
 | M22 | Networking | `/net` with IP, UDP, TCP and DNS, on QEMU and then on the Pi 500+ (`milestones/M22.md`) |
 | M23 | All of 9P | every message and rule of 9P2000, in the client and the servers, with nothing added (`milestones/M23.md`) |
 | M24 | Drivers as programs | a program may have a device's registers and interrupts, the SD card first; low priority (`milestones/M24.md`) |
+| M25 | The page allocator | measure the bitmap, compare it with other designs, and recommend one to Graham (`milestones/M25.md`) |
 
 Core commands: rc, ls, cat, echo, cp, mv, rm, mkdir, grep, sed, wc, ps, kill,
 bind, mount, date, ed.
