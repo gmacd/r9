@@ -578,7 +578,7 @@ fn check_note_groups() {
                         let consctl = File::open("/dev/consctl", libr9::OWRITE)?;
                         consctl.write(format!("notegroup {group}").as_bytes())?;
                         say.write(b"open")?;
-                        libr9::sleep(PATIENCE_MS);
+                        libr9::sleep(PATIENCE_MS as u64);
                         drop(console);
                         Ok(())
                     });
