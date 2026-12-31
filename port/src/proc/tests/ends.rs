@@ -7,12 +7,17 @@ use std::rc::Rc;
 use super::broken::{WHY, end_and, fault_and, leave, state};
 use super::threads::{end_all, join, setup, slot, stacks};
 use super::*;
-use crate::arch::{TestFrame, preempt_after, take_test_interrupts};
+use crate::arch::{
+    TestFrame, preempt_after, preempt_next, take_test_interrupts, test_loaded_aspace,
+};
 use crate::dev::ERR_INTERRUPTED;
 use crate::proc::note::{Note, before_user, post};
 use crate::segment::{THREAD_STACK_MIN as SMALL, USTACK_SIZE, UZERO};
 use crate::shared::Shared;
 use crate::testspace::{shared_pages, usage, with_free_pages};
+
+/// How many points a second end tries after the first.
+const POINTS: usize = 12;
 
 /// With what the process `pid` is marked to die, if it is.
 fn mark(pid: Pid) -> Option<std::string::String> {
@@ -198,6 +203,44 @@ fn an_end_beside_a_fork() {
     end_all(&[one], others);
 }
 
+/// One that ends just as the space is let go of, after its holder has looked for the ended, leaves
+/// no stack there either.
+#[test]
+fn an_end_beside_the_look_for_the_ended() {
+    let (_guard, one, others) = setup();
+    for between in 0.. {
+        let mut has_all = false;
+        for after in 0.. {
+            let [two, three] = [SMALL; 2].map(|len| join(len).expect("it joins"));
+            while pop_ready().is_some() {}
+            let ends = move || {
+                end_for_test(two);
+                preempt_next(between, move || end_for_test(three));
+            };
+            let (copy, has_cut_in) =
+                preempt_after(after, ends, || rfork(RFPROC, 1).expect("a child"));
+            if state(three) != Some(State::Zombie) {
+                preempt_next(usize::MAX, || {});
+                end_for_test(three);
+            }
+            assert_eq!(stacks(one).len(), 0, "{after} and {between}");
+            has_all = state(two) == Some(State::Zombie);
+            end_for_test(copy);
+            for pid in [two, three, copy] {
+                wait(pid).expect("it ended");
+            }
+            if !has_cut_in {
+                break;
+            }
+        }
+        assert!(has_all);
+        if between == POINTS {
+            break;
+        }
+    }
+    end_all(&[one], others);
+}
+
 /// A copy of much memory is given up when the process is killed meanwhile.
 #[test]
 fn a_kill_ends_a_long_fork() {
@@ -206,6 +249,7 @@ fn a_kill_ends_a_long_fork() {
     let before = usage();
     let fork = || with_free_pages(6, || rfork(RFPROC, 1));
     assert_eq!(fork(), Err(fork::ERR_NOCOPY));
+    assert_eq!(test_loaded_aspace(), current_aspace(), "the caller goes on in another space");
     kill(one).expect("it lives");
     assert_eq!(fork(), Err(ERR_INTERRUPTED));
     assert_eq!(usage(), before);

@@ -15,7 +15,7 @@ use super::*;
 
 /// The numbers of the system calls that a member makes.
 const EXITS: u64 = 0;
-const RFORK: u64 = 1;
+pub(super) const RFORK: u64 = 1;
 const AWAIT: u64 = 2;
 const SLEEP: u64 = 4;
 const NSEC: u64 = 5;
@@ -25,7 +25,7 @@ const EXEC: u64 = 17;
 const EXITSALL: u64 = 31;
 
 /// The lengths of the smallest and the largest stack.
-const SMALL: usize = 16 * 1024;
+pub(super) const SMALL: usize = 16 * 1024;
 const LARGE: usize = 2 * 1024 * 1024;
 
 /// How many [`stress`] starts, how many of them are there at once, and after how many the program
@@ -70,7 +70,7 @@ pub fn check() {
 }
 
 /// Make the system call `number`.
-fn call(number: u64, args: [usize; 4]) -> usize {
+pub(super) fn call(number: u64, args: [usize; 4]) -> usize {
     let result;
     // SAFETY: the call is the kernel's convention.  Each caller gives it memory that is there and
     // that nobody else uses.
@@ -89,7 +89,7 @@ fn call(number: u64, args: [usize; 4]) -> usize {
 }
 
 /// End this process, and no other, with `status`.
-fn end(status: &str) -> ! {
+pub(super) fn end(status: &str) -> ! {
     loop {
         call(EXITS, [status.as_ptr() as usize, status.len(), 0, 0]);
     }
@@ -97,7 +97,7 @@ fn end(status: &str) -> ! {
 
 /// Start a member at `entry`, and return its pid.
 #[track_caller]
-fn start(entry: extern "C" fn(usize) -> !, stack_len: usize, arg: usize) -> u64 {
+pub(super) fn start(entry: extern "C" fn(usize) -> !, stack_len: usize, arg: usize) -> u64 {
     // SAFETY: every entry here uses only its own stack, atomics and bare system calls.
     let child = unsafe { libr9::rfork_thread(0, entry, stack_len, arg) };
     child.unwrap_or_else(|| libr9::fail("rfork", libr9::last_error()))
@@ -250,6 +250,11 @@ extern "C" fn fault(at: usize) -> ! {
 /// Wait for the word, and end all.
 extern "C" fn end_all(_: usize) -> ! {
     wait_for_word();
+    end_all_now()
+}
+
+/// End the program with the status `all`.
+pub(super) fn end_all_now() -> ! {
     let status = "all";
     loop {
         call(EXITSALL, [status.as_ptr() as usize, status.len(), 0, 0]);

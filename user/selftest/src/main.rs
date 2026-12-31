@@ -25,6 +25,9 @@
 //! `selftest crowd` runs only the checks of many processes at once, which the kernel has done
 //! before there is a shell.  From a shell it leaves the shell's `/tmp` as it is.
 //!
+//! `selftest storm` ends programs of many threads in several ways at once, 200 times or as often as a
+//! number after it says.  It reads the disks and writes nothing there.
+//!
 //! `selftest cost` checks nothing: it prints what a call takes, for the board.
 //!
 //! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
@@ -60,6 +63,7 @@ mod shell;
 mod stacks;
 mod steps;
 mod stops;
+mod storm;
 mod texts;
 mod threads;
 mod times;
@@ -302,6 +306,7 @@ extern "C" fn main() {
         Some(crashes::CRASH) => crashes::crash_now(),
         Some(cost::COST) => return cost::print(),
         Some(steps::MEET) => steps::meet(),
+        Some(storm::STORM) => return storm::check(libr9::args().nth(2)),
         Some(crowd::CROWD) => {
             libr9::change_groups(libr9::RFCNAMEG).unwrap_or_else(|err| libr9::fail("rfork", err));
             ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
