@@ -567,7 +567,7 @@ fn place_to_create<'a>(
 /// Where a create of `path` makes a file in the place of `chan`, which it names, if the device is to do
 /// that.  It isn't when the new file would be in another directory of a union, so that the old one
 /// would still have the name, nor when something is mounted on the name, which could not be
-/// unmounted any more.
+/// unmounted any more.  When its owner has removed `chan` meanwhile, the place is free.
 fn place_to_replace<'a>(
     ns: &Nspace,
     path: &'a [u8],
@@ -576,16 +576,17 @@ fn place_to_replace<'a>(
     if !dev::is_for_device(chan) {
         return Ok(None);
     }
-    let found = place_to_create(ns, path, ERR_NOENT)
-        .and_then(|place| Ok((place, lookup(ns, path, false)?)));
-    match found {
-        Ok((place, file)) => {
-            let is_its = place.0.dev() == chan.dev() && ns.union_on(&file).is_none();
-            Ok(is_its.then_some(place))
-        }
-        Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => Err(err),
-        Err(_) => Ok(None),
-    }
+    let place = match place_to_create(ns, path, ERR_NOENT) {
+        Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
+        Err(_) => return Ok(None),
+        Ok(place) => place,
+    };
+    let is_mounted_on = match lookup(ns, path, false) {
+        Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
+        Err(err) => err != ERR_NOENT,
+        Ok(file) => ns.union_on(&file).is_some(),
+    };
+    Ok((place.0.dev() == chan.dev() && !is_mounted_on).then_some(place))
 }
 
 /// Remove the file `path` names in the name space `ns`, looked up as
