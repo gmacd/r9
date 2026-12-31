@@ -152,7 +152,7 @@ pub(super) fn exec([path, len, argv, argc]: [u64; 4], frame: usize) -> u64 {
         Ok(loaded) => loaded,
         Err(err) => return failed(err),
     };
-    let aspace = loaded.aspace;
+    let aspace = loaded.space.aspace();
     let (entry, sp, entered_argc, entered_argv) =
         (loaded.entry, loaded.sp, loaded.argc, loaded.argv);
     let name = crate::devroot::last_component(chan.name());

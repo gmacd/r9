@@ -110,7 +110,7 @@ use super::{
 };
 use crate::Result;
 use crate::dma::{Registers, Shared};
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::mem::PAGE_SIZE_4K;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;

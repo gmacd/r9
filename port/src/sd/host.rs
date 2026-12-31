@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::BLOCK;
 use crate::arch::monotonic_ns;
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::sleep::Rendez;
 
 /// The controller's registers.

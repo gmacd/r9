@@ -220,6 +220,7 @@ unsafe extern "Rust" {
     fn arch_aspace_write(aspace: usize, addr: usize, src: *const u8, len: usize) -> Owned;
     fn arch_aspace_fork_pages(from: usize, to: usize, at: usize) -> Forked;
     fn arch_own_page(addr: usize) -> Owned;
+    fn arch_is_user_page(addr: usize) -> bool;
     fn arch_user_copy_in(addr: usize, dst: *mut u8, len: usize) -> Copied;
     fn arch_user_copy_out(addr: usize, src: *const u8, len: usize) -> Copied;
     fn arch_aspace_free(aspace: usize);
@@ -622,6 +623,11 @@ unsafe fn arch_own_page(addr: usize) -> Owned {
     };
     splx(status);
     owned
+}
+
+#[cfg(test)]
+unsafe fn arch_is_user_page(addr: usize) -> bool {
+    matches!(TEST_FAULT.get(), (fault, _, Owned::Yes) if fault == addr)
 }
 
 /// The number the machine knows `aspace` by, for a test to look at its pages.
@@ -1063,6 +1069,14 @@ pub fn aspace_fork_pages(from: AddrSpace, to: AddrSpace, at: usize) -> Forked {
 pub fn own_page(addr: usize) -> Owned {
     // SAFETY: the caller runs with the process's address space loaded.
     unsafe { arch_own_page(addr) }
+}
+
+/// Whether the space that is loaded has a page at the user address `addr` now.  A read that found
+/// none there is made again if so: while a page is [copied](own_page) or moved for a neighbour of the
+/// running process, there is none for a moment.
+pub fn is_user_page(addr: usize) -> bool {
+    // SAFETY: this only looks.
+    unsafe { arch_is_user_page(addr) }
 }
 
 /// Copy from the user address `addr` into `dst`, until a fault.  The running process's address space

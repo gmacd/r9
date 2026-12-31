@@ -143,9 +143,10 @@ fn runs_already() -> bool {
     libr9::change_groups(libr9::RFNAMEG).and_then(|()| mount_posted()).is_ok()
 }
 
-/// Mount what is posted on `/mnt`, which only a server that runs lets do.
+/// Mount what is posted on `/mnt`, which only a server that runs lets do, and only one that this user
+/// can trust.
 fn mount_posted() -> Result<(), Error> {
-    let posted = File::open(POSTED, libr9::ORDWR)?;
+    let posted = libr9::open_post(POSTED)?;
     libr9::path_mount(&posted, "/mnt", libr9::MREPL, None)
 }
 
@@ -304,12 +305,18 @@ fn keep_only(fds: &[u64]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Post `connection`, in place of one whose server was killed.  A file that could not be
-/// given the descriptor does not stay.
+/// Post `connection`, in place of one whose server was killed, or of what another user posted, which
+/// is said.  A file that could not be given the descriptor does not stay.
 fn post(connection: &File) -> Result<(), Error> {
     let number = format!("{}", connection.fd());
-    if mount_posted().is_err_and(|err| err.as_str() == HUNG_UP) {
-        libr9::path_remove(POSTED)?;
+    match mount_posted() {
+        Err(err) if err == HUNG_UP => libr9::path_remove(POSTED)?,
+        Err(err) if err == libr9::ERR_OTHERS_POST => {
+            let maker = libr9::path_stat(POSTED)?.uid;
+            libr9::path_remove(POSTED)?;
+            libr9::eprintln!("wsys: {POSTED} was made by {maker}: removed");
+        }
+        _ => {}
     }
     let posted =
         File::create(POSTED, libr9::OWRITE, libr9::DMMOUNT | 0o600)?.write(number.as_bytes());
@@ -367,7 +374,7 @@ impl Surface for Display {
     }
 }
 
-/// Makes segments with names no other process uses.
+/// Makes segments with names of this process, which are taken from others who have made them.
 struct Segments {
     pid: u64,
     last: u64,
@@ -388,7 +395,12 @@ impl Memory for Segments {
     fn make(&mut self, len: usize) -> Result<Segment, &'static str> {
         self.last += 1;
         let dir = format!("#g/wsys.{}.{}", self.pid, self.last);
-        make_segment(&dir, len).map_err(|_| "no memory for the window")
+        make_segment(&dir, len)
+            .or_else(|err| {
+                libr9::path_remove(&dir).map_err(|_| err)?;
+                make_segment(&dir, len)
+            })
+            .map_err(|_| "can't make the segment of the window")
     }
 }
 

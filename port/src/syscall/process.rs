@@ -1,4 +1,5 @@
 use super::*;
+use crate::proc::Space;
 
 /// End the running process with the message at `msg` as the reason its
 /// parent collects: `msg` is a pointer and `len` its byte length, and the
@@ -122,13 +123,16 @@ pub(super) fn format_await(ended: &crate::proc::Ended, dst: &mut [u8]) -> Option
 /// unmapping its pages, so the unmap check is a guard rather than a failure
 /// path.
 pub(super) fn brk(new_top: u64) -> u64 {
-    let new_top = new_top as usize;
-    let Ok(mv) = crate::proc::with_layout(|layout| layout.brk_move(new_top)) else {
+    let Some(space) = crate::proc::current_space() else {
         return failed("bad brk");
     };
-    let Some(aspace) = crate::proc::current_aspace() else {
-        return failed("bad brk");
-    };
+    space.change(|| move_brk(&space, new_top as usize)).map_or_else(failed, |()| 0)
+}
+
+/// Do [`brk`] in `space`, which nobody else changes.
+fn move_brk(space: &Space, new_top: usize) -> crate::Result<()> {
+    let mv = space.with_layout(|layout| layout.brk_move(new_top)).map_err(|_| "bad brk")?;
+    let aspace = space.aspace();
     let perms = crate::segment::Perms::of(crate::segment::Kind::Bss);
     if let Some((base, end)) = mv.grow() {
         let mut va = base;
@@ -140,7 +144,7 @@ pub(super) fn brk(new_top: u64) -> u64 {
             };
             if crate::proc::with_room(map).is_err() {
                 crate::arch::aspace_unmap(aspace, base, va - base);
-                return failed(crate::dev::ERR_NOMEM);
+                return Err(crate::dev::ERR_NOMEM);
             }
             va += crate::mem::PAGE_SIZE_4K;
         }
@@ -148,10 +152,10 @@ pub(super) fn brk(new_top: u64) -> u64 {
     if let Some((base, end)) = mv.shrink()
         && !crate::arch::aspace_unmap(aspace, base, end - base)
     {
-        return failed("bad brk");
+        return Err("bad brk");
     }
-    crate::proc::set_bss_top(mv.top);
-    0
+    space.set_bss_top(mv.top);
+    Ok(())
 }
 
 /// Map the memory of the open file `fd` in the running process, to write too when the

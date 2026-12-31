@@ -33,6 +33,9 @@ pub const ERR_RUNNING: &str = "process is running";
 /// none.
 pub const ERR_NO_REGISTERS: &str = "process has no registers";
 
+/// The error string for memory that a process had before an exec.
+pub const ERR_REPLACED: &str = "process runs another program now";
+
 /// The error string for the file of a process that runs none.
 pub const ERR_NO_TEXT: &str = "process has no text";
 
@@ -116,17 +119,37 @@ fn in_pieces(
     Ok(done)
 }
 
-/// Copy the memory of the process `pid`, which must be still, from `addr` on into `buf`, and
+/// The address space of `proc`, whose memory must still be `space`, and the segment there that
+/// holds `at`.
+fn memory_at(
+    proc: &Proc,
+    space: Option<SpaceId>,
+    at: usize,
+) -> crate::Result<(AddrSpace, Segment)> {
+    let now = proc.space.as_deref();
+    if now.map(Space::number) != space {
+        return Err(ERR_REPLACED);
+    }
+    let now = now.ok_or(ERR_BADADDR)?;
+    let segment = now.with_layout(|layout| layout.readable(at).copied());
+    Ok((now.aspace(), segment.ok_or(ERR_BADADDR)?))
+}
+
+/// Copy the memory `space` of the process `pid`, which must be still, from `addr` on into `buf`, and
 /// return how much: up to the end of the segment, or to where it was still no more.  Fails with
 /// [`ERR_BADADDR`] when no segment holds `addr` or it is the memory of a device, which a read
-/// might change.
-pub fn read_memory(pid: Pid, addr: usize, buf: &mut [u8]) -> crate::Result<usize> {
+/// might change, and with [`ERR_REPLACED`] when the process has another space by now.
+pub fn read_memory(
+    pid: Pid,
+    space: Option<SpaceId>,
+    addr: usize,
+    buf: &mut [u8],
+) -> crate::Result<usize> {
     in_pieces(addr, buf.len(), |at, range| {
         let piece = &mut buf[range];
         with_still(pid, |proc| {
-            let segment = Layout::of(proc).readable(at).ok_or(ERR_BADADDR)?;
+            let (aspace, segment) = memory_at(proc, space, at)?;
             let len = piece.len().min(segment.top - at);
-            let aspace = proc.aspace.ok_or(ERR_BADADDR)?;
             if !aspace_copy_out(aspace, at, &mut piece[..len]) {
                 return Err(ERR_BADADDR);
             }
@@ -135,19 +158,24 @@ pub fn read_memory(pid: Pid, addr: usize, buf: &mut [u8]) -> crate::Result<usize
     })
 }
 
-/// Write `bytes` to the memory of the process `pid`, which must be stopped, from `addr` on, and
+/// Write `bytes` to the memory `space` of the process `pid`, which must be stopped, from `addr` on, and
 /// return how many: up to the end of the segment, or to where it could go on no more.  Fails as
 /// [`read_memory`] does, and with [`ERR_PERM`] for a segment that is only read and is not text.
 /// When there is no memory for the copy of a page it is tried again [without](with_room) the
 /// processes that are kept after a fault.
-pub fn write_memory(pid: Pid, addr: usize, bytes: &[u8]) -> crate::Result<usize> {
+pub fn write_memory(
+    pid: Pid,
+    space: Option<SpaceId>,
+    addr: usize,
+    bytes: &[u8],
+) -> crate::Result<usize> {
     let write = |proc: &mut Proc, at: usize, piece: &[u8]| {
-        let segment = Layout::of(proc).readable(at).ok_or(ERR_BADADDR)?;
+        let (aspace, segment) = memory_at(proc, space, at)?;
         if !segment.perms.write && segment.kind != Kind::Text {
             return Err(ERR_PERM);
         }
         let len = piece.len().min(segment.top - at);
-        match aspace_write(proc.aspace.ok_or(ERR_BADADDR)?, at, &piece[..len]) {
+        match aspace_write(aspace, at, &piece[..len]) {
             Owned::Yes => Ok((len, segment.top)),
             Owned::NotWritable => Err(ERR_BADADDR),
             Owned::NoMemory => Err(ERR_NOMEM),
@@ -165,9 +193,12 @@ pub fn segments(pid: Pid) -> crate::Result<Vec<(Segment, usize)>> {
     let mut list = Vec::new();
     list.try_reserve_exact(MAX_SEGMENTS + MAX_ATTACHED).map_err(|_| ERR_NOMEM)?;
     let text = with_live(pid, |proc| {
-        list.extend(proc.segments.iter().map(|&segment| (segment, 1)));
-        list.extend(proc.attached.iter().map(attach::Attached::with_holders));
-        Ok(proc.text.clone())
+        let Some(space) = &proc.space else { return Ok(None) };
+        Ok(space.layout.with_leaf(|contents| {
+            list.extend(contents.segments.iter().map(|&segment| (segment, 1)));
+            list.extend(contents.attached.iter().map(attach::Attached::with_holders));
+            contents.text.clone()
+        }))
     })?;
     if let Some(text) = text {
         let holders = text.others();

@@ -274,7 +274,7 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
 - `Proc` has a user, which `rfork` copies and `exec` keeps. A Broken process keeps it too.
 - `/dev/user` reads it. Anybody may write `none`. **The host's owner may write any name.** Neither can be undone. The writer's own process changes and no other.
 - **The user who counts is the writer's at the write**, not the one who opened the file. The same holds for `/dev/hostowner`.
-- The write fails while the process shares its memory (M18) or its descriptor table with another. The look and the change are one hold of the process table, so that no fork comes between.
+- The write fails while the process shares its descriptor table, its name space or its environment with another. Otherwise one that became `none` could bind over the owner's `/bin`. The look and the change are one hold of the process table, so that no fork comes between.
 - It gives the process a new note group, and clears `hang`.
 - It drops nothing else: **open files, mounts, the environment and memory of `#g` stay**. So by itself it protects from nothing; `login` and `none` do the rest (7.6).
 - `/dev/hostowner` reads the owner. It can be written once, by the owner, and `init` always does, if only with the same name. All processes of the old owner get the new name.
@@ -282,6 +282,7 @@ parts: `sys/src/9/port` auth.c, dev.c, devcap.c, devmnt.c, devproc.c, devsrv.c; 
   lets people in from the network; it can come then without a change to the rest.
 
 **Files of devices**
+- `device-files.md` has each file of each device, and counts where it differs from the table below.
 - One function checks a file's owner and mode. It is called where a Chan is opened, created or removed, and not in each device, so that a new device can't forget it. Each device says who owns a file, and has no default for it.
 
 | Files | Owner | Mode |
@@ -378,7 +379,7 @@ Their files are `none`'s, and the home is `/usr/none`. Once `none` is nobody, th
 | T5 | The mount device sends the user | T1, T4 |
 | T6 | `lib/fileserver`: the checks, by the cases of `permissions.md` | |
 | T7 | `diskfs`: `/adm/users`, `-a`, files from one user to another; the owner no longer changed by a wstat | T6 |
-| T8 | `ramfs`, `wsys`, `acme` | T5, T6 |
+| T8 | `ramfs`, `wsys`, `acme`. A window's `consctl` takes any pid, and `wsys` sends its `interrupt` and `hangup` there as the host's owner: it must take only processes of the user who writes. How many segments one user's windows may take | T5, T6 |
 | T9 | `login`, `none`, `passwd`, `newuser`, `/lib/namespace`; `chgrp` | T5, T7 |
 | T10 | `init`: the host's owner, `/adm`, `/srv/disk`, the end of a login; the card's files; the board's card | T9 |
 | T11 | Pages, a review of the whole as an attacker, the board | all |

@@ -77,7 +77,7 @@
 use port::Result;
 use port::arch::{splhi, splx};
 use port::fdt::{DeviceTree, Node};
-use port::mcslock::IrqLock;
+use port::lock::IrqLock;
 use port::mem::{PhysAddr, PhysRange, VirtRange};
 use port::pci::{Msix, MsixEntry};
 #[cfg(not(test))]

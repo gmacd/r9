@@ -10,9 +10,9 @@ use crate::stack::Place;
 use crate::usercopy;
 use crate::{fatal, gic};
 use port::arch::Owned;
-use port::mach::MAX_CPUS;
 #[cfg(not(test))]
-use port::mcslock::IrqLock;
+use port::lock::IrqLock;
+use port::mach::MAX_CPUS;
 
 /// A stack for the panic of a CPU whose kernel stack has overflowed.
 ///
@@ -408,11 +408,48 @@ const PERMISSION_FAULT_LEVEL3: u32 = 0xf;
 /// and writes has it unless the read alone would have faulted.
 const ABORT_WRITE: u32 = 1 << 6;
 
-/// Whether `esr` is of a write by a program to a page it may only read (Arm ARM DDI 0487, the
-/// ISS encoding for an exception from a Data Abort).
-fn is_write_to_read_only(esr: &EsrEl1) -> bool {
-    esr.exception_class_enum() == Ok(ExceptionClass::DataAbortLowerEl)
-        && esr.iss() & (ABORT_STATUS | ABORT_WRITE) == PERMISSION_FAULT_LEVEL3 | ABORT_WRITE
+/// The fault status codes of a translation fault, at any level.
+const TRANSLATION_FAULTS: core::ops::RangeInclusive<u32> = 0x4..=0x7;
+
+/// An access by a program that may be right when it is made again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Access {
+    /// A write, to a page that it may only read or where none is.
+    Write,
+    /// A read, or the fetch of an instruction, where no page is.
+    Read,
+}
+
+/// The access that `esr` is of, or `None` for any other exception (Arm ARM DDI 0487, the ISS
+/// encodings for an exception from a Data Abort and from an Instruction Abort).
+fn access(esr: &EsrEl1) -> Option<Access> {
+    let status = esr.iss() & ABORT_STATUS;
+    let is_missing = TRANSLATION_FAULTS.contains(&status);
+    match esr.exception_class_enum() {
+        Ok(ExceptionClass::DataAbortLowerEl) if esr.iss() & ABORT_WRITE != 0 => {
+            (is_missing || status == PERMISSION_FAULT_LEVEL3).then_some(Access::Write)
+        }
+        Ok(ExceptionClass::DataAbortLowerEl | ExceptionClass::InstructionAbortLowerEl) => {
+            is_missing.then_some(Access::Read)
+        }
+        _ => None,
+    }
+}
+
+/// Whether the program can make again the access that `frame` is of.  A neighbour in the same space
+/// may have it that a page isn't there for a moment, so this looks again, for a write with
+/// `own_page` and for a read with `is_user_page`.
+fn look_again(
+    frame: &TrapFrame,
+    own_page: impl FnOnce(usize) -> Owned,
+    is_user_page: impl FnOnce(usize) -> bool,
+) -> Owned {
+    let addr = frame.far_el1 as usize;
+    match access(&frame.esr_el1) {
+        Some(Access::Write) => own_page(addr),
+        Some(Access::Read) if is_user_page(addr) => Owned::Yes,
+        _ => Owned::NotWritable,
+    }
 }
 
 /// Have a copy of user memory that took the exception in `frame` return, with the address of the fault
@@ -532,9 +569,9 @@ fn end_after_fault(frame: &TrapFrame, owned: Owned) -> Option<port::proc::DeathR
 /// GIC handler, an `svc` from EL0 goes to the syscall dispatch with the
 /// number and arguments from the frame and the frame itself as its handle —
 /// the handle a call that makes a child of the running process builds the
-/// child's saved state from — and the result written back to x0, a write
-/// from EL0 to a page that is to be copied first is made again once
-/// [`port::proc::own_page`] has done that, with interrupts masked unless memory is short, a `brk`
+/// child's saved state from — and the result written back to x0, an access
+/// from EL0 is made again when it can be, as [`look_again`] says, which copies the page first if it
+/// has to, with interrupts masked unless memory is short, a `brk`
 /// that a debugger waits for stops the process, as does the end of a step, and any other
 /// synchronous exception from EL0 ends the process with a short reason.  An IRQ from EL0 that finds
 /// the process killed ends it after the preemption check, so a process killed while it was switched
@@ -574,8 +611,8 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
     if from_el0 && vector % 4 == 0 {
         if frame.esr_el1.exception_class_enum() == Err(EC_SVC) {
             let args = [frame.x0, frame.x1, frame.x2, frame.x3, frame.x4, frame.x5];
-            let call = port::proc::Call::new(frame.x8, args, frame.elr_el1);
-            let number = frame.x8;
+            let (number, pc) = (frame.x8, frame.elr_el1);
+            let call = || port::proc::Call::new(number, args, pc);
             let result = port::proc::call(call, || {
                 spllo();
                 let result = port::syscall::dispatch(number, args, &raw mut *frame as usize);
@@ -591,11 +628,7 @@ fn trap(frame: &mut TrapFrame, vector: u64) {
             port::proc::note::before_user(Some(&raw mut *frame as usize));
             return;
         }
-        let owned = if is_write_to_read_only(&frame.esr_el1) {
-            port::proc::own_page(frame.far_el1 as usize)
-        } else {
-            Owned::NotWritable
-        };
+        let owned = look_again(frame, port::proc::own_page, port::arch::is_user_page);
         if let Some(reason) = end_after_fault(frame, owned)
             && !is_stop(&frame.esr_el1)
         {
@@ -1238,17 +1271,58 @@ mod tests {
     use super::*;
     use port::arch::{UserContext, note_enter, note_leave, user_sp};
 
-    /// Only a write from EL0 that a level 3 permission stops is one to a page that may be
-    /// copied: not a read, a fetch, another fault or an abort in the kernel.
+    /// A program's access where no page is may be made again, and a write that a level 3 permission
+    /// stops: not a read or a fetch that a permission stops, another fault or an abort in the kernel.
     #[test]
-    fn only_a_write_stopped_by_a_permission_is_retried() {
-        let is_it = |class: u64, iss: u64| is_write_to_read_only(&EsrEl1(class << 26 | iss));
-        assert!(is_it(0x24, 0x4f));
-        assert!(is_it(0x24, 1 << 24 | 0x4f));
-        for (class, iss) in [(0x24, 0x0f), (0x24, 0x47), (0x24, 0x4b), (0x24, 0x4e)] {
-            assert!(!is_it(class, iss), "{class:#x} {iss:#x}");
+    fn only_what_a_neighbour_or_a_copy_can_cause_is_retried() {
+        let access = |class: u64, iss: u64| access(&EsrEl1(class << 26 | iss));
+        for status in 0x4..=0x7 {
+            assert_eq!(access(0x24, 1 << 6 | status), Some(Access::Write));
+            assert_eq!(access(0x24, status), Some(Access::Read));
+            assert_eq!(access(0x20, status), Some(Access::Read));
+            for class in [0x25, 0x21, 0x15, 0x3c] {
+                assert_eq!(access(class, 1 << 6 | status), None, "{class:#x}");
+            }
         }
-        assert!(!is_it(0x25, 0x4f) && !is_it(0x20, 0x4f) && !is_it(0x15, 0x4f));
+        assert_eq!(access(0x24, 1 << 24 | 0x4f), Some(Access::Write));
+        for (class, iss) in [(0x24, 0x0f), (0x24, 0x4b), (0x24, 0x4e), (0x24, 0x61), (0x24, 0x03)] {
+            assert_eq!(access(class, iss), None, "{class:#x} {iss:#x}");
+        }
+        for class in [0x25, 0x20, 0x15] {
+            assert_eq!(access(class, 0x4f), None, "{class:#x}");
+        }
+    }
+
+    /// A read or a fetch is made again when there is a page by now, a write when the process has it
+    /// for its own, and nothing else is looked at.
+    #[test]
+    fn a_fault_looks_at_the_page_again() {
+        // SAFETY: a frame is words, and any value is one of them.
+        let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
+        frame.far_el1 = 0x5008;
+        let mut look = |esr, owned, is_there| {
+            frame.esr_el1 = EsrEl1(esr);
+            let looked = core::cell::Cell::new("");
+            let own_page = |addr| {
+                assert_eq!(addr, 0x5008);
+                looked.set("write");
+                owned
+            };
+            let is_user_page = |addr| {
+                assert_eq!(addr, 0x5008);
+                looked.set("read");
+                is_there
+            };
+            (look_again(&frame, own_page, is_user_page), looked.get())
+        };
+        for esr in [0x24 << 26 | 0x7, 0x20 << 26 | 0x7] {
+            assert_eq!(look(esr, Owned::NoMemory, true), (Owned::Yes, "read"));
+            assert_eq!(look(esr, Owned::Yes, false), (Owned::NotWritable, "read"));
+        }
+        for owned in [Owned::Yes, Owned::NotWritable, Owned::NoMemory] {
+            assert_eq!(look(0x24 << 26 | 0x47, owned, false), (owned, "write"));
+        }
+        assert_eq!(look(0x20 << 26 | 0xf, Owned::Yes, true), (Owned::NotWritable, ""));
     }
 
     /// A process goes on after a fault only when it has the page, and otherwise ends with a

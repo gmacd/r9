@@ -537,8 +537,8 @@ fn a_kernel_file_says_its_device_and_what_can_be_done() {
         ("/tmp", b'r', dir(0o555)),
         ("/dev", b'c', dir(0o555)),
         ("/dev/cons", b'c', 0o666),
-        ("/env", b'e', dir(0o777)),
-        ("/env/v", b'e', 0o666),
+        ("/env", b'e', dir(0o700)),
+        ("/env/v", b'e', 0o600),
         ("/fd", b'd', dir(0o555)),
         ("/fd/0", b'd', 0o400),
         ("/fd/1", b'd', 0o200),
@@ -548,10 +548,10 @@ fn a_kernel_file_says_its_device_and_what_can_be_done() {
         ("/proc", b'p', dir(0o555)),
         (&own(""), b'p', dir(0o555)),
         (&own("status"), b'p', 0o444),
-        (&own("note"), b'p', 0o222),
-        ("#w/wdctl", b'w', 0o666),
+        (&own("note"), b'p', 0o220),
+        ("#w/wdctl", b'w', 0o644),
         ("#$/pci", b'$', dir(0o555)),
-        ("#f/fb", b'f', 0),
+        ("#f/fb", b'f', 0o600),
     ] {
         let n = path_call(&mut page, STATH, path.as_bytes(), [at, 512]);
         let stat = ninep::Stat::decode(&page[512..512 + n as usize]).expect("a record");
@@ -575,8 +575,8 @@ fn a_kernel_file_says_its_device_and_what_can_be_done() {
         let n = path_call(page, STATH, b"/srv/kernel-file", [at, 512]);
         ninep::Stat::decode(&page[512..512 + n as usize]).expect("a record").mode
     };
-    let post = path_call(&mut page, CREATE, b"/srv/kernel-file", [OWRITE | ORCLOSE, 0]);
-    assert_eq!(posted(&mut page), 0);
+    let post = path_call(&mut page, CREATE, b"/srv/kernel-file", [OWRITE | ORCLOSE, 0o664]);
+    assert_eq!(posted(&mut page), 0o664);
     assert_eq!(write_call(&mut page, post, b"0"), 1);
     assert_eq!(posted(&mut page), 0o444);
     assert_eq!(dispatch(CLOSE, [post, 0, 0, 0, 0, 0], 0), 0);

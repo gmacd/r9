@@ -3,7 +3,7 @@
 use core::fmt::{self, Display, Formatter, Write as _};
 
 use super::ERR;
-use crate::proc::{Pid, Traced, read_memory};
+use crate::proc::{Pid, Traced, read_memory, space_of};
 
 /// The most bytes that are shown of a path, and of what is read or written.
 const PATH_MAX: usize = 96;
@@ -137,9 +137,10 @@ fn show<const MAX: usize>(
 ) -> Result<bool, fmt::Error> {
     let mut bytes = [0; MAX];
     let most = usize::try_from(len).unwrap_or(MAX).min(MAX);
+    let mut read = || read_memory(pid, space_of(pid)?, at as usize, &mut bytes[..most]);
     let read = match most {
         0 => 0,
-        _ => match read_memory(pid, at as usize, &mut bytes[..most]) {
+        _ => match read() {
             Ok(read) => read,
             Err(_) => return Ok(false),
         },

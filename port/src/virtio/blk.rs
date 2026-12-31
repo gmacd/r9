@@ -44,7 +44,7 @@
 use super::queue::{self, Buffer, QUEUE_LEN, Queue, SIZE_MAX, Shared};
 use super::{CONFIG, CONFIG_CHANGE, DEVICE_NEEDS_RESET, DRIVER_OK, Registers, STATUS};
 use crate::devsd::{Disk, ERR_IO, Geometry, PIECE};
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 use crate::mem::PAGE_SIZE_4K;
 use crate::println;
 use crate::qlock::QLock;

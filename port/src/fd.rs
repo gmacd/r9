@@ -13,7 +13,7 @@ use alloc::sync::Arc;
 
 use crate::chan::Chan;
 use crate::dev::{ERR_BADFD, ERR_NOMEM};
-use crate::mcslock::IrqLock;
+use crate::lock::IrqLock;
 
 /// The number of descriptors in a group.
 pub const NFD: usize = 64;

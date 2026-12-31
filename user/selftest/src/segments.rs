@@ -36,7 +36,7 @@ fn expect(is_right: bool, what: &str) {
 /// removes it.
 pub(super) fn make(name: &str, size: usize) -> u64 {
     let dir = format!("#g/{name}");
-    let made = libr9::create(&dir, libr9::OREAD | libr9::ORCLOSE, libr9::DMDIR);
+    let made = libr9::create(&dir, libr9::OREAD | libr9::ORCLOSE, libr9::DMDIR | 0o700);
     let ctl = libr9::open(&format!("{dir}/ctl"), libr9::OWRITE);
     let (Some(made), Some(ctl)) = (made, ctl) else {
         libr9::exits("selftest: no segment was made")

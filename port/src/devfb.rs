@@ -29,7 +29,7 @@
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Text};
+use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Owner, Text};
 use crate::mem::{PAGE_SIZE_4K, PhysRange, VirtRange};
 use crate::qlock::QLock;
 use crate::screen::{self, Geometry, Screen, Second};
@@ -150,15 +150,6 @@ fn file_len(screen: Option<&Screen>, qid: Qid) -> u64 {
     match screen {
         Some(screen) if qid.path == FB_PATH => screen.pixels.size() as u64,
         _ => 0,
-    }
-}
-
-/// What can be done with the file `qid` names: nothing with `fb` when there is no screen.
-fn perm_on(screen: Option<&Screen>, qid: Qid) -> u32 {
-    match qid.path {
-        ROOT_PATH => 0o555,
-        FB_PATH if screen.is_none() => 0,
-        _ => 0o666,
     }
 }
 
@@ -319,8 +310,12 @@ impl Dev for Framebuffer {
         dev::record_with_len(dev::FB, qid, name, file_len(screen::get(), qid)).encode(buf)
     }
 
-    fn perm(&self, qid: Qid) -> u32 {
-        perm_on(screen::get(), qid)
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(if qid.is_dir() { 0o555 } else { 0o600 })
     }
 
     fn length(&self, chan: &Chan) -> crate::Result<u64> {
@@ -473,8 +468,6 @@ mod tests {
         assert_eq!(device.write_on(None, &chan(FBCTL_PATH), 0, b"double"), Err(ERR_NOSCREEN));
         assert_eq!(device.write_on(None, &chan(FB_PATH), 0, &[1]), Err(ERR_NOSCREEN));
         assert_eq!(file_len(None, CHILDREN[0].0), 0);
-        assert_eq!(CHILDREN.map(|(qid, _)| perm_on(None, qid)), [0, 0o666]);
-        assert_eq!(CHILDREN.map(|(qid, _)| perm_on(Some(&screen(None)), qid)), [0o666; 2]);
     }
 
     /// A device and its open files, on a screen.

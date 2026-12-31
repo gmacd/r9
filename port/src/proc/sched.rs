@@ -1,7 +1,7 @@
 use super::exit::{close_files, die};
 use super::*;
 use crate::arch::{
-    AddrSpace, ArchContext, IntrStatus, KStackHandle, aspace_free, aspace_kernel, aspace_switch,
+    AddrSpace, ArchContext, IntrStatus, KStackHandle, aspace_kernel, aspace_switch,
     fork_state_free, kstack_release,
 };
 use crate::mach::{MAX_CPUS, mach_of};
@@ -295,7 +295,7 @@ pub fn sched() {
     let ctx = TABLE.with(|table| {
         let idx = table.slot_of(pid).expect("sched: unknown process");
         let proc = &mut table.procs[idx];
-        if proc.aspace.is_some() {
+        if proc.space.is_some() {
             crate::arch::fp_save(&mut proc.fp);
         }
         mach().clock.settle(&mut proc.times);
@@ -423,7 +423,7 @@ pub(super) fn pick_next() -> Option<Picked> {
         proc.state = State::Running;
         proc.cpu = Some(mach.cpu);
         proc.is_spent &= !goes_ahead;
-        if proc.aspace.is_some() {
+        if proc.space.is_some() {
             crate::arch::fp_load(&proc.fp);
             mach.user_picks.fetch_add(1, Ordering::Relaxed);
         }
@@ -432,7 +432,7 @@ pub(super) fn pick_next() -> Option<Picked> {
         mach.slice_ticks.store(0, Ordering::Relaxed);
         mach.picked_at.store(now, Ordering::Relaxed);
         mach.clock.start();
-        Some(Picked { pid, idx, aspace: proc.aspace })
+        Some(Picked { pid, idx, aspace: proc.space.as_ref().map(|space| space.aspace()) })
     })
 }
 
@@ -444,8 +444,7 @@ pub(super) fn pick_next() -> Option<Picked> {
 pub(super) struct Ending {
     pid: Pid,
     stack: Option<KStackHandle>,
-    aspace: Option<AddrSpace>,
-    text: Option<text::Hold>,
+    space: Option<Arc<Space>>,
     user_state: Option<usize>,
 }
 
@@ -455,21 +454,17 @@ pub(super) fn take_remains(proc: &mut Proc) -> Ending {
     Ending {
         pid: proc.pid,
         stack: proc.stack.take(),
-        aspace: proc.aspace.take(),
-        text: proc.text.take(),
+        space: proc.space.take(),
         user_state: proc.user_state.take(),
     }
 }
 
 impl Ending {
-    /// Give all back, and then [`announce`] the end of the process.  No user space is loaded
-    /// after this.
+    /// Give all back, and then [`announce`] the end of the process.  The space is
+    /// [freed](space::release) when nobody else has it, and then no user space is loaded.
     pub(super) fn finish(self) {
-        if let Some(aspace) = self.aspace {
-            if let Some(text) = self.text {
-                text.unmap(aspace);
-            }
-            aspace_free(aspace);
+        if let Some(space) = self.space {
+            space::release(space);
         }
         if let Some(stack) = self.stack {
             kstack_release(stack);

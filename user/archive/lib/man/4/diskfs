@@ -42,6 +42,11 @@ Make an empty file system of the size of the file, if it has none.
 Make one also if it has.
 All files are lost.
 .PP
+The blocks that were used last are kept in memory, up to 1 MB of them, or fewer when there is
+less room.
+Nothing else may write to the file while it is served.
+A partition refuses a second program that would.
+.PP
 Every change is on the disk before it is answered, so the machine can stop at any time, and
 .B -r
 sets right what was half done.

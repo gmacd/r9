@@ -21,8 +21,8 @@
 use alloc::sync::Arc;
 
 use crate::chan::{Chan, ERR_INUSE, Node, QTDIR, Qid};
-use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Text};
-use crate::mcslock::IrqLock;
+use crate::dev::{self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Owner, Text};
+use crate::lock::IrqLock;
 use crate::qlock::QLock;
 use crate::sleep::Rendez;
 use crate::syscall::{ORDWR, OREAD, OTRUNC, OWRITE};
@@ -304,13 +304,17 @@ impl Dev for Audio {
         found.map(|(qid, _)| (*qid).into()).ok_or(ERR_NOENT)
     }
 
-    fn perm(&self, qid: Qid) -> u32 {
-        match qid.path {
-            AUDIO_PATH => 0o222,
-            VOLUME_PATH => 0o666,
+    fn owner(&self, _qid: Qid) -> Owner {
+        Owner::Host
+    }
+
+    fn perm(&self, qid: Qid) -> crate::Result<u32> {
+        Ok(match qid.path {
+            AUDIO_PATH => 0o220,
+            VOLUME_PATH => 0o660,
             STAT_PATH => 0o444,
             _ => 0o555,
-        }
+        })
     }
 
     fn stat(&self, chan: &Chan, buf: &mut [u8]) -> crate::Result<usize> {

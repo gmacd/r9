@@ -90,7 +90,7 @@ fn seeded(seed: u8) -> Vec<u8> {
 /// don't have one.
 fn seed_of(loaded: &Loaded, part: usize) -> Option<u8> {
     let (_, vaddr, len, _) = PARTS[part];
-    let bytes = testspace::bytes(test_aspace_number(loaded.aspace), vaddr, len);
+    let bytes = testspace::bytes(test_aspace_number(loaded.space.aspace()), vaddr, len);
     let want = part_bytes(part, len);
     let seed = bytes[0].wrapping_sub(want[0]);
     let has_seed = |(byte, want): (&u8, &u8)| *byte == want.wrapping_add(seed);
@@ -104,7 +104,7 @@ fn seeds(loaded: &Loaded) -> [Option<u8>; 3] {
 
 /// The pages that hold the text of `loaded`.
 fn text_of(loaded: &Loaded) -> Vec<u64> {
-    let pages = testspace::pages(test_aspace_number(loaded.aspace));
+    let pages = testspace::pages(test_aspace_number(loaded.space.aspace()));
     let text = pages.range(UZERO..UZERO + TEXT_PAGES * PAGE);
     let pages: Vec<u64> = text.map(|(_, page)| page.shared.expect("text is shared")).collect();
     assert_eq!(pages.len(), TEXT_PAGES);
@@ -214,7 +214,7 @@ fn all_that_executes_is_shared_and_nothing_else() {
         let loads = [(); 2].map(|_| file.load().expect("it loads"));
         for loaded in &loads {
             super::load::check_parts(loaded, &TWO);
-            for page in testspace::pages(test_aspace_number(loaded.aspace)).values() {
+            for page in testspace::pages(test_aspace_number(loaded.space.aspace())).values() {
                 assert_eq!(page.shared.is_some(), page.perms.exec);
                 assert_ne!(page.perms.write, page.perms.exec);
             }
@@ -383,7 +383,7 @@ fn a_load_that_fails_lets_go_of_the_text() {
             }
             assert!(!with_free_pages(needed, fails));
             let allocations = (0..).take_while(|&n| without_allocation(n, fails)).count();
-            assert_eq!(allocations, if is_running { 1 } else { 4 });
+            assert_eq!(allocations, if is_running { 2 } else { 5 });
             running.into_iter().for_each(Loaded::discard);
         }
     });

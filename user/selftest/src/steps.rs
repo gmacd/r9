@@ -124,10 +124,12 @@ fn check_a_program() {
     let parts = ["\nbroken ", "\n    main+", " user/chello/c/chello.c:"];
     expect(has(&ran, &parts), "db didn't show a crash");
 
-    let ran = db(&["/boot/bin/rc", "-c", "exec /boot/bin/chello abort"], "cont\nstack\nkill\n");
-    let is_told =
-        has(&ran, &["_start+0x0\nit may run another program now", "\nbroken ", "\n    0x"]);
-    let has_names = ran.output.matches('+').count() > 1 || ran.output.contains(".rs:");
+    let args = ["/boot/bin/rc", "-c", "exec /boot/bin/chello abort"];
+    let ran = db(&args, "break main\ncont\ncont\nmem 10000 1\nstack\nkill\n");
+    let parts = ["\nbreakpoint: main+0x0\n", "\nit may run another program now", "\nbroken "];
+    let is_told = has(&ran, &parts) && has(&ran, &["\n10000: ", "\n    0x"]);
+    let next = ran.output.split_once("it may run").map_or("", |(_, next)| next);
+    let has_names = next.contains('+') || next.contains(".rs:");
     expect(is_told && !has_names, "db had the names of the program before an exec");
 }
 

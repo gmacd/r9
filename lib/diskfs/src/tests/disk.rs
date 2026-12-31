@@ -1,5 +1,6 @@
 //! A disk in memory, which keeps only the blocks that are not zeros.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use super::*;
@@ -19,6 +20,9 @@ pub(super) struct Disk {
     pub(super) writes_left: usize,
     /// How many reads there may be: one more fails the test.
     pub(super) reads_left: u64,
+    /// The blocks that can't be read, but for a part that is wrong, and whether a flush fails.
+    pub(super) failing: BTreeSet<u32>,
+    pub(super) is_flush_failing: bool,
 }
 
 impl Disk {
@@ -29,6 +33,8 @@ impl Disk {
             log: None,
             writes_left: usize::MAX,
             reads_left: u64::MAX,
+            failing: BTreeSet::new(),
+            is_flush_failing: false,
         }
     }
 
@@ -65,6 +71,10 @@ impl Device for Disk {
     fn read(&mut self, block: u32, data: &mut Block) -> Result<(), &'static str> {
         assert!(block < self.count, "read of block {block} of {}", self.count);
         self.reads_left = self.reads_left.checked_sub(1).expect("not so many reads");
+        if self.failing.contains(&block) {
+            data[..SECTOR].fill(0xee);
+            return Err(ERR_DISK);
+        }
         match self.blocks.get(&block) {
             Some(from) => data.copy_from_slice(&from[..]),
             None => data.fill(0),
@@ -84,6 +94,6 @@ impl Device for Disk {
     }
 
     fn flush(&mut self) -> Result<(), &'static str> {
-        Ok(())
+        if self.is_flush_failing { Err(ERR_DISK) } else { Ok(()) }
     }
 }

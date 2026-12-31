@@ -251,7 +251,7 @@ fn post_in(table: &mut Table, idx: usize, note: &Note) -> crate::Result<()> {
     if !proc.is_live() || proc.is_dying() {
         return Err(ERR_GONE);
     }
-    if proc.aspace.is_none() {
+    if proc.space.is_none() {
         return Err(ERR_PERM);
     }
     proc.notes.as_mut().ok_or(ERR_GONE)?.push(note)?;
@@ -289,16 +289,16 @@ pub fn post_own(note: &Note) {
 }
 
 /// Send `note` to every process in the note group of the process `pid` but the
-/// running one.  One whose queue is full does not keep the others from it, and is
-/// what the error says then.
+/// running one, and but those that this one may not send a note to.  One whose queue is full does
+/// not keep the others from it, and is what the error says then.
 pub fn post_group(pid: Pid, note: &Note) -> crate::Result<()> {
-    let me = up();
     with_table(|table| {
+        let sender = up().and_then(|me| table.slot_of(me));
         let group = table.procs[live_slot(table, pid)?].note_group;
         if group == 0 {
             return Err(ERR_PERM);
         }
-        post_to_all(table, group, me, note)
+        post_to_all(table, group, sender, note)
     })
 }
 
@@ -314,11 +314,12 @@ pub fn post_to_group(group: usize, note: &Note) {
     }
 }
 
-/// Send `note` to every process in the note group `group` but `sender`.
+/// Send `note` to every process in the note group `group`, or with the slot of a `sender` to those
+/// others that it may send one to.
 fn post_to_all(
     table: &mut Table,
     group: usize,
-    sender: Option<Pid>,
+    sender: Option<usize>,
     note: &Note,
 ) -> crate::Result<()> {
     let mut result = Ok(());
@@ -326,7 +327,7 @@ fn post_to_all(
         let proc = &table.procs[idx];
         if proc.is_live()
             && proc.note_group == group
-            && Some(proc.pid) != sender
+            && sender.is_none_or(|sender| sender != idx && user::may_control(table, sender, idx))
             && post_in(table, idx, note) == Err(ERR_FULL)
         {
             result = Err(ERR_FULL);

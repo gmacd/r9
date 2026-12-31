@@ -376,7 +376,7 @@ fn a_member_that_opens_without_memory_fails_the_union() {
 fn an_open_of_an_open_file_shares_its_state() {
     let shared = in_a_process(|page| {
         let fd = path_call(page, OPEN, b"#t/d1", [OREAD, 0]);
-        let post = path_call(page, CREATE, b"/srv/states", [OWRITE, 0]);
+        let post = path_call(page, CREATE, b"/srv/states", [OWRITE, 0o600]);
         assert_eq!((fd, post), (0, 1));
         assert_eq!(write_call(page, post, b"0"), 1);
         let made = calls();

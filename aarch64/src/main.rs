@@ -28,6 +28,7 @@ mod kmem;
 mod kstack;
 mod mailbox;
 mod mip;
+mod neighbours;
 mod pagealloc;
 mod param;
 mod pcie;
@@ -249,6 +250,7 @@ fn boot_process(dtb_va: usize) {
     addrspace_selftest();
     aspace::selftest();
     aspace::text_selftest();
+    neighbours::selftest();
     user_selftest();
     call_selftest();
     memory_selftest();
@@ -399,8 +401,8 @@ struct Selftest {
 /// times, so the result is six bytes.
 const SELFTEST_LEN: usize = 6;
 
-static SELFTEST: port::mcslock::IrqLock<Selftest> =
-    port::mcslock::IrqLock::new("selftest", Selftest { buf: [0; SELFTEST_LEN], len: 0 });
+static SELFTEST: port::lock::IrqLock<Selftest> =
+    port::lock::IrqLock::new("selftest", Selftest { buf: [0; SELFTEST_LEN], len: 0 });
 
 /// The scheduler self-test: two letter processes each append their letter
 /// three times, yielding between, then exit; the caller waits until
@@ -786,11 +788,10 @@ fn user_selftest_proc(
         assert!(segments.push(seg).is_ok(), "user: self-test failed: the data segment of {name}");
     }
     assert!(segments.push(stack).is_ok(), "user: self-test failed: the stack segment of {name}");
+    let space = port::proc::Space::new(aspace, segments, Some(hold));
     let loaded = port::proc::Loaded {
-        aspace,
-        text: Some(hold),
+        space: space.expect("user: self-test failed: no memory for a space"),
         file: None,
-        segments,
         entry: text.base,
         sp: stack.top,
         argc: 0,
@@ -1182,7 +1183,7 @@ const LOCK_TURNS: usize = 20;
 
 /// The lock that they take, how many are ready to, and what they waited: how often it was less than
 /// each power of two in nanoseconds, but not less than the one before, and the longest.
-static LOCK: port::mcslock::IrqLock<usize> = port::mcslock::IrqLock::new("speed", 0);
+static LOCK: port::lock::IrqLock<usize> = port::lock::IrqLock::new("speed", 0);
 static LOCK_READY: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static LOCK_WAITS: [core::sync::atomic::AtomicUsize; 40] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; 40];

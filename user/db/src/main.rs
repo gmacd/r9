@@ -37,6 +37,9 @@ const GONE: &str = "process does not exist";
 /// The error for an address that no segment has.
 const NO_MEMORY: &str = "bad address";
 
+/// The error for memory that the process had before an exec.
+const REPLACED: &str = "process runs another program now";
+
 /// Whether a note came since the last command, and whether one said that the window is gone.
 static IS_INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static IS_HUNG_UP: AtomicBool = AtomicBool::new(false);
@@ -323,10 +326,25 @@ impl Files {
             pid,
             header: None,
             registers: open("regs", libr9::OREAD)?,
-            memory: open("mem", libr9::ORDWR)?,
+            memory: open_memory(pid)?,
             control: open("ctl", libr9::ORDWR)?,
         })
     }
+
+    /// Read from the memory, or from that of the program that the process runs by now, when it is
+    /// another.  Writes go there too after that, and not before anybody has looked at it.
+    fn read_memory(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        let read = read_at(&self.memory, at, buf);
+        if read.as_ref().is_err_and(|err| *err == REPLACED) {
+            self.memory = open_memory(self.pid)?;
+            return read_at(&self.memory, at, buf);
+        }
+        read
+    }
+}
+
+fn open_memory(pid: u64) -> Result<File, Error> {
+    File::open(&format!("/proc/{pid}/mem"), libr9::ORDWR)
 }
 
 impl Process for Files {
@@ -342,8 +360,7 @@ impl Process for Files {
     }
 
     fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        read_at(&self.memory, at, buf)
-            .or_else(|err| if err == NO_MEMORY { Ok(0) } else { Err(err) })
+        self.read_memory(at, buf).or_else(|err| if err == NO_MEMORY { Ok(0) } else { Err(err) })
     }
 
     fn write(&mut self, at: u64, bytes: &[u8]) -> Result<(), Error> {

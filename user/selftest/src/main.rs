@@ -64,6 +64,7 @@ mod texts;
 mod times;
 mod traces;
 mod usb;
+mod users;
 mod vectors;
 mod windows;
 
@@ -153,7 +154,7 @@ const PATH_BUF_LEN: usize = 256;
 /// The files `/dev` holds, the console's, the watchdog's, PCI's, the screen's, the
 /// mouse's and keyboard's, those of sound and the disks', in the order its read lists them.
 /// [`dev_files`] gives those of this machine.
-const DEV_FILES: [&str; 21] = [
+const DEV_FILES: [&str; 23] = [
     "cons",
     "null",
     "zero",
@@ -161,6 +162,8 @@ const DEV_FILES: [&str; 21] = [
     "pid",
     "ppid",
     "time",
+    "user",
+    "hostowner",
     "wdctl",
     "pci",
     "fb",
@@ -406,6 +409,7 @@ fn check_all() {
     crashes::check();
     stacks::check();
     forks::check();
+    users::check();
     texts::check();
     inspect::check();
     stops::check();
@@ -2287,7 +2291,7 @@ fn check_fd() {
     check_lists("/fd", &FD_FILES);
     let mut path = [0u8; PATH_BUF_LEN];
     if libr9::open(fd_path(null, "", &mut path), libr9::OREAD).is_some()
-        || !last_error_is("file not open for that")
+        || !last_error_is("permission denied")
     {
         libr9::exits("selftest: /fd opened a file for more than it was open for");
     }
@@ -2599,11 +2603,11 @@ fn read_proc<'a>(pid: u64, file: &str, buf: &'a mut [u8; PROC_BUF_LEN]) -> Optio
 /// say it is `pid`.
 fn process(pid: u64, buf: &mut [u8; PROC_BUF_LEN]) -> Option<(&str, &str, u64)> {
     let line = read_proc(pid, "/status", buf)?.strip_suffix('\n')?;
-    let mut pids = line.get(40..)?.split_whitespace().map(|field| field.parse().ok());
+    let mut pids = line.get(68..)?.split_whitespace().map(|field| field.parse().ok());
     if pids.next()? != Some(pid) {
         return None;
     }
-    Some((line.get(..27)?.trim_end(), line.get(28..39)?.trim_end(), pids.next()??))
+    Some((line.get(..27)?.trim_end(), line.get(56..67)?.trim_end(), pids.next()??))
 }
 
 /// Write `message` to the `ctl` of the process `pid`, and return whether it was
@@ -2651,8 +2655,11 @@ fn check_ps_and_kill(own: u64) {
 fn check_ps_lists(own: u64) {
     let ps = harness::capture("/boot/bin/ps", &[], b"");
     harness::expect(ps.errors.is_empty() && ps.status.is_empty(), "ps failed");
+    let owner = libr9::process(own).ok().flatten().map(|own| own.owner).unwrap_or_default();
+    let owner = alloc::format!("{owner:<10} ");
     let (mut last, mut saw_init, mut saw_ps) = (0, false, false);
     for line in ps.output.lines() {
+        let line = line.strip_prefix(&*owner).unwrap_or("");
         let pid = line.get(..8).and_then(|pid| pid.trim_start().parse().ok());
         let (Some(pid), Some(state), Some(name)) = (pid, line.get(24..36), line.get(36..)) else {
             libr9::exits("selftest: ps printed a wrong line")
