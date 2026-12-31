@@ -51,10 +51,10 @@ pub const ERR_FIXED: &str = "qid and atime cannot change";
 pub const ERR_APPEND: &str = "file is only for appending";
 
 /// The version of a reply to a version the server does not know.
-const UNKNOWN: &str = "unknown";
+pub(crate) const UNKNOWN: &str = "unknown";
 
 /// The size, type and tag of a message.
-const HEADER: usize = 7;
+pub(crate) const HEADER: usize = 7;
 
 /// The latest time a file can have: the next stands for no change in a wstat.
 const TIME_MAX: u32 = u32::MAX - 1;

@@ -202,28 +202,37 @@ impl Dev for Srv {
 
     /// Make a file that holds nothing, open to write.  [`DMMOUNT`](ninep::DMMOUNT) in the permissions
     /// has it be for mounts only, and a directory is refused.  The Chan comes first,
-    /// since the file, once made, is there for others to use.
+    /// since the file, once made, is there for others to use.  It takes a new number if another was
+    /// made meanwhile, so the numbers of the files that there are say which is older.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
         let (mode, is_exclusive) = (mode & !OEXCL, mode & OEXCL != 0);
         if mode & !(OTRUNC | ORCLOSE) != OWRITE || perm & ninep::DMDIR != 0 {
             return Err(ERR_BADARG);
         }
-        let path = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
         let is_for_mounts = perm & ninep::DMMOUNT != 0;
-        let post = Post {
-            path,
-            name: Name::new(name)?,
-            is_for_mounts,
-            owner: Owner::of_new(),
-            perm: perm & 0o666,
-            chan: None,
-        };
-        let chan = dir.child(Node::from(post.qid()), name)?;
         let places = crate::proc::places(NSRV, KEPT);
-        let replaced =
-            POSTS.with(|posts| dev::put_made(posts, places, post, ERR_FULL, is_exclusive))?;
-        drop(replaced);
-        Ok(chan)
+        loop {
+            let path = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
+            let post = Post {
+                path,
+                name: Name::new(name)?,
+                is_for_mounts,
+                owner: Owner::of_new(),
+                perm: perm & 0o666,
+                chan: None,
+            };
+            let chan = dir.child(Node::from(post.qid()), name)?;
+            let replaced = POSTS.with(|posts| {
+                if posts.iter().flatten().any(|other| other.path > path) {
+                    return Ok(None);
+                }
+                dev::put_made(posts, places, post, ERR_FULL, is_exclusive).map(Some)
+            })?;
+            if let Some(replaced) = replaced {
+                drop(replaced);
+                return Ok(chan);
+            }
+        }
     }
 
     fn close(&self, chan: &Chan) -> crate::Result<()> {
@@ -447,6 +456,30 @@ mod tests {
         assert_eq!(open("x", OREAD).err(), Some(ERR_NOTPOSTED));
         drop(old);
         assert_eq!(listing(), ["x"]);
+    }
+
+    /// Of two files the one that was there first has the lower number, wherever the making of the other
+    /// lands.
+    #[test]
+    fn numbers_say_which_is_older() {
+        let (_guard, _group) = setup();
+        for after in 0.. {
+            let was_first = Rc::new(Cell::new(false));
+            let first = Rc::clone(&was_first);
+            let other = move || {
+                first.set(listing().iter().any(|name| name == "x"));
+                make("y", OWRITE).expect("it is made");
+            };
+            let (made, cut) = preempt_after(after, other, || make("x", OWRITE));
+            let x = made.expect("it is made").qid().path;
+            let y = walk("y").expect("it is there").qid().path;
+            assert_eq!(x < y, was_first.get(), "after {after}");
+            remove("x").expect("it goes");
+            remove("y").expect("it goes");
+            if !cut {
+                break;
+            }
+        }
     }
 
     /// An open gives no more than the posted Chan's mode allows, and none when

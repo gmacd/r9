@@ -62,6 +62,7 @@ mod interrupt;
 mod menus;
 mod notes;
 mod passwords;
+mod plumbing;
 mod ramfs;
 mod saves;
 mod scripts;
@@ -213,7 +214,7 @@ fn dev_files() -> Vec<&'static str> {
 }
 
 /// The programs of `/boot/bin`, in the archive's order.
-const BOOT_PROGRAMS: [&str; 73] = [
+const BOOT_PROGRAMS: [&str; 75] = [
     "acme",
     "awk",
     "basename",
@@ -256,6 +257,8 @@ const BOOT_PROGRAMS: [&str; 73] = [
     "ns",
     "passwd",
     "pbd",
+    "plumb",
+    "plumber",
     "prep",
     "ps",
     "pwd",
@@ -447,6 +450,7 @@ fn check_all() {
     threads::check();
     users::check();
     saves::check(false);
+    plumbing::check();
     texts::check();
     inspect::check();
     stops::check();

@@ -139,6 +139,7 @@ segments: ok
 crashes: ok
 stack: ok
 saves: ok, with acme
+plumbing: ok
 inspect: ok
 stops: ok
 breaks: ok

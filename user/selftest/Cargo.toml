@@ -13,4 +13,5 @@ memfs = { path = "../../lib/memfs" }
 menu = { path = "../../lib/menu" }
 password = { path = "../../lib/password" }
 ninep = { path = "../../lib/ninep" }
+plumb = { path = "../../lib/plumb" }
 usb = { path = "../../lib/usb" }

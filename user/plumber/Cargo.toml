@@ -1,0 +1,16 @@
+[package]
+name = "plumber-cmd"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+
+[dependencies]
+libr9 = { path = "../libr9" }
+fileserver = { path = "../../lib/fileserver" }
+ninep = { path = "../../lib/ninep" }
+plumb = { path = "../../lib/plumb" }
+plumber = { path = "../../lib/plumber" }
+
+[[bin]]
+name = "plumber"
+path = "src/main.rs"

@@ -1,0 +1,26 @@
+.TH PIPE 2
+.SH NAME
+pipe \- two files that are connected
+.SH SYNOPSIS
+.B libr9::File::pipe() -> Result<(File, File), Error>
+.SH DESCRIPTION
+.I Pipe
+gives two open files.
+What is written to one is read from the other, in both directions.
+Each direction holds up to 8 KiB that nobody has read, and a write waits while there is no room.
+.PP
+A system call that writes up to 8 KiB waits for room for all of it.
+Its bytes are in the pipe together, without those of others between them, or none are, also when a note or a kill ends the wait.
+So several processes can write messages to one pipe.
+.PP
+A longer write is made by several calls, each of 8 KiB or what is left.
+What others write can come between those, and when one fails those before it have been written.
+.PP
+A read waits until something is there and gives what there is, up to what was asked for.
+It can end in the middle of what was written at once.
+.PP
+When all descriptors of one end are closed, the other reads what is left and then the end of the file.
+A write there is an error, and sends the program a note that ends it unless it is handled.
+.SH SEE ALSO
+.IR exits (2),
+.IR rc (1)

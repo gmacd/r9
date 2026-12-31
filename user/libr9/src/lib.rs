@@ -80,6 +80,7 @@ mod newfile;
 pub mod note;
 mod one_thread;
 mod output;
+mod plumber;
 mod process;
 pub mod screen;
 mod server;
@@ -109,6 +110,7 @@ pub use ninep::{
 };
 pub use note::on_note;
 pub use output::Output;
+pub use plumber::{PLUMBER, mount_plumber, mount_plumber_at, plumber_posts};
 pub use process::{
     Ended, change_groups, fork, has_ended, new_note_group, own_pid, process, processes, wait,
 };

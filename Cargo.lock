@@ -28,6 +28,7 @@ version = "0.1.0"
 dependencies = [
  "command",
  "edittext",
+ "fileserver",
  "font",
  "input",
  "ninep",
@@ -456,6 +457,23 @@ name = "password"
 version = "0.1.0"
 dependencies = [
  "argon2",
+]
+
+[[package]]
+name = "plumb"
+version = "0.1.0"
+dependencies = [
+ "command",
+ "regexp",
+]
+
+[[package]]
+name = "plumber"
+version = "0.1.0"
+dependencies = [
+ "fileserver",
+ "ninep",
+ "plumb",
 ]
 
 [[package]]
