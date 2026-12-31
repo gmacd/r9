@@ -3,7 +3,7 @@
 //! The first process of a program has the stack that the exec made.  Each that joins it has one of
 //! its own, anywhere in the space, with a page below it that is never mapped, so that one that
 //! overflows faults.  All members can read and write all stacks.  A process that ends, or execs,
-//! unmaps its own.  A copy of the space has copies of all of them, though only one process, and
+//! unmaps its own, or leaves that to whoever is changing the space just then.  A copy of the space has copies of all of them, though only one process, and
 //! that unmaps only the copy of its own.  The others stay, as something in the memory may point
 //! there.
 

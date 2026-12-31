@@ -1,9 +1,13 @@
 //! What becomes of the others when one of several processes ends that have one memory.
 
+use std::cell::Cell;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+
 use super::broken::{WHY, end_and, fault_and, leave, state};
 use super::threads::{end_all, join, setup, slot, stacks};
 use super::*;
-use crate::arch::{preempt_after, take_test_interrupts};
+use crate::arch::{TestFrame, preempt_after, take_test_interrupts};
 use crate::dev::ERR_INTERRUPTED;
 use crate::proc::note::{Note, before_user, post};
 use crate::segment::{THREAD_STACK_MIN as SMALL, USTACK_SIZE, UZERO};
@@ -169,7 +173,7 @@ fn an_exec_beside_an_end() {
 #[test]
 fn an_end_beside_a_fork() {
     let (_guard, one, others) = setup();
-    let mut found = [false; 2];
+    let (mut found, mut has_marked) = ([false; 2], false);
     for after in 0.. {
         let two = join(SMALL).expect("it joins");
         while pop_ready().is_some() {}
@@ -177,6 +181,7 @@ fn an_end_beside_a_fork() {
             preempt_after(after, move || end_for_test(two), || rfork(RFPROC, 1).expect("a child"));
         assert_eq!((stacks(one).len(), state(two)), (0, Some(State::Zombie)));
         found[stacks(copy).len()] = true;
+        has_marked |= stacks(copy).iter().any(|stack| !stack.perms.write);
         set_running(copy);
         end_for_test(join(SMALL).expect("it joins"));
         set_running(one);
@@ -189,7 +194,7 @@ fn an_end_beside_a_fork() {
             break;
         }
     }
-    assert_eq!(found, [true; 2]);
+    assert_eq!((found, has_marked), ([true; 2], true));
     end_all(&[one], others);
 }
 
@@ -206,4 +211,107 @@ fn a_kill_ends_a_long_fork() {
     assert_eq!(usage(), before);
     members.into_iter().chain([one]).for_each(end_there);
     end_all(&[], others);
+}
+
+/// One that is marked ends with the reason that it is marked with, whatever it wants to end with
+/// itself, and another kill changes that no more.
+#[test]
+fn the_first_reason_is_that_of_all() {
+    let (_guard, one, others) = setup();
+    let members = [SMALL; 5].map(|len| join(len).expect("it joins"));
+    let [two, three, four, five, six] = members;
+    set_broken_limit(1).expect("a limit");
+    end_and(two, || {}, || user_died(DeathReason::from_bytes(b"first")));
+    fault_and(three, || {});
+    end_and(four, || {}, || user_died(DeathReason::from_bytes(b"")));
+    end_and(five, || {}, || user_exited(DeathReason::from_bytes(b"done")));
+    [two, three, four, five].into_iter().for_each(leave);
+    kill(six).expect("it lives");
+    end_there(six);
+    assert_eq!(members.map(reason), ["first"; 5]);
+    end_there(one);
+    set_broken_limit(0).expect("a limit");
+    end_all(&[], others);
+}
+
+/// The process `pid` ends by `end`, and `then` runs when a tick has come `after` times meanwhile.
+/// Gives whether it did.
+fn end_and_after(
+    pid: Pid,
+    after: usize,
+    then: impl FnOnce() + 'static,
+    end: impl FnOnce(),
+) -> bool {
+    let before = up();
+    set_running(pid);
+    let has_run = Rc::new(Cell::new(false));
+    let sink = Rc::clone(&has_run);
+    let other = move || {
+        if state(pid) == Some(State::Running) {
+            sink.set(true);
+            then();
+        }
+    };
+    let ends = || preempt_after(after, other, end);
+    assert!(catch_unwind(AssertUnwindSafe(ends)).is_err(), "it goes on");
+    mach().current.store(before.unwrap_or(NO_PROCESS), Ordering::Relaxed);
+    has_run.get()
+}
+
+/// A kill of one that has left by its own `exits`, and still closes its files, is not for the
+/// others, and changes no reason.
+#[test]
+fn a_kill_of_one_that_left_ends_no_other() {
+    let (_guard, one, others) = setup();
+    let two = join(SMALL).expect("it joins");
+    let was_killed = Rc::new(Cell::new(0));
+    for after in 0.. {
+        let three = join(SMALL).expect("it joins");
+        let sink = Rc::clone(&was_killed);
+        let kill_it = move || {
+            if slot(three, |proc| proc.membership == Membership::Left) {
+                assert_eq!(kill(three), Ok(()));
+                sink.update(|count| count + 1);
+            }
+        };
+        let end = || user_exited(DeathReason::from_bytes(b"done"));
+        let has_run = end_and_after(three, after, kill_it, end);
+        leave(three);
+        assert_eq!((reason(three).as_str(), mark(one), mark(two)), ("done", None, None));
+        wait(three).expect("it ended");
+        if !has_run {
+            break;
+        }
+    }
+    assert!(was_killed.get() > 0);
+    end_all(&[two, one], others);
+}
+
+/// When one that faults has begun to give up its files, which can take long, the others are marked.
+#[test]
+fn a_fault_marks_the_others_first() {
+    let has_seen = Rc::new(Cell::new(false));
+    for after in 0.. {
+        let (_guard, one, others) = setup();
+        let two = join(SMALL).expect("it joins");
+        set_broken_limit(0).expect("a limit");
+        let sink = Rc::clone(&has_seen);
+        let look = move || {
+            if slot(two, |proc| proc.notes.is_none()) {
+                assert_eq!(mark(one).as_deref(), Some(WHY));
+                sink.set(true);
+            }
+        };
+        let frame = TestFrame { regs: [7; 31], sp: 0, pc: 0x1000, status: 0, thread: 0 };
+        let has_run = end_and_after(two, after, look, || {
+            user_faulted(DeathReason::from_bytes(WHY.as_bytes()), &raw const frame as usize)
+        });
+        leave(two);
+        end_there(one);
+        end_all(&[], others);
+        if !has_run {
+            break;
+        }
+    }
+    assert!(has_seen.get());
 }

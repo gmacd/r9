@@ -8,17 +8,25 @@ use crate::dev::{ERR_INTERRUPTED, ERR_PERM};
 /// not an interrupt ends the process, and [`note::before_user`] calls it when
 /// the process is marked to die or a note ends it.  All else is as for [`user_exited`].
 pub fn user_died(reason: DeathReason) -> ! {
-    end_neighbours(up().expect("user_died: no process to end"), reason);
-    user_exited(reason)
+    let pid = up().expect("user_died: no process to end");
+    let reason = begin_end(pid, reason, true);
+    end_running(pid, reason)
 }
 
-/// End the running process, and no other, with `reason`: close its files, mark it dead,
+/// End the running process, and no other, with `reason`, or with that of the others' end if it is
+/// marked with one: close its files, mark it dead,
 /// and switch to the scheduler.  This never returns.  The caller holds no
 /// lock and nothing the process must release, since its stack is never unwound.
 /// Interrupts are enabled here, whatever state the caller ran in, because closing
 /// the files may sleep.  Its notes go first, so none ends such a sleep.
 pub fn user_exited(reason: DeathReason) -> ! {
     let pid = up().expect("user_exited: no process to end");
+    let reason = begin_end(pid, reason, false);
+    end_running(pid, reason)
+}
+
+/// Do what is left of the end of the running process `pid`, as [`user_exited`] says.
+fn end_running(pid: Pid, reason: DeathReason) -> ! {
     splx(IntrStatus::Enabled);
     close_files(pid);
     with_table(|table| die(table, pid, reason));
@@ -26,16 +34,21 @@ pub fn user_exited(reason: DeathReason) -> ! {
     unreachable!("user_exited: a dead process was scheduled again");
 }
 
-/// Mark all others that have the memory of the process `pid` to die with `reason`.  One that is
-/// marked itself did this already, or somebody did it for it.  None can join after this, since a
-/// process that is marked starts none.
-pub(super) fn end_neighbours(pid: Pid, reason: DeathReason) {
+/// The reason that the process `pid` ends with, which wants to end with `reason`: that of its mark
+/// if it has one, so that all have the same, and the first is not hidden by what comes of it.
+/// Without one all others that have its memory are marked too if `is_for_all`.  None can join after
+/// this, since a process that is marked starts none.
+fn begin_end(pid: Pid, reason: DeathReason, is_for_all: bool) -> DeathReason {
     with_table(|table| {
-        let idx = table.slot_of(pid).expect("end_neighbours: process has no slot");
-        if !table.procs[idx].dying {
+        let idx = table.slot_of(pid).expect("begin_end: process has no slot");
+        if table.procs[idx].dying {
+            return table.procs[idx].reason;
+        }
+        if is_for_all {
             mark_neighbours(table, idx, reason);
         }
-    });
+        reason
+    })
 }
 
 /// Mark all to die with `reason` that have the memory of the process in the slot `idx`, but for
@@ -57,14 +70,14 @@ pub fn user_faulted(reason: DeathReason, frame: usize) -> ! {
     splx(IntrStatus::Enabled);
     crash::record(reason, crate::arch::user_links(frame));
     let pid = up().expect("user_faulted: no process to end");
-    end_neighbours(pid, reason);
+    let reason = begin_end(pid, reason, true);
     space::keep_memory(pid);
     give_up_files(pid);
     if with_table(|table| broken::keep(table, pid, reason)) {
         sched();
         unreachable!("user_faulted: a broken process was scheduled again");
     }
-    user_died(reason)
+    end_running(pid, reason)
 }
 
 /// Have the process `pid`, which is ending, unmap its own [stack](stacks) if it had joined and is
@@ -155,7 +168,7 @@ pub(super) fn free_children(table: &mut Table, pid: Pid) {
 /// goes on, to end, and one that is [kept after a fault](broken) is freed before this returns, unless its CPU
 /// has not let go of it yet or another process is ending it.
 /// Success means the process is marked, not that it will end as
-/// `killed`: one that exits or faults first ends with that reason.  Fails with
+/// `killed`: one that had begun to end has the reason of that, and when it was to end alone the others go on.  Fails with
 /// [`ERR_GONE`] when no live process is `pid`, and with
 /// [`ERR_PERM`] for a kernel process, which never returns to user mode.
 pub fn kill(pid: Pid) -> crate::Result<()> {
@@ -169,7 +182,7 @@ pub fn kill(pid: Pid) -> crate::Result<()> {
             return Ok(broken::end(table, idx));
         }
         let reason = DeathReason::from_bytes(b"killed");
-        if !table.procs[idx].dying {
+        if !table.procs[idx].dying && table.procs[idx].membership == Membership::Full {
             mark_neighbours(table, idx, reason);
         }
         mark_to_die(table, idx, reason);

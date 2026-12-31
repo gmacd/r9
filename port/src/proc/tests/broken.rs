@@ -226,22 +226,23 @@ fn the_oldest_makes_room() {
     assert_eq!(broken_limit(), 1);
 }
 
-/// None is kept when the limit says so, when it is too large, or when it has been killed.
+/// None is kept when the limit says so, when it is too large, or when it has been killed, which is
+/// the reason of its end then.
 #[test]
 fn some_are_not_kept() {
     let (_guard, _) = setup(0);
     let before = usage();
-    let ends = |pid| {
+    let ends = |pid, why: &str| {
         fault(pid);
         assert_eq!(state(pid), Some(State::Zombie));
         assert_eq!(usage(), before);
-        assert_eq!(collected(pid), Some((pid, WHY.into())));
+        assert_eq!(collected(pid), Some((pid, why.into())));
     };
-    ends(child());
+    ends(child(), WHY);
     set_broken_limit(1).expect("a limit");
     let pid = child();
     kill_for_test(pid);
-    ends(pid);
+    ends(pid, "killed");
     for (size, is_kept) in [(64 << 20, true), ((64 << 20) + 1, false)] {
         let mut segments = Segments::new();
         let perms = Perms::of(Kind::Bss);

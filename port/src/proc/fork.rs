@@ -204,10 +204,12 @@ pub fn regroup(flags: u64) -> crate::Result<()> {
 /// Make a copy of `own`, the space of the running process, with its text and what is attached, at
 /// the same addresses.  Each page is copied when one of the two first writes it.  On failure
 /// nothing is left of it.  The machine takes a few pages at a time and interrupts come in between,
-/// so a large program holds off nobody.  Nobody maps or unmaps anything in `own` meanwhile.  Others
+/// so a large program holds off nobody.  Nobody maps or unmaps anything in `own` meanwhile, but
+/// they may again before a copy that failed is given back, which takes as long as it had taken.  Others
 /// that have it may write: the child has all that was written before something the caller has seen.
 fn copy_space(own: &Space) -> crate::Result<Arc<Space>> {
-    own.change(|| {
+    let mut failed = None;
+    let copied = own.change(|| {
         let (segments, text) =
             own.layout.with_leaf(|contents| (contents.segments, contents.text.clone()));
         let stacks = stacks::copy_list(own)?;
@@ -223,19 +225,24 @@ fn copy_space(own: &Space) -> crate::Result<Arc<Space>> {
             })
             .and_then(|()| attach::share(own, &child));
         if let Err(err) = copied {
-            space::discard(child);
+            failed = Some(child);
             return Err(err);
         }
         aspace_switch(own.aspace());
         Ok(child)
-    })
+    });
+    if let Some(child) = failed {
+        space::discard(child);
+    }
+    copied
 }
 
 /// How many steps of [`copy_pages`] the running process takes before it looks whether it is to end.
 const STEPS: usize = 16;
 
 /// Give the space `to` the pages of `from`, for both to have until one writes them.  A large copy
-/// fails with [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED) soon after a note or a kill.
+/// stops with [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED) soon after a note or a kill, and what
+/// is there by then has yet to be given back.
 fn copy_pages(from: AddrSpace, to: AddrSpace) -> crate::Result<()> {
     let mut forked = Forked::To(0);
     let mut steps = 0;
@@ -271,7 +278,8 @@ fn copy_pages(from: AddrSpace, to: AddrSpace) -> crate::Result<()> {
 /// unless [`RFNOTEG`] starts a new one.
 /// A caller that was killed or got a note meanwhile fails with
 /// [`ERR_INTERRUPTED`](crate::dev::ERR_INTERRUPTED): a note to its group would have
-/// missed the child.
+/// missed the child.  So a large program to which notes come more often than a copy of it takes
+/// must fork in its handler, where none is due.
 /// On failure everything made so far is
 /// freed, the caller's own address space is loaded again, and the error
 /// returned.  When something was short it is tried again [without](broken::with_room) the
