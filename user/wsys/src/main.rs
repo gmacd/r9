@@ -276,8 +276,8 @@ fn pass_on(from: &File, to: &File) -> Result<(), Error> {
 /// name any process there, and this one may send to all.
 fn send_notes(notes: &File) -> Result<(), Error> {
     let own = libr9::file_number(&format!("#p/{}/noteid", libr9::own_pid()?))?;
-    let connection = winfs::connection(&open_files(libr9::own_pid()?)?, notes.fd());
-    let Some(connection) = connection else { return Ok(()) };
+    let connection = find_file(libr9::own_pid()?, |files| winfs::connection(files, notes.fd()))?;
+    let connection = connection.ok_or("the notes are not mounted")?;
     let mut message = [0; 64];
     loop {
         let len = notes.read(&mut message)?;
@@ -288,8 +288,9 @@ fn send_notes(notes: &File) -> Result<(), Error> {
             return Ok(());
         };
         if libr9::file_number(&format!("#p/{pid}/noteid")).is_ok_and(|group| group != own)
-            && let Ok(window) = window.parse()
-            && open_files(pid).is_ok_and(|files| winfs::has_open(&files, window, connection))
+            && let (Ok(number), Ok(window)) = (pid.parse(), window.parse())
+            && let Ok(Some(())) =
+                find_file(number, |files| winfs::has_open(files, window, connection).then_some(()))
         {
             let group = File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE);
             let _ = group.map(|group| group.write(note.as_bytes()));
@@ -297,14 +298,22 @@ fn send_notes(notes: &File) -> Result<(), Error> {
     }
 }
 
-/// What `/proc` says of the open files of the process `pid`: as much as one read gives, which is of one
-/// moment.  Lines put together from two reads could say what never was.
-fn open_files(pid: impl core::fmt::Display) -> Result<String, Error> {
+/// The first that `find` finds in what `/proc` says of the open files of the process `pid`.  It gets that
+/// in pieces, each of one moment, with a first line that says nothing: the rest of one that was cut or
+/// the name of the directory.
+fn find_file<T>(pid: u64, find: impl Fn(&str) -> Option<T>) -> Result<Option<T>, Error> {
     let file = File::open(&format!("#p/{pid}/fd"), libr9::OREAD)?;
-    let mut text = vec![0; 8192];
-    let len = file.read(&mut text)?;
-    let whole = text[..len].iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1);
-    Ok(String::from_utf8_lossy(&text[..whole]).into_owned())
+    let mut piece = vec![0; 8192];
+    let mut start = 0;
+    loop {
+        let len = libr9::pread(file.fd(), &mut piece, start).ok_or_else(libr9::last_error)?;
+        let last = piece[..len].iter().rposition(|&byte| byte == b'\n').unwrap_or(0);
+        let found = find(&String::from_utf8_lossy(&piece[..last]));
+        if found.is_some() || last == 0 {
+            return Ok(found);
+        }
+        start += last as i64;
+    }
 }
 
 /// End the other processes, three of which may be waiting for what does not come.

@@ -610,7 +610,7 @@ fn check_note_groups() {
     tell("200 60 100 80 ", "wctl", "delete");
     let last = start("-r 200 200 100 80", "ann", None);
     tell("200 200 100 80 ", "wctl", "delete");
-    ends(last, "a window's note doesn't reach another user's program");
+    ends(last, "another program than the window's ended, or it did without the note");
     libr9::sleep(100);
     expect(is_running(first), "a note reached a process that doesn't use the window");
     expect(
@@ -658,7 +658,17 @@ fn forge(wire: &File, path: u64) {
     let root = Qid { path: 0, version: 0, ty: QTDIR };
     let file = Qid { path, version: 0, ty: 0 };
     let (mut request, mut reply) = ([0; 1024], [0; 1024]);
-    while let Ok(len @ 1..) = wire.read(&mut request) {
+    let mut have = 0;
+    loop {
+        let len = ninep::msg::message_len(&request[..have]).unwrap_or(usize::MAX);
+        if have < len {
+            match wire.read(&mut request[have..]) {
+                Ok(more @ 1..) => have += more,
+                _ => return,
+            }
+            continue;
+        }
+        let taken = len;
         let Ok((tag, message)) = T::decode(&request[..len]) else { return };
         let answer = match message {
             T::Version { version, .. } => R::Version { msize: 1024, version },
@@ -676,6 +686,8 @@ fn forge(wire: &File, path: u64) {
         if wire.write(&reply[..len]).is_err() {
             return;
         }
+        request.copy_within(taken..have, 0);
+        have -= taken;
     }
 }
 
