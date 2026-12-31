@@ -542,7 +542,7 @@ fn check_a_wait_cut_short() {
 
 /// Copy the program, whose copy writes a byte, and then run another.
 extern "C" fn copy_and_leave(_: usize) -> ! {
-    call(SLEEP, [1, 0, 0, 0]);
+    call(SLEEP, [100, 0, 0, 0]);
     if call(RFORK, [(libr9::RFPROC | libr9::RFNOWAIT) as usize, 0, 0, 0]) == 0 {
         call(PWRITE, [TO.load(Ordering::Relaxed) as usize, c"x".as_ptr() as usize, 1, usize::MAX]);
         end("")

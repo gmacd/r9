@@ -377,7 +377,7 @@ pub(super) fn leave_for_program(table: &mut Table, idx: usize) {
 pub(super) fn forget(table: &mut Table, idx: usize) {
     let stops = &mut table.procs[idx].stops;
     stops.take_back();
-    (stops.trapped, stops.hangs) = (None, false);
+    (stops.trapped, stops.hangs, stops.is_held) = (None, false, false);
     tell(table, idx, Err(ERR_PERM));
 }
 
@@ -1338,12 +1338,13 @@ mod tests {
         with_proc(target, |proc| {
             let stops = &mut proc.stops;
             (stops.is_asked, stops.steps, stops.hangs) = (true, true, true);
+            stops.is_held = true;
             (stops.trace, stops.trapped, stops.waiter) = (Trace::ToEntry, Some(Why::Step), me);
         });
         set_running(target);
         become_user(User::new(b"ann").expect("a name")).expect("the owner may");
         with_proc(target, |proc| {
-            assert!(!proc.stops.is_pending() && !proc.stops.hangs);
+            assert!(!proc.stops.is_pending() && !proc.stops.hangs && !proc.stops.is_held);
             assert_eq!((proc.stops.trapped, proc.stops.waiter), (None, 0));
         });
         assert_eq!(with_proc(me, |proc| proc.stops.told), Some(Err(ERR_PERM)));

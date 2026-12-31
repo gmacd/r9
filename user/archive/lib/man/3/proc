@@ -107,9 +107,11 @@ the process goes on in its new program, and the write fails with
 .TP
 .B startsyscall
 The same up to the start of its next system call, and from there to the end of that.
-A note stops it on the way only after a
+After a
 .B stopall
-that nobody has taken back.
+that nobody has taken back, a note stops it on the way, a child of its fork is not traced, and an exec
+that leaves others with the memory ends the trace, as it ends a
+.BR step .
 .TP
 .BR hang ", " nohang
 Have it stop after each exec, or no more.
