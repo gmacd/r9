@@ -13,11 +13,15 @@ use crate::{
 /// The error for a file that isn't a plain one of a mounted server.
 const ERR_NOT_PLAIN: &str = "not a plain file";
 
+/// The error for a file whose group the new one can't have.
+const ERR_GROUP: &str = "can't keep the group";
+
 /// The errors for a file that can't take the place of another, or of a directory that takes no new
 /// ones.  A full or broken disk has others.
-const REFUSALS: [&str; 9] = [
+const REFUSALS: [&str; 10] = [
     ERR_BOUND,
     ERR_ELSEWHERE,
+    ERR_GROUP,
     ERR_NOT_PLAIN,
     "permission denied",
     "unsupported",
@@ -40,7 +44,7 @@ static IS_RENAMING: AtomicBool = AtomicBool::new(false);
 /// A file that is there stays as it is until [`finish`](NewFile::finish).  What is written goes to
 /// one beside it, `path.~PID.N`, which then takes its place as by
 /// [`path_replace`](crate::path_replace).  So a write that fails, or a loss of power, leaves the old
-/// one or the new one whole.  The new one has the old one's permissions, and is another file: a
+/// one or the new one whole.  The new one has the old one's permissions and group, and is another file: a
 /// program that has the old one open goes on with that.  There must be room for both.
 ///
 /// The new one has the mark for temporary files, [`DMTMP`], until it has its name, if the server
@@ -48,7 +52,7 @@ static IS_RENAMING: AtomicBool = AtomicBool::new(false);
 /// has one, is not kept.
 ///
 /// Where there is no file yet, one is made and written under its name.  So is one written in place
-/// that can't be replaced, such as a device, a file that something is bound to, or one in a
+/// that can't be replaced, such as one of a group that the user isn't in, a device, a file that something is bound to, or one in a
 /// directory that takes no new files.
 ///
 /// One that is dropped before it is finished is removed, unless it is written in place.  A program
@@ -113,8 +117,9 @@ impl NewFile {
         UNFINISHED.store(new.as_ptr().cast_mut(), Ordering::SeqCst);
         let mode = old.mode & !DMTMP;
         let mark = if may_unmark() { DMTMP } else { 0 };
-        let file = File::create(&new, OWRITE, mark | mode & 0o777)
-            .or_else(|_| File::create(&new, OWRITE, mode & 0o777))
+        let first = first_mode(mode);
+        let file = File::create(&new, OWRITE, mark | first)
+            .or_else(|_| File::create(&new, OWRITE, first))
             .inspect_err(|_| forget())?;
         let mut started = NewFile {
             path: path.into(),
@@ -124,20 +129,24 @@ impl NewFile {
             is_marked: false,
             mode,
         };
-        started.check(name)?;
+        started.check(name, &old.gid)?;
         Ok(started)
     }
 
-    /// Find out whether the new file can take the place of `old`, whose name is `name`, and may, and
-    /// whether it has the mark.
-    fn check(&mut self, name: &str) -> Result<(), Error> {
+    /// Find out whether the new file can take the place of the old one, whose name is `name`, and may,
+    /// and whether it has the mark.  Give it the group `group` and its mode.
+    fn check(&mut self, name: &str, group: &str) -> Result<(), Error> {
         if let Some(new) = &self.beside {
             check_beside(new, name)?;
         }
         File::open(&self.path, OWRITE)?.close()?;
-        let made = self.file().stat()?.mode;
-        self.is_marked = made & DMTMP != 0;
-        if made & !DMTMP != self.mode { self.set_mode(self.mode) } else { Ok(()) }
+        let made = self.file().stat()?;
+        self.is_marked = made.mode & DMTMP != 0;
+        if made.gid != group {
+            let change = Stat { gid: group, ..Stat::unchanged() };
+            self.file().wstat(&change).map_err(|_| ERR_GROUP)?;
+        }
+        if made.mode & !DMTMP != self.mode { self.set_mode(self.mode) } else { Ok(()) }
     }
 
     /// Whether there was no file at the path.
@@ -286,4 +295,11 @@ pub fn remove_unfinished(note: &str) -> bool {
         let _ = crate::remove(str::from_utf8(path).unwrap_or(""));
     }
     false
+}
+
+/// The permissions that a new file with the mode `mode` in the end is made with.  It has the group of
+/// its directory at first, which gets no more than everybody does.
+fn first_mode(mode: u32) -> u32 {
+    let is_groups_own = mode >> 3 & !mode & 7 != 0;
+    mode & if is_groups_own { 0o707 } else { 0o777 }
 }

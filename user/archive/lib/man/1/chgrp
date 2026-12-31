@@ -1,0 +1,24 @@
+.TH CHGRP 1
+.SH NAME
+chgrp \- change the group of a file
+.SH SYNOPSIS
+.B chgrp
+[
+.B -uo
+]
+.I group file ...
+.SH DESCRIPTION
+.I Chgrp
+gives each file to the group.
+The owner of a file can do that if they are in the group, and so can who leads both the old group and
+the new one.
+.TP
+.BR -u ,\  -o
+Change the owner, and not the group.
+A disk refuses that, but while
+.I diskfs
+serves it without checks.
+.SH SEE ALSO
+.IR ls (1),
+.IR chmod (1),
+.IR diskfs (4)
