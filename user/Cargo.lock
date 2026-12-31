@@ -498,6 +498,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "newuser"
+version = "0.1.0"
+dependencies = [
+ "fileserver",
+ "libr9",
+]
+
+[[package]]
 name = "ninep"
 version = "0.1.0"
 

@@ -88,7 +88,7 @@ With the checks on nobody can give a file to another user, so the home must be m
 4. As the host's owner: close `/usr` to the group again, and give it back the group it had.
 5. As `adm`: take the owner out of the line.
 
-After a cut in the middle the name is there and the home may be missing. So a run for a name that is there does what is missing, and says that all is there if nothing is.
+An interrupt doesn't stop it half way. After a cut in the middle the name is there and the home may be missing. So a run for a name that is there does what is missing, and says that all is there if nothing is.
 
 ## chgrp
 

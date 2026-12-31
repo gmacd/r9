@@ -39,11 +39,13 @@ mod access;
 mod server;
 mod table;
 mod tree;
+mod users;
 
 pub use access::*;
 pub use server::*;
 pub use table::{ERR_NOMEM, Table, reserve_one, shrink, trim};
 pub use tree::{By, ERR_GONE, Id, Tree, new_mode};
+pub use users::{ERR_FULL, add_user, remove_member};
 
 use ninep::msg::message_len;
 

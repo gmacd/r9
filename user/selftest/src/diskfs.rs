@@ -214,14 +214,67 @@ fn check_users() {
         expect(read_file("/mnt/adm/owner") == b"r9 nologin\n", "the owner of the machine");
     });
     check_passwords();
+    check_new_user(&owner);
     mount(&["-a", IMAGE], "tmpimage");
     remove_all(&["/mnt/own", "/mnt/shared", "/mnt/open", "/mnt/new"]);
     remove_all(&["/mnt/adm/owner", "/mnt/adm/users", "/mnt/adm/keys", "/mnt/adm"]);
     remove_all(&["/mnt/adm.old/users", "/mnt/adm.old"]);
+    remove_all(&["/mnt/usr/ann/tmp", "/mnt/usr/ann", "/mnt/usr"]);
     let own = Stat { uid: &owner, gid: &owner, ..Stat::unchanged() };
     libr9::path_wstat("/mnt", &own).unwrap_or_else(|err| libr9::fail("/mnt", err));
     unmount();
     libr9::println!("diskfs: users ok");
+}
+
+/// Do `f` with the disk posted as `/srv/disk` and mounted on `/n/disk`, with its checks.
+fn with_disk(f: impl FnOnce()) {
+    capture(DISKFS, &["-s", "disk", IMAGE], b"").expect_ok("");
+    in_child(libr9::RFNAMEG, || {
+        capture("/boot/bin/mount", &["-c", "/srv/disk", "/n/disk"], b"").expect_ok("");
+        f();
+    });
+    remove_all(&["/srv/disk"]);
+    wait_for_end();
+}
+
+/// `newuser` makes a user with a home that is theirs, and leaves nothing open to them.  It ends what a cut
+/// has left.  `owner` is the host's owner.
+fn check_new_user(owner: &str) {
+    const NEWUSER: &str = "/boot/bin/newuser";
+    let said = "ann can log in once passwd ann has set a password\n";
+    let state = |path: &str| {
+        let stat = path_stat(path).unwrap_or_else(|err| libr9::fail(path, err));
+        (stat.mode & 0o777, stat.uid, stat.gid)
+    };
+    let is_right = || {
+        let ours = (0o755, owner.into(), owner.into());
+        expect(state("/n/disk/usr") == ours, "the directory of the homes is open");
+        let theirs = |mode| (mode, "ann".into(), "ann".into());
+        expect(state("/n/disk/usr/ann") == theirs(0o755), "the home isn't ann's");
+        expect(state("/n/disk/usr/ann/tmp") == theirs(0o700), "the tmp isn't ann's alone");
+        let list = read_file("/n/disk/adm/users");
+        expect(list == b"1:adm:adm:\n2:r9:r9:\n3:ann:ann:\n", "the list has another line");
+    };
+    with_disk(|| {
+        capture("/boot/bin/mkdir", &["/n/disk/usr"], b"").expect_ok("");
+        capture(NEWUSER, &["ann"], b"").expect_ok(said);
+        is_right();
+        let refused = "newuser: ann: is a user already\n";
+        capture(NEWUSER, &["ann"], b"").expect_error("", refused, "is a user already");
+        for name in ["none", "adm", "a:b", ".a"] {
+            let refused = format!("newuser: {name}: bad user name\n");
+            capture(NEWUSER, &[name], b"").expect_error("", &refused, "bad user name");
+        }
+    });
+    mount(&["-a", IMAGE], "tmpimage");
+    remove_all(&["/mnt/usr/ann/tmp"]);
+    let open = Stat { mode: libr9::DMDIR | 0o775, gid: "ann", ..Stat::unchanged() };
+    libr9::path_wstat("/mnt/usr", &open).unwrap_or_else(|err| libr9::fail("/mnt/usr", err));
+    unmount();
+    with_disk(|| {
+        capture(NEWUSER, &["ann"], b"").expect_ok(said);
+        is_right();
+    });
 }
 
 /// `passwd` sets a password and takes it away, on a disk that lets only `adm` do that.  It asks until the
@@ -238,21 +291,12 @@ fn check_passwords() {
         unmount();
         keys.unwrap_or_default()
     };
-    let run = |f: &dyn Fn()| {
-        capture(DISKFS, &["-s", "disk", IMAGE], b"").expect_ok("");
-        in_child(libr9::RFNAMEG, || {
-            capture("/boot/bin/mount", &["-c", "/srv/disk", "/n/disk"], b"").expect_ok("");
-            f();
-        });
-        remove_all(&["/srv/disk"]);
-        wait_for_end();
-    };
     write_file(
         CONSOLE[0].0,
         b"short\ncorrect horsf\x7fe\ncorrect hors\ncorrect horse\ncorrect horse\n",
     );
     write_file(CONSOLE[1].0, b"");
-    run(&|| {
+    with_disk(|| {
         for (new, old) in CONSOLE {
             let bound = libr9::path_bind(new, old, libr9::MREPL);
             bound.unwrap_or_else(|err| libr9::fail(old, err));
@@ -272,7 +316,7 @@ fn check_passwords() {
     let set = keys();
     expect(password::check(&set, "r9", b"correct horse") == Ok(true), "the password doesn't do");
     expect(password::check(&set, "r9", b"another one") == Ok(false), "another password does");
-    run(&|| capture(PASSWD, &["-d", "r9"], b"").expect_ok(""));
+    with_disk(|| capture(PASSWD, &["-d", "r9"], b"").expect_ok(""));
     expect(keys().is_empty(), "the password is still there");
     remove_all(&CONSOLE.map(|(new, _)| new));
 }
