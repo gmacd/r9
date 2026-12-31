@@ -251,3 +251,5 @@ All tried. `^` is the click. The program cuts the word at blanks, as a window do
 ## What was done about it
 
 By the author, 2026-12-30: all changes are accepted, and `reference/plumber.md` says at its section 7 that they hold where the two differ. They are worked into the sheet, and that is read again, before M21-T2 and T4 begin.
+
+2026-12-31: worked into section 7 of the sheet, which was written anew. There `rules`, `trial` and `one` are as said here, and what M20, M23-T2 and M18 changed is in it too.

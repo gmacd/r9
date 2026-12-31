@@ -13,6 +13,8 @@ In short:
 
 ## 1. Plan 9 and 9front
 
+`plumber-formats.md` has the formats exactly, and is right where the two differ.
+
 **A message** (`plumb(6)`)
 - Six lines of text: who sends it, the port it goes to, the directory it was sent from, its type, its attributes, and the number of bytes of the data. Then the data, the only part with newlines in it.
 - All may be empty but the number. The type is `text`; no other is in use. Attributes are `name=value`, quoted as in `rc`.
@@ -46,7 +48,7 @@ In short:
 - A window's menu has `plumb`: it sends what is selected, or else the word around the last click, up to blanks, with `click`. The directory is the window's `wdir`, a file that the shell writes at each `cd`. When it fails the cursor shows it for a moment.
 - `acme`, button 3: the text swept, or the word up to blanks with `click`, and the directory of the window's file. When the plumber refuses or isn't there, `acme` looks for itself: a file, an address, or the next place of the text. It reads the port `edit`: it opens the file at `addr`,
   or with `showdata` makes a window with the text.
-- `acme` sends a message to the same port when it has `Put` a file, and mail, faces and others have ports of their own. `B file:line` sends one from the shell.
+- `acme` sends a message to the port `put` when it has `Put` a file, and one to `close` when a window closes; mail, faces and others have ports of their own. `B file:line` sends one from the shell.
 - The rules that come with it: pictures and documents to their viewers, addresses of the web and of mail, files with a place to the editor, C headers looked up in `/sys/include`, pages of the manual by `ls(1)`, and RFCs.
 - 9front's rules know more endings and characters, and let a place end in a colon, as compilers write it.
 
@@ -237,84 +239,165 @@ Many pages were read through a tool that summarises them, so look at the page it
 
 ## 7. The design for r9
 
-**Reviewed on 2026-12-30, `reviews/M21-design.md`.** Each "Change" there holds where it differs from this section. No code of T2 or T4 is written before they are worked in here. The main ones:
-
-- The plumber is one process that never waits: a child matches a message, with a limit of time, and mounts `/mnt/plumb` for what it starts. So T3 keeps writes waiting too.
-- `acme` sends from a process of its own. It looks for files itself first, then sends, then looks for the text.
-- The limit of messages is for each reader, and one that doesn't read stops nobody else.
-- A rules file is read by the plumber after one `include`, so that its faults can be told.
-- `add` splits its argument before variables are put in, so that a message can't bring attributes of its own.
+Rewritten on 2026-12-31. The changes of `reviews/M21-design.md` are worked in, with what M20, M23-T2 and the shared memory of M18 changed since.
+What a format is exactly, and where Plan 9's two trees differ, is in `plumber-formats.md`; here is only what r9 decides. "As there" means that sheet.
 
 ### 7.1 What there is
 
-- `lib/regexp` has groups and the search from a place. `lib/ninep` and `lib/fileserver` do the protocol, but `lib/fileserver` answers each request before the next. `lib/acme/src/server.rs` keeps reads that wait; that part becomes common.
-- The windows' menu for text is a script, `/rc/bin/textmenu`, which is given the window's number. `wctl` does `cut`, `snarf` and so on. A window has no `wdir`.
-- `acme` looks up files with `name:line` and texts by itself.
-- `stack` prints names and offsets, no files or lines. A panic's message has `file:line:column`, with the path that the compiler was given.
+- `lib/regexp` has groups, the search from a place, and a limit on its steps (`find_within`).
+- `lib/fileserver` has `LiveServer`: files that a program makes up, whose reads **and writes** can wait (T3). `lib/plumb` has the messages (T1).
+- The windows' menu for text is a script, `/rc/bin/textmenu`, which is given the window's number. A window has no `wdir`.
+- `acme` finds `name:12`, `name:12:5`, `name:12.5`, ranges and `name:/text/` by itself (`lib/acme/src/pointed.rs`).
+- A panic's message has `file:line:column`, with the path that the compiler was given. `stack` prints names and offsets.
+- An error that a program gets is cut to **64 bytes**, though the kernel has 128. So a reason is short, and the long form is in `log`.
 
-### 7.2 Messages and files
+### 7.2 Messages
 
-- As `plumb(6)` and `plumber(4)`: the six lines, `send`, `rules`, a file for each port, a copy for each reader. So the pages of Plan 9 hold, and programs for it can be ported.
-- A read of a port gives at most what is left of **one** message, and the next read goes on, as in Plan 9.
-- A message has at most 64 KiB. A reader has at most 32 that it hasn't fetched, and a port keeps at most 32; the sender gets an error then. A kept message is dropped after 30 seconds, as a click from before isn't wanted later.
-- The write to `send` fails with the reason: no rule fits, no such port, the program can't be started. Whoever clicks sees it (7.4).
-- **"Why did nothing happen?"** Plan 9 has nothing for that. `plumb -n` sends a message as a trial: it says which set takes it, by file and line, what it would send or start, or else the pattern at which each set failed. A file `log` has the same of the last messages.
-- While a program starts, more messages for its port wait with the first, and it isn't started again. They go by the 30 seconds and not by the end of what was started, as `window` may end while the program in it has yet to open the port. `log` says so.
+- As there, and stricter where Plan 9 reads something else than was meant: the head of `lib/plumb` has the list.
+- A packed message has at most 64 KiB, its six lines at most 8 KiB. No zero byte is in it.
+- `wdir` begins with `/` or is empty. Anything else is refused by the plumber, not by the library. With an empty one only names that begin with `/` are found.
+- `click` counts **characters** from 0, and bytes that are no UTF-8 count as one each. Only digits; a place after the end is the end.
 
 ### 7.3 Rules
 
-- The language is Plan 9's, so that rules can be taken over. Differences:
-  - A set works on a **copy** of the message, so that one that fails has changed nothing.
-  - The search around a click starts at most 4 KiB before it.
-  - `$0` and the like stand for one argument each and are put in once; what they hold isn't looked at for more variables.
-  - A piece with a control character, or one that changes the direction of writing, fits no pattern for names. It is refused with the reason and not cleaned, as a cleaned name is another name.
-  - Errors in the file are told with their line, and the rules from before stay in force: a new file is taken as a whole or not at all.
-- They are read from `$home/lib/plumbing`, else from `/lib/plumb/basic` of the boot archive. `include` looks in `/lib/plumb`.
-- The rules that come with r9: `file:line:column` as Rust writes it, `file:line`, each only if the file is there, `file:/text/` and other addresses of `acme`, a file or directory, a page by `ls(1)`, and a panic's line. No web, mail or pictures: nothing in r9 shows them yet. `page` and the net bring their own rules later.
-- **No rule that comes with r9 gives text to a shell.** The page says how to pass it as an argument instead. Before an operand that comes from the message, `--` is put where the program takes that; a file name goes in as `$file`, which is whole and so begins with `/`.
+**Lines and sets** are as there, with these differences. Each is an error that is told with file and line, where Plan 9 drops or changes something without a word:
+- a missing end quote; a word after the argument of a verb that takes one, unless it begins with `#`;
+- a variable that has no value, in any place. A `$` before anything but a letter or digit stays as it is;
+- a combination that can never fit, or does nothing: those marked "never" and "nothing" in the table there;
+- `client` in a set without `plumb to`; two `plumb to` in a set that has patterns;
+- `data matches` after a `data set` in the same set;
+- `attr add` whose argument isn't `name=value` pairs, and `attr delete` of more than one name;
+- a port called `send`, `rules`, `log`, `trial`, `one`, `.` or `..`, an empty one, or one with `/`, a blank or a control character.
 
-### 7.4 Who sends
+A last line without a newline is read. A comment line ends a set, as there: who puts one in the middle is told that a set has no action.
 
-- **`plumb`**, the command, as in Plan 9.
-- **A window**: `textmenu` gets `Plumb`, and `wctl` a message `plumb`. `wsys` makes the message, as only it knows the text and the click, and writes it to `/mnt/plumb/send` in a process of its own, so that a plumber that waits doesn't stop all windows.
-- What has to be new for it is `wdir`: a file of each window, which `rc` writes at a `cd`, as in Plan 9. The other way, to ask `/proc/n/fd` for the directory of the window's program, is wrong as soon as another program is in the foreground.
-- An error comes in a small window at the mouse, as `textmenu` does it for paste.
-- **`acme`**, button 3, as in Plan 9: first the plumber, then by itself. **An open file of `acme`, and a text to look for, must not get slower**: `acme` looks first whether the word is a file that it has open, and sends only then.
-- **`stack` and `db`** send nothing. They print lines that can be clicked: with M17-T13 each line ends in `file:line`.
+**Variables**
+- Your own are put in when a rule is read, in every verb. So a later value changes no earlier rule.
+- The special ones are put in at the message, for `isfile`, `isdir`, `set`, `add`, `delete`, `start` and `client`. In `is`, `matches` and `to` they have no value, which is an error.
+- One word stays one word, whatever a variable holds, and what it holds isn't looked at again.
+- **`add` is split into names and values when it is read**, before anything is put in. A value takes its variables then, and is quoted when packed. So a text can't bring attributes of its own. `add` replaces an attribute of that name.
+- Your own may have the name of a special one, as in the manual's example. It is then known in `is`, `matches` and `to`, and the special one elsewhere.
 
-### 7.5 Who receives
+**Matching**
+- Sets are tried in order, each on a copy of the message as it came. A set whose `to` isn't the port that the message names is passed over before all else.
+- Without `click`, and for other fields than the data, a pattern must fit the whole. The option of `lib/regexp` is the usual one, in which `.` and `[^...]` take no newline.
+- With `click`: the starts are the characters from 4 KiB before the place up to it. From each the leftmost match, and the longest there, is looked for. **The first that contains or touches the place is taken.** `^` fits only at the start of the text or of a line, unlike there.
+- If the match from one start begins later, the search goes on after that place. If there is none, or it begins after the click, it is over. The result is the same.
+- All searches for one message share one limit of steps. Beyond it the message is refused: `text takes too long to match`.
+- All `data matches` of a set that used the click must give the same piece.
+- `$0` to `$9` are of the last `matches` that fitted, in the whole set. A group that took no part is empty, and the others keep their number.
+- **After a set fitted the data is the piece**, and not `$0`, unless `data set` came later. `click` is taken away then.
+- `delete` of an attribute that isn't there fits.
 
-- **`acme`** reads `edit` while it runs. A message opens the file at its address, or shows the window that has it. If two of them run, both would open it; the plumber can't tell which is meant. So only the first `acme` opens `edit`, and the others say nothing.
-- **A place with a column**, `addr=12:5`, is new for `acme`: line 12, the fifth character. Its own button 3 takes it too. Rust's column is looked up before that is built.
-- When none runs, the rule starts `window acme`, and keeps the message (`plumb client`).
-- `man`, by a `start` rule: `window` with the page.
+**Files**
+- `isfile` is anything but a directory, `isdir` a directory. A relative name is from `wdir`. `$file` and `$dir` are whole and cleaned names; without a pattern `isfile` or `isdir` in the set before, `$file` or `$dir` is an error when it is read.
+- **A name with a control character, or one that changes the direction of writing, is no file.** Those are U+0000 to U+001F, U+007F to U+009F, U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069, and what is no UTF-8. `log` says why.
+- A name that begins with `#` is no file: it would open a device around the name space.
 
-### 7.6 Lines and sources
+**Actions**
+- `start` and `client`: one word is one argument, and an empty one an empty argument, at most 32 and 8 KiB together. More is an error, and nothing is started.
+- The program is looked for in `/bin`, or by a name that begins with `/`.
 
-- A click on a line of a stack opens the file only if the line names one. That is M17-T13: 15 to 23 % larger programs, or a file of lines beside each on the card. It was left to be decided after M17-T4.
-- **The sources aren't on the card.** A path such as `lib/rc/src/shell/mod.rs` is from the root of the repository. So the card needs `/src`, and a rule looks there for a name that isn't found from the directory: `arg isfile /src/$1`. More such directories are more sets, which the user can add.
-- r9 can't compile yet, so the sources there are to read. They are of the build only if the card is made from it; `init` compares the build already and says so when they differ.
+**The files of rules**
+- The user's `$home/lib/plumbing`, else `/lib/plumb/basic`. `include` takes a whole name, or one without `/`, which is under `/lib/plumb`; files are nested at most 10 deep.
+- A file is taken as a whole or not at all, with the ports, and the rules from before stay when it has an error.
+- `rules` reads back as there. Variables are left out, as they are put in already.
 
-### 7.7 Where it runs
+**The rules that come with r9** are in this order, as the first that fits wins: a page by `ls(1)`; `name:line:column`; the same under `/src`; `name:address`, for a number, `#number`, `/text/` and `$`; the same under `/src`; a file; a directory; the last two under `/src`. Places may end in a colon. **No rule gives text to a shell, or starts anything but `acme` and the script for a page.**
 
-- One plumber for each user, started before the windows: by the profile, as in Plan 9, or by `winstart`. It posts `/srv/plumb.user`, for mounts only, and is mounted on `/mnt/plumb`.
-- `/mnt` is taken today by who mounts `wsys` there, as `textmenu` does, and that would hide `/mnt/plumb` for the script. The scripts mount on `/mnt/wsys` instead; both names are made by the root device.
-- Each window has a name space of its own, from that of `wsys`. The plumber sees only its own. A file in a mount of a window isn't found, as in Plan 9; the error says which name was looked for, and the page says why.
-- A program that the plumber starts gets a clean note group and `/dev/null` as input. What it prints goes to the window that `window` gives it, or to `log`.
+### 7.4 The plumber
 
-### 7.8 What it needs of M20
+**One process that never waits.** It does no file operation but on its connection and its private files.
+- A child matches each message: it alone looks for files, reads rules, and starts programs. It gives its answer by a private file, and the write to `send` waits for that (`Outcome::Waits`).
+- The children are processes with a memory of their own, though r9 can share it now: one that hangs in a mount would hold up the end of the whole plumber else.
+- After 2 seconds the sender gets `the plumber's look at the files takes too long`. The child is killed. At most 4 can be stuck so; then every message is refused with that reason.
+- The child mounts the plumber's own connection on `/mnt/plumb` first, in a name space of its own, so that what it starts can open its port. The plumber itself never has that mount.
 
-- **An owner**: the plumber runs programs as its user. Who may write to `send` runs programs as that user, as far as the rules let them, and who may write `rules` runs any. So the attach is refused to others, and the files are 600. Until M20 everybody can do both, as everybody can do all.
-- **Posts for mounts only** (M20-T4), or another program can speak to it before it is mounted.
-- `login` starts a plumber for its user, and the end of the login ends it. `none` has none: a program that isn't trusted must not reach the owner's. The clean name space of `none name` does that, if `/lib/namespace` doesn't mount it.
-- M21 doesn't have to wait for M20. Built before, it is as open as all else is.
+**The files**, in a tree that only the owner can attach:
+
+| File | Mode | What |
+|---|---|---|
+| `send` | 200 | a message, in one write or more. The last write gets the answer: gone to a port, a program started, or why not |
+| `rules` | 600 | the rules; see below |
+| `trial` | 600 | a message is written, and then the answer read: which set takes it, by file and line, and what it would send or start; else for each set the pattern at which it failed |
+| `log` | 400 | the last 100 messages and what became of them, also what was lost later |
+| a port | 400 | messages for it, a copy for each that has it open |
+| `one` | 500 | a directory with the ports again, which have `DMEXCL` there: a second open fails while the first lasts |
+
+- An empty write to `send` or `trial` is refused, as it is no message. One to `rules` does nothing. An empty read gives nothing at once and takes no message.
+- What comes after a whole message in one write is an error, and the message isn't sent. Who sends opens `send` anew for each.
+- **`rules`**: `include /usr/ann/lib/plumbing` in one write has the file read and checked as a whole, and that write gets `file:line: reason`. An open that truncates makes a new set of rules, which is in force when the first write after it is good. Sets written by hand are checked at each write, up to the last empty line; what is no whole set at the close is dropped, and `log` says so.
+- The offset of a read or write means nothing, but for `rules`, `log` and a trial's answer.
+
+**Ports**
+- A read gives at most what is left of one message.
+- A reader has at most 32 messages that it hasn't read. A full one misses the next, which `log` says, and stops nobody else. The write to `send` fails only if no reader got it.
+- `DMEXCL` is freed when the program ends, however it ends, as its connection or its fid goes.
+- A message for a port that doesn't exist is refused: `no such port`.
+
+**Programs that are started**
+- `start` drops the message. `client` keeps it, and the port is *starting*: more messages for it are kept too, at most 32, and nothing is started again.
+- That ends when the port is opened, which gives all that is kept to whoever opened it; or 30 seconds after the start; or at once if what was started ends with a status that isn't empty. What is kept then is lost, and the plumber shows it in a menu of one item, as `textmenu` does with errors.
+- What the last reader leaves unread when it closes goes back to what is kept, for the same 30 seconds, and a message that was read in part is given from its start.
+- At most 4 programs that were started live at once and haven't opened a port. `/dev/null` is their input, and what they print goes to `log`.
+
+**Limits**: 16 half messages, 64 ports, 32 readers, 4 MiB for all that is kept.
+
+### 7.5 Its place in `/srv`
+
+- One plumber for each user, started before the windows by the profile or `winstart`. Its post is for mounts only, with the mode 600. The attach of another user is refused, by the name that the kernel gives.
+- It takes the name `plumb.user`. **Another user may have that already**, as only the host's owner can take a name from others; then it takes `plumb.user.PID`.
+- So **a program doesn't go by the name**. It looks for a post `plumb.*` whose owner is its own user, and after the open it looks again: owner and qid must be as before. A qid in `/srv` is never given twice (`NEXT_PATH` in `port/src/devsrv.rs`; T4 adds a test for a post that is removed and made again).
+- If there are only posts of others, it says so: `the plumber in /srv is another user's`. That is not the same as none.
+- The user's own posts that nobody serves are passed over: the mount fails, and the next is tried. A new plumber removes them.
+- A plumber that ends leaves mounts that are dead. Who sends mounts anew once when the old mount says `mount connection closed`, and `acme` does the same for its read of `edit`.
+- Before M20-T9 all is as open to everybody as it is today.
+
+### 7.6 Who sends
+
+- **`plumb`**, the command, as there, but `-n` for a trial, and its words are joined with blanks to one message, as the manual says. The current directory is `wdir`.
+- **A window**: the file `plumb` of each window gives the packed message for what is selected there, or for the word around the last click, up to blanks. `textmenu` gets the item `Plumb` and copies that to `send`; the script is the process that waits, and shows the error in its menu.
+- `wdir` is a file of each window. An interactive `rc` writes its directory there at each `cd`, as a whole path; one in a subshell doesn't. `/dev/wdir` is hidden in a new window as `label` is.
+- `/mnt` is taken today by the scripts, which mount `wsys` there. They take `/mnt/wsys`.
+- **`acme`**, button 3: it looks for files itself first, as now, then sends, then looks for the text. So nothing gets slower or worse where it finds a file, and a rule of the user's for a file that is there isn't asked. It sends from a process of its own, and after 2 seconds without an answer goes on by itself; a later answer is ignored.
+- **Only a click or a command sends.** No output of a program makes a message, and there are no links whose target isn't the text that is shown.
+
+### 7.7 Who receives
+
+- **`acme`** reads `one/edit`. If another has it, `acme` says once that another one takes the clicks, and works on without. It tries again when a window of its becomes the current one.
+- A message opens the file at `addr`, or shows the window that has it. A file that isn't there any more is told, and no empty window made. `addr=12:5` is line 12, the fifth character, as `acme` counts already.
+- `action=showdata` makes a window with the data. Its name is `filename` with `+plumb` at the end, so that `Put` never means the file.
+- When none runs, the rule starts `window acme` as a `client`.
+- **A page**: `/rc/bin/plumbman section title` sends the text of the page to `edit` with `action=showdata`, as a window with `man` in it would close at once.
+
+### 7.8 Lines and sources
+
+- A click on a line of a stack opens the file only if the line names one, which is M17-T13.
+- The sources aren't in the core. The card gets `/src`, only to read, and the rules look there for a name that isn't found from `wdir`. More such directories are more sets, which the user can add.
+- They are of the build only if the card is made from it; `init` says so when they differ.
 
 ### 7.9 What can go wrong
 
-- **Text on the screen comes from anybody**: a file name, a server, a program's output. A click must do nothing that can't be undone. So the rules that come with r9 open and show, and start nothing else.
-- Only a click or a command sends. No output of a program makes a message by itself, and there are no links whose target isn't the text that is shown.
-- A name in a message can have any byte but a newline in the fields. What goes to a terminal, `log` too, is shown with control characters replaced.
-- A rule file is as good as a program. `include` takes only whole names, and names under `/lib/plumb`, not from the directory that the plumber happens to be in.
+- **Text on the screen comes from anybody.** A click must do nothing that can't be undone, so the rules that come with r9 open and show.
+- Who may write `rules` runs any program as the user; who may write `send` runs what the rules let them; who may read a port or `log` sees each click. So all is the owner's alone, and `none` has no plumber: `/lib/namespace` doesn't mount it for them.
+- What goes to a terminal, `log` too, is shown with control characters and those of 7.3 replaced.
+- A rules file is as good as a program.
+
+### 7.10 The cases
+
+They are the table "The texts" of `reviews/M21-design.md`, and are the tests of T2 with the rules of 7.3. What it leaves open is decided here; `^` is the click, `/w` the directory:
+
+| Text | Does |
+|---|---|
+| `a.rs:12.^`, `a.rs.^`, `ls(1).^` | nothing: the click is on the full stop, after which the word is over |
+| `ls -l`, `12^:30`, with a file `12` there | opens `12` at line 30. A time looks no different |
+| `it's^.rs`, `a b.rs`, `a=b^.rs` | not the file: such names are for a user's own rule |
+| `a.rs:12:5:`, swept | line 12, character 5 |
+| `a.rs^:12-14`, `:12,14`, `:12.5` | line 12 from a window. `acme` finds the lines itself, as it looks first |
+| `a.rs^:/fn main/` | the file, from a window, as the word ends at the blank. `acme` finds the match |
+| a name with U+202E, swept or clicked | nothing, and `log` says why |
+| `a.rs:/it's/^` | the place; the quote is in the value of `addr` and breaks nothing |
+| `x.rs:/a action=showdata/`, swept | one attribute, `addr`, with all of it as its value |
 
 ## 8. Subtasks
 
@@ -323,7 +406,7 @@ Many pages were read through a tool that summarises them, so look at the page it
 | T1 | `lib/plumb`: messages, packed and read in pieces; attributes; fuzzed | |
 | T2 | `lib/plumb`: rules, the match around a click, the actions; a table of cases from this sheet before the code | T1 |
 | T3 | The part of `lib/acme` whose reads wait, made common | |
-| T4 | `plumber`: files, ports, kept messages, limits, `log`; `plumb`, the command, with `-n` | T2, T3 |
+| T4 | `plumber`: files, ports, kept messages, limits, `log`, its post; `plumb`, the command, with `-n`. Tests: a post that is removed and made again has another qid, and a kill frees `one/edit` | T2, T3 |
 | T5 | The rules of r9, `/lib/plumb`, pages | T4 |
 | T6 | `wdir`: `wsys` and `rc`; `/mnt/wsys` for the scripts | |
 | T7 | `Plumb` in the windows' menu | T4, T6 |
@@ -346,7 +429,7 @@ T1, T2, T3 and T6 can go side by side. A desktop check: a click on `x.rs:12:5` i
 
 ## 10. Not verified
 
-- Nobody has reviewed section 7 yet.
+- Section 7 was rewritten on 2026-12-31 after its first review.
 - Whether `acme` in Plan 9 is slower with a plumber was not looked at.
 - That the author of the paper wrote about the plumber later: nothing of his was found, only comments by users.
 - That Rust's compiler counts columns in characters, and what `stack` of r9 prints as path: not looked up.
