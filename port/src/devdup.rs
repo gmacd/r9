@@ -391,7 +391,7 @@ mod tests {
         for fd in 4..NFD {
             assert_eq!(group.alloc(&long, false), Ok(fd));
         }
-        let line = read(&*open("63ctl", OREAD).expect("it opens"), 0, 2 * LINE_MAX);
+        let line = read(&open("63ctl", OREAD).expect("it opens"), 0, 2 * LINE_MAX);
         assert_eq!(line, Ok(format!("63 rw t {}\n", "x".repeat(NAME_LEN))));
     }
 

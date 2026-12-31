@@ -431,7 +431,7 @@ mod tests {
     #[test]
     fn too_many_loads() {
         let mut table = [0u8; (MAX_SEGMENTS + 1) * PHENT_LEN];
-        for (i, entry) in table.chunks_exact_mut(PHENT_LEN).enumerate() {
+        for (i, entry) in table.as_chunks_mut::<PHENT_LEN>().0.iter_mut().enumerate() {
             entry[..4].copy_from_slice(&PT_LOAD.to_le_bytes());
             entry[P_FLAGS..P_FLAGS + 4].copy_from_slice(&PF_X.to_le_bytes());
             let vaddr = UZERO as u64 + i as u64 * 0x1000;

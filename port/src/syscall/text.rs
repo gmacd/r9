@@ -27,7 +27,7 @@ enum Arg {
 use Arg::*;
 
 /// The names of the calls, by their numbers, and what their arguments are.
-const CALLS: [(&str, &[Arg]); 31] = [
+const CALLS: [(&str, &[Arg]); 32] = [
     ("exits", &[Path]),
     ("rfork", &[Hex]),
     ("await", &[Given]),
@@ -59,6 +59,7 @@ const CALLS: [(&str, &[Arg]); 31] = [
     ("alarm", &[Number]),
     ("segattach", &[Number]),
     ("segdetach", &[Hex]),
+    ("exitsall", &[Path]),
 ];
 
 /// Shows a call in one line: the pid, the name of the process, with a dot for a blank, that of the
@@ -268,6 +269,7 @@ mod tests {
             (ALARM, "alarm"),
             (SEGATTACH, "segattach"),
             (SEGDETACH, "segdetach"),
+            (EXITSALL, "exitsall"),
         ];
         assert_eq!(known.len(), CALLS.len());
         for (number, name) in known {

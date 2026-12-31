@@ -303,7 +303,7 @@ mod tests {
         let long = [b'x'; 2 * REPORT_MAX];
         let mut to = [0; REPORT_MAX];
         assert_eq!(Report::Output(&long).write(1, &mut to).len(), REPORT_MAX);
-        for letter in [b'?', b's'] {
+        for letter in *b"?s" {
             let len = Report::Output(b"ab").write(1, &mut to).len();
             to[HASHED] = letter;
             let hash = hash(&to[HASHED..len - 1]).to_le_bytes();

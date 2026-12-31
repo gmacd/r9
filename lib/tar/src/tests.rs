@@ -368,7 +368,7 @@ fn damage_is_passed_over_when_asked() {
         let lost = [&bad[..512], &extra, &[0; 512], &good].concat();
         assert_eq!(names(&lost), ("a b".into(), true), "the name of a lost header went on");
         let unended = [&good[..], &bad[..512]].concat();
-        assert_eq!(names(&unended).1, false, "the end came before the damage");
+        assert!(!names(&unended).1, "the end came before the damage");
     }
     let mut again = [&bad[..512], &[0; 512], &good[..1024]].concat();
     let mut reader = Reader::new(Bytes { bytes: &again, piece: 512, can_skip: false }, true);

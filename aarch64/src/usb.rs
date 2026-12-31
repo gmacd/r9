@@ -2374,7 +2374,8 @@ mod tests {
     /// halted.  The limits are those that the documentation adds up.
     #[test]
     fn a_reset_that_is_not_certain_is_an_error() {
-        let failures: [(fn(&mut Inner), &str, u64, usize); 3] = [
+        type Failure = (fn(&mut Inner), &'static str, u64, usize);
+        let failures: [Failure; 3] = [
             (|inner| inner.never_halts = true, "it doesn't halt", 100_000_000, 0),
             (|inner| inner.is_gone = true, "it doesn't halt", 100_000_000, 0),
             (

@@ -35,6 +35,10 @@ user since.
 So a login or a program of
 .IR none 's
 needs a mount of its own.
+.PP
+Files can be only for appending, for one opening at a time, or marked as temporary, as
+.IR chmod (1)
+sets it.
 .TP
 .BI -m " megabytes"
 Let them take so much memory, and not 64.

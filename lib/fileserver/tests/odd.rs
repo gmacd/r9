@@ -1,6 +1,5 @@
 //! Requests that are refused, odd ones, and what is left after them, asked of a server of
-//! files in memory and of one of files on a disk; and what only the disk has: files to
-//! append to, for one fid at a time, and reads that fail.
+//! files in memory and of one of files on a disk; and what only the disk has: reads that fail.
 
 mod common;
 
@@ -8,10 +7,11 @@ use common::client::*;
 use common::disk::{BLOCKS, Disk};
 use diskfs::*;
 use fileserver::{
-    ERR_EXCL, ERR_FIDUSED, ERR_NOFID, ERR_OPENMODE, ERR_TOOMANY as ERR_FIDS, NFID, Tree, serve,
+    ERR_APPEND, ERR_EXCL, ERR_FIDUSED, ERR_NOFID, ERR_OPENMODE, ERR_TOOMANY as ERR_FIDS, NFID,
+    Tree, serve,
 };
 use ninep::msg::{NOFID, NOTAG, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, R, T, VERSION};
-use ninep::{DMAPPEND, DMDIR, DMEXCL, Stat};
+use ninep::{DMAPPEND, DMDIR, DMEXCL, DMTMP, QTAPPEND, Stat};
 
 const KEEP: Stat<'static> = Stat::unchanged();
 
@@ -193,20 +193,47 @@ fn a_message_that_makes_no_sense_is_answered() {
 /// a write to it goes.
 #[test]
 fn a_file_to_append_to_is_neither_emptied_nor_written_elsewhere() {
-    let mut client = Client::new(Disk::formatted(BLOCKS).mount());
-    client.time.set(10);
-    client.create(1, "log", DMAPPEND | 0o666, OWRITE);
-    client.write(1, u64::MAX, b"one");
-    client.time.set(20);
-    client.walk(0, 2, &["log"]);
-    let before = client.stat(1);
-    client.ok(T::Open { fid: 2, mode: OWRITE | OTRUNC });
-    assert_eq!((client.stat(1), client.mtime(1)), (before, 10));
-    client.write(2, 0, b"two");
-    client.ok(T::Clunk { fid: 2 });
-    client.walk(0, 2, &["log"]);
-    client.ok(T::Open { fid: 2, mode: OREAD });
-    assert_eq!(client.read(2, 0, 100), b"onetwo");
+    fn run<F: Tree>(client: &mut Client<F>) {
+        client.time.set(10);
+        client.create(1, "log", DMAPPEND | 0o666, OWRITE);
+        client.write(1, u64::MAX, b"one");
+        client.time.set(20);
+        client.walk(0, 2, &["log"]);
+        let before = client.stat(1);
+        client.ok(T::Open { fid: 2, mode: OWRITE | OTRUNC });
+        assert_eq!((client.stat(1), client.mtime(1)), (before, 10));
+        client.write(2, 0, b"two");
+        client.refused(T::Wstat { fid: 2, stat: Stat { length: 0, ..KEEP } }, ERR_APPEND);
+        client.ok(T::Clunk { fid: 2 });
+        client.walk(0, 2, &["log"]);
+        client.ok(T::Open { fid: 2, mode: OREAD });
+        assert_eq!(client.read(2, 0, 100), b"onetwo");
+        assert_eq!(client.stat(2).0.ty, QTAPPEND);
+        client.ok(T::Wstat { fid: 2, stat: Stat { mode: 0o666, ..KEEP } });
+        client.write(1, 0, b"T");
+        assert_eq!(client.read(2, 0, 100), b"Tnetwo");
+    }
+    both!(run);
+}
+
+/// One fid at a time has a file for exclusive use, and the mark comes and goes by a wstat.
+#[test]
+fn a_file_for_exclusive_use_has_one_fid() {
+    fn run<F: Tree>(client: &mut Client<F>) {
+        let mode = DMEXCL | DMTMP | 0o666;
+        client.create(1, "lock", mode, OWRITE);
+        assert_eq!(client.stat(1).0.ty, (mode >> 24) as u8);
+        client.walk(0, 2, &["lock"]);
+        client.refused(T::Open { fid: 2, mode: OREAD }, ERR_EXCL);
+        client.ok(T::Wstat { fid: 1, stat: Stat { mode: DMTMP | 0o666, ..KEEP } });
+        client.ok(T::Open { fid: 2, mode: OREAD });
+        client.ok(T::Clunk { fid: 2 });
+        client.ok(T::Wstat { fid: 1, stat: Stat { mode, ..KEEP } });
+        client.ok(T::Clunk { fid: 1 });
+        client.walk(0, 2, &["lock"]);
+        client.ok(T::Open { fid: 2, mode: OREAD });
+    }
+    both!(run);
 }
 
 /// The one fid that has a file for exclusive use lets go of it however it ends.

@@ -25,7 +25,13 @@
 //! `selftest crowd` runs only the checks of many processes at once, which the kernel has done
 //! before there is a shell.  From a shell it leaves the shell's `/tmp` as it is.
 //!
+//! `selftest storm` ends programs of many threads in several ways at once, 200 times or as often as a
+//! number after it says.  It reads the disks and writes nothing there.
+//!
 //! `selftest cost` checks nothing: it prints what a call takes, for the board.
+//!
+//! `selftest saves` runs only the check of who can save over a file, with which program, and
+//! prints what it finds.
 //!
 //! `selftest dir` runs only the checks of the commands, in `dir`, an empty directory such as
 //! the root of a disk that is mounted.
@@ -36,6 +42,9 @@
 
 extern crate alloc;
 
+#[allow(dead_code)]
+#[path = "../../acme/src/disk.rs"]
+mod acmedisk;
 mod breaks;
 mod broken;
 mod commands;
@@ -53,6 +62,7 @@ mod interrupt;
 mod menus;
 mod notes;
 mod ramfs;
+mod saves;
 mod scripts;
 mod segments;
 mod shares;
@@ -60,6 +70,7 @@ mod shell;
 mod stacks;
 mod steps;
 mod stops;
+mod storm;
 mod texts;
 mod threads;
 mod times;
@@ -68,6 +79,17 @@ mod usb;
 mod users;
 mod vectors;
 mod windows;
+
+/// What `acme`'s calls for files need of its processes.
+mod processes {
+    pub fn begin_alarm(ms: u64) {
+        libr9::alarm(ms);
+    }
+
+    pub fn end_alarm() {
+        libr9::alarm(0);
+    }
+}
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::hint::black_box;
@@ -301,6 +323,8 @@ extern "C" fn main() {
         Some(usb::INPUT) => return usb::check_input(),
         Some(crashes::CRASH) => crashes::crash_now(),
         Some(cost::COST) => return cost::print(),
+        Some(storm::STORM) => return storm::check(libr9::args().nth(2)),
+        Some(saves::SAVES) => return saves::check(true),
         Some(crowd::CROWD) => {
             libr9::change_groups(libr9::RFCNAMEG).unwrap_or_else(|err| libr9::fail("rfork", err));
             ramfs::watch_from(libr9::own_pid().unwrap_or_else(|err| libr9::fail("pid", err)));
@@ -413,6 +437,7 @@ fn check_all() {
     forks::check();
     threads::check();
     users::check();
+    saves::check(false);
     texts::check();
     inspect::check();
     stops::check();

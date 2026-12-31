@@ -23,6 +23,9 @@ struct Window {
     is_open: bool,
 }
 
+/// What a run of commands gives.
+type Done = Result<Option<Shell<usize>>, Failure<Error>>;
+
 /// An editor whose windows are numbered from 0.
 #[derive(Default)]
 struct Editor {
@@ -56,11 +59,7 @@ impl Editor {
         text.slices(0..text.len()).concat()
     }
 
-    fn run(
-        &mut self,
-        source: &[u8],
-        id: usize,
-    ) -> (Result<Option<Shell<usize>>, Failure<Error>>, Vec<u8>) {
+    fn run(&mut self, source: &[u8], id: usize) -> (Done, Vec<u8>) {
         let mut patterns = std::mem::take(&mut self.patterns);
         let mut out = vec![];
         let done = run(source, self, Some(id), &mut patterns, &mut out);

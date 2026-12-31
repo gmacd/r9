@@ -110,7 +110,7 @@ fn open(mode: u8) -> impl Fn(u32) -> T<'static> {
 }
 
 fn wstat(stat: Stat<'static>) -> impl Fn(u32) -> T<'static> {
-    move |fid| T::Wstat { fid, stat: stat.clone() }
+    move |fid| T::Wstat { fid, stat }
 }
 
 fn denied<U>() -> Result<U, String> {
@@ -494,7 +494,7 @@ fn a_wstat_needs_the_right_to_each_change() {
             set(&mut client, &["f"], Stat { length: 4, ..KEEP });
             let before = look(&mut client, &["f"]);
             client.walk(user, TRY, &["f"]);
-            let result = ask(&mut client, T::Wstat { fid: TRY, stat: stat.clone() });
+            let result = ask(&mut client, T::Wstat { fid: TRY, stat });
             assert_eq!(result.is_ok(), granted.contains(&user), "{stat:?} {user}: {result:?}");
             if result.is_err() || granted.len() == USERS.len() {
                 assert_eq!(look(&mut client, &["f"]), before, "{stat:?} {user}");
@@ -543,7 +543,7 @@ fn a_leader_gives_a_file_only_from_and_to_a_group_they_lead() {
     let to_dev = Stat { gid: "dev", ..KEEP };
     for user in [CAT, BOB, DAN] {
         put(&mut client, &["f"], "ann", "all", 0o660);
-        assert_eq!(try_at(&mut client, user, &["f"], wstat(to_dev.clone())), denied());
+        assert_eq!(try_at(&mut client, user, &["f"], wstat(to_dev)), denied());
         let mode = wstat(Stat { mode: 0o600, ..KEEP });
         let want = if user == CAT { denied() } else { Ok(()) };
         assert_eq!(try_at(&mut client, user, &["f"], mode), want);
@@ -738,4 +738,14 @@ fn the_groups_change_with_their_file() {
     assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), denied());
     client.ok(T::Attach { fid: 40, afid: NOFID, uname: "bob", aname: "" });
     assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), Ok(()));
+}
+
+/// Anybody who gets to a file may ask that it be brought to the disk.
+#[test]
+fn a_wstat_that_changes_nothing_needs_no_permission() {
+    let mut client = new_client();
+    put(&mut client, &["f"], "ann", "dev", 0);
+    for user in NONE..=ZED {
+        assert_eq!(try_at(&mut client, user, &["f"], wstat(KEEP)), Ok(()), "{user}");
+    }
 }
