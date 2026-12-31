@@ -242,7 +242,7 @@ impl Client {
     /// Have replies come that waited for the user.
     fn answer(&mut self) -> Vec<(u16, Reply)> {
         let mut out = vec![];
-        self.server.answer(&mut self.user.session, &mut out);
+        self.server.answer(&mut self.user.session, &mut self.user.disk, &mut out);
         replies(&out)
     }
 
@@ -947,7 +947,7 @@ fn the_end_of_the_files_leaves_the_windows_to_the_user() {
     client.echo("1", &format!("{}/addr", id.0)).unwrap();
     let request = T::Read { fid: event, offset: 0, count: 10 };
     assert_eq!(client.ask_as(700, &request), []);
-    client.server.end(&mut client.user.session);
+    client.server.end(&mut client.user.session, &mut client.user.disk);
     assert_eq!(client.answer(), []);
     assert!(client.user.session.editor.watches.is_empty());
     client.click(TextId::Body(id), 1, 2);

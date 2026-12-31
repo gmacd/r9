@@ -153,9 +153,9 @@ impl Programs {
     }
 
     /// Have the editor's files be there no longer, or say why they aren't.
-    fn give_up(&mut self, why: Error, session: &mut Session) {
+    fn give_up(&mut self, why: Error, session: &mut Session, disk: &mut Disk) {
         if let Ok(files) = &mut self.files {
-            files.end(session);
+            files.end(session, disk);
             self.is_held = true;
         }
         self.files = Err(why);
@@ -165,16 +165,16 @@ impl Programs {
     }
 
     /// Reply to requests that waited for what has happened now.
-    pub fn answer(&mut self, session: &mut Session) {
-        let result = self.files.as_mut().map_or(Ok(()), |files| files.answer(session));
+    pub fn answer(&mut self, session: &mut Session, disk: &mut Disk) {
+        let result = self.files.as_mut().map_or(Ok(()), |files| files.answer(session, disk));
         if let Err(why) = result {
-            self.give_up(why, session);
+            self.give_up(why, session, disk);
         }
     }
 
     /// Look for commands whose keeper has been killed, if it is time for that, and end them.  One
     /// that ended by itself has said so before the next look.
-    pub fn look(&mut self, session: &mut Session) {
+    pub fn look(&mut self, session: &mut Session, disk: &mut Disk) {
         let now = libr9::nsec();
         if now < self.look_at {
             return;
@@ -182,8 +182,8 @@ impl Programs {
         self.look_at = now + LOOK;
         match &self.files {
             Ok(files) if files.is_served() => {}
-            Ok(_) => self.give_up("what reads requests has ended".into(), session),
-            Err(why) => self.give_up(*why, session),
+            Ok(_) => self.give_up("what reads requests has ended".into(), session, disk),
+            Err(why) => self.give_up(*why, session, disk),
         }
         let lost = session
             .commands()
@@ -211,7 +211,7 @@ impl Programs {
             return Ok(true);
         }
         self.carry_out(session);
-        self.answer(session);
+        self.answer(session, disk);
         Ok(false)
     }
 
@@ -232,7 +232,7 @@ impl Programs {
                 (Some((_, Report::Message(message))), Ok(files)) => {
                     match files.request(message, session, disk) {
                         Ok(is_last) => is_end = is_last,
-                        Err(why) => self.give_up(why, session),
+                        Err(why) => self.give_up(why, session, disk),
                     }
                 }
                 (Some((id, report)), _) => session.take_report(id, report),

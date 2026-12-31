@@ -74,6 +74,12 @@ impl From<&str> for Error {
     }
 }
 
+impl AsRef<str> for Error {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 impl PartialEq<str> for Error {
     fn eq(&self, text: &str) -> bool {
         self.as_str() == text

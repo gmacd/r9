@@ -28,6 +28,7 @@ version = "0.1.0"
 dependencies = [
  "command",
  "edittext",
+ "fileserver",
  "font",
  "input",
  "ninep",

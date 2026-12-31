@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 command = { path = "../command" }
 edittext = { path = "../edittext" }
+fileserver = { path = "../fileserver" }
 font = { path = "../font" }
 input = { path = "../input" }
 ninep = { path = "../ninep" }

@@ -163,8 +163,8 @@ fn serve(
         }
         session.share_snarf(disk);
         programs.carry_out(session);
-        programs.look(session);
-        programs.answer(session);
+        programs.look(session, disk);
+        programs.answer(session, disk);
         let end = libr9::nsec() + MOMENT;
         while programs.is_waiting() {
             if programs.hear(session, disk)? {

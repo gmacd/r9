@@ -47,17 +47,14 @@
 //!
 //! The manual page has no `draw`, `mouse` and the like, and they aren't here.
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use command::{ERR_NOMEM, Error as Reason};
-use ninep::msg::{
-    MAXWELEM, NOFID, NOTAG, OEXEC, OREAD, OTRUNC, OWRITE, Qids, R, T, VERSION, max_data,
-    message_len,
-};
+use fileserver::{ERR_PERM, Live, LiveServer, Outcome, add_stat};
+use ninep::msg::OWRITE;
 use ninep::{DMDIR, QTDIR, Qid, Stat};
 
 use crate::commands::Tail;
@@ -72,45 +69,18 @@ use crate::session::{Files, Session};
 /// [`Report`](crate::Report).
 pub const MSIZE: usize = OUTPUT_MAX;
 
-/// The smallest limit on messages that a client may ask for.
-/// Every reply but that of a read goes in it.
-const MSIZE_MIN: usize = 512;
-
-/// The most fids at once.
-const NFID: usize = 4096;
-
-/// The most reads of events that wait.  The kernel can have 256 requests unanswered.
-const WAITING_MAX: usize = 128;
-
 /// The most windows that programs can make, as many as a dump can have.
 pub(crate) const WINDOWS_MAX: usize = 1000;
 
 /// The most bytes that are kept for all files that were read from their start.
 const SAID_MAX: usize = 32 << 20;
 
-const HEADER: usize = 7;
-
-const ERR_TAG: &str = "bad tag";
-const ERR_MSIZE: &str = "message size too small";
-const ERR_NOVERSION: &str = "no version agreed";
-const ERR_NOAUTH: &str = "authentication not required";
 const ERR_SPEC: &str = "bad attach specifier";
-const ERR_NOFID: &str = "unknown fid";
-const ERR_FIDUSED: &str = "fid in use";
-const ERR_TOOMANY: &str = "too many fids";
-const ERR_OPEN: &str = "fid already open";
-const ERR_ACCESS: &str = "fid not open for that";
-const ERR_OPENMODE: &str = "bad open mode";
 const ERR_NOENT: &str = "file does not exist";
 const ERR_NOTDIR: &str = "not a directory";
-const ERR_PERM: &str = "permission denied";
-const ERR_DIROFFSET: &str = "bad offset in directory";
-const ERR_COUNT: &str = "count too small for a directory entry";
-const ERR_WAITING: &str = "too many reads wait";
 pub(crate) const ERR_WINDOWS: &str = "too many windows";
 const ERR_LONG: &str = "too many messages in one write";
 const ERR_SAID: &str = "too much is being read";
-const ERR_CLOSED: &str = "file was closed";
 
 /// The files of a window, in the order its directory lists them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -207,14 +177,10 @@ impl Node {
     }
 }
 
-struct Fid {
-    node: Node,
+/// What the editor keeps for a fid.
+struct State {
     /// The directory of the command, or nothing.
     dir: Rc<str>,
-    mode: Option<u8>,
-    /// Where the last read of a directory ended, in bytes, and what comes next there.
-    offset: u64,
-    next: u64,
     /// What the file said when it was read from its start.
     said: Option<Vec<u8>>,
     /// The start of a character of which more is to come.
@@ -223,76 +189,48 @@ struct Fid {
     is_heard: bool,
 }
 
-impl Fid {
-    fn new(node: Node, dir: Rc<str>) -> Fid {
-        Fid {
-            node,
-            dir,
-            mode: None,
-            offset: 0,
-            next: 0,
-            said: None,
-            tail: Tail::default(),
-            is_heard: false,
-        }
+impl State {
+    fn new(dir: Rc<str>) -> State {
+        State { dir, said: None, tail: Tail::default(), is_heard: false }
     }
 }
 
-/// A read of `event` whose reply waits.
-struct Waiting {
-    tag: u16,
-    fid: u32,
-    window: WindowId,
-    count: usize,
+/// What programs have, but for their fids.
+#[derive(Default)]
+struct Held {
+    controls: Vec<Control>,
+    /// The bytes that are kept for all files that were read from their start.
+    said: usize,
+    /// Whether the request has the editor end.
+    is_end: bool,
+}
+
+/// The server of one connection.
+pub struct Server {
+    fids: LiveServer<Node, State>,
+    held: Held,
+}
+
+impl Default for Server {
+    fn default() -> Server {
+        Server { fids: LiveServer::new(MSIZE), held: Held::default() }
+    }
 }
 
 #[cfg(test)]
 impl Server {
     /// The tags of the reads that wait.
     pub(crate) fn waiting(&self) -> impl Iterator<Item = u16> {
-        self.waiting.iter().map(|waiting| waiting.tag)
-    }
-}
-
-/// The server of one connection.
-pub struct Server {
-    fids: BTreeMap<u32, Fid>,
-    controls: Vec<Control>,
-    waiting: Vec<Waiting>,
-    msize: usize,
-    has_version: bool,
-    /// Whether the request has the editor end.
-    is_end: bool,
-}
-
-impl Default for Server {
-    fn default() -> Server {
-        Server {
-            fids: BTreeMap::new(),
-            controls: Vec::new(),
-            waiting: Vec::new(),
-            msize: MSIZE,
-            has_version: false,
-            is_end: false,
-        }
+        self.fids.waiting()
     }
 }
 
 impl Server {
     /// Let go of all that programs have, as nothing comes from them any more: buttons 2 and 3 do
     /// again what they do in each window.
-    pub fn end(&mut self, session: &mut Session) {
-        self.close_all(session);
-        self.controls.drain(..).for_each(|mut control| control.end(&mut session.editor));
-        self.has_version = false;
-    }
-
-    /// Close every fid, and answer nothing.
-    fn close_all(&mut self, session: &mut Session) {
-        self.waiting.clear();
-        while let Some((&fid, _)) = self.fids.first_key_value() {
-            let _ = self.close(fid, session, &mut Vec::new());
-        }
+    pub fn end(&mut self, session: &mut Session, files: &mut impl Files) {
+        self.fids.end(&mut Served { held: &mut self.held, session, files });
+        self.held.controls.drain(..).for_each(|mut control| control.end(&mut session.editor));
     }
 
     /// Take the request `message`, add the replies that there are now to `out`, one after the
@@ -305,208 +243,74 @@ impl Server {
         files: &mut impl Files,
         out: &mut Vec<u8>,
     ) -> Result<bool, &'static str> {
-        if message_len(message)? != message.len() {
-            return Err(ninep::ERR_BADLEN);
-        }
-        let tag = u16::from_le_bytes([message[HEADER - 2], message[HEADER - 1]]);
-        let mut data = Vec::new();
-        self.is_end = false;
-        let answer = match T::decode(message) {
-            Ok((tag, request)) => self.reply(tag, &request, session, files, &mut data, out),
-            Err(why) => Err(why.into()),
-        };
-        match answer {
-            Ok(Some(reply)) => put(tag, &reply, out),
-            Ok(None) => {}
-            Err(why) => put(tag, &R::Error { name: why.as_str() }, out),
-        }
-        self.answer(session, out);
-        Ok(self.is_end)
+        self.held.is_end = false;
+        let served = &mut Served { held: &mut self.held, session, files };
+        self.fids.request(message, served, out)?;
+        self.answer(session, files, out);
+        Ok(self.held.is_end)
     }
 
     /// Add the replies to reads that waited for what has happened to `out`.
-    pub fn answer(&mut self, session: &mut Session, out: &mut Vec<u8>) {
+    pub fn answer(&mut self, session: &mut Session, files: &mut impl Files, out: &mut Vec<u8>) {
         let editor = &mut session.editor;
-        self.controls.retain_mut(|control| {
+        self.held.controls.retain_mut(|control| {
             let is_there = editor.desk.window(control.window).is_ok();
             if !is_there {
                 control.end(editor);
             }
             is_there
         });
-        self.waiting.retain(|waiting| {
-            let is_due = has_events(editor, waiting.window);
-            if is_due {
-                let mut data = Vec::new();
-                match read_events(editor, waiting.window, waiting.count, &mut data) {
-                    Ok(()) => put(waiting.tag, &R::Read { data: &data }, out),
-                    Err(why) => put(waiting.tag, &R::Error { name: why.as_str() }, out),
-                }
-            }
-            !is_due
-        });
+        let served = &mut Served { held: &mut self.held, session, files };
+        self.fids.answer(served, out);
     }
+}
 
-    /// The reply to `request`, or none when it waits.  What a read gives is put in `data`, and
-    /// replies to others that waited go to `out`.
-    fn reply<'a>(
-        &mut self,
-        tag: u16,
-        request: &T<'_>,
-        session: &mut Session,
-        files: &mut impl Files,
-        data: &'a mut Vec<u8>,
-        out: &mut Vec<u8>,
-    ) -> Result<Option<R<'a>>, Reason> {
-        if tag == NOTAG && !matches!(request, T::Version { .. }) {
-            return Err(ERR_TAG.into());
-        }
-        let reply = match *request {
-            T::Version { msize, version } => self.version(msize, version, session)?,
-            T::Auth { .. } => return Err(ERR_NOAUTH.into()),
-            T::Attach { fid, afid, aname, .. } => self.attach(fid, afid, aname)?,
-            T::Flush { oldtag } => {
-                self.waiting.retain(|waiting| waiting.tag != oldtag);
-                R::Flush
-            }
-            T::Walk { fid, newfid, ref names } => {
-                self.walk(fid, newfid, names.as_slice(), session)?
-            }
-            T::Open { fid, mode } => self.open(fid, mode, session)?,
-            T::Wstat { fid, stat } if stat == Stat::unchanged() => {
-                self.fid(fid)?;
-                R::Wstat
-            }
-            T::Create { .. } | T::Wstat { .. } => return Err(ERR_PERM.into()),
-            T::Read { fid, offset, count } => {
-                let count = count.min(max_data(self.msize as u32)) as usize;
-                if !self.read(tag, fid, offset, count, session, data)? {
-                    return Ok(None);
-                }
-                R::Read { data }
-            }
-            T::Write { fid, data, .. } => {
-                self.write(fid, data, session, files)?;
-                R::Write { count: data.len() as u32 }
-            }
-            T::Clunk { fid } => {
-                self.close(fid, session, out)?;
-                R::Clunk
-            }
-            T::Remove { fid } => {
-                self.close(fid, session, out)?;
-                return Err(ERR_PERM.into());
-            }
-            T::Stat { fid } => {
-                let node = self.fid(fid)?.node;
-                add_stat(node, &session.editor, data)?;
-                R::Stat { stat: Stat::decode(data)? }
-            }
-        };
-        Ok(Some(reply))
-    }
+/// The files of the editor, for one request.
+struct Served<'a, F> {
+    held: &'a mut Held,
+    session: &'a mut Session,
+    files: &'a mut F,
+}
 
-    fn fid(&self, fid: u32) -> Result<&Fid, Reason> {
-        self.fids.get(&fid).ok_or_else(|| ERR_NOFID.into())
-    }
+impl<F: Files> Live for Served<'_, F> {
+    type Node = Node;
+    type State = State;
+    type Error = Reason;
 
-    fn closed_fid(&self, fid: u32) -> Result<&Fid, Reason> {
-        let fid = self.fid(fid)?;
-        if fid.mode.is_some() { Err(ERR_OPEN.into()) } else { Ok(fid) }
-    }
-
-    /// The open `fid`, which must not be open in the mode `not`.
-    fn open_fid(&mut self, fid: u32, not: u8) -> Result<&mut Fid, Reason> {
-        let fid = self.fids.get_mut(&fid).ok_or(ERR_NOFID)?;
-        match fid.mode {
-            Some(mode) if mode & 3 != not => Ok(fid),
-            _ => Err(ERR_ACCESS.into()),
-        }
-    }
-
-    fn check_new_fid(&self, fid: u32) -> Result<(), Reason> {
-        if fid == NOFID || self.fids.contains_key(&fid) {
-            return Err(ERR_FIDUSED.into());
-        }
-        if self.fids.len() >= NFID { Err(ERR_TOOMANY.into()) } else { Ok(()) }
-    }
-
-    /// Start again with no fids and no requests, none of which is answered.
-    fn version(
-        &mut self,
-        msize: u32,
-        version: &str,
-        session: &mut Session,
-    ) -> Result<R<'static>, Reason> {
-        self.close_all(session);
-        (self.has_version, self.msize) = (false, MSIZE);
-        let msize = MSIZE.min(msize as usize);
-        if version != VERSION {
-            return Ok(R::Version { msize: msize as u32, version: "unknown" });
-        }
-        if msize < MSIZE_MIN {
-            return Err(ERR_MSIZE.into());
-        }
-        (self.has_version, self.msize) = (true, msize);
-        Ok(R::Version { msize: msize as u32, version: VERSION })
-    }
-
-    fn attach(&mut self, fid: u32, afid: u32, dir: &str) -> Result<R<'static>, Reason> {
-        if !self.has_version {
-            return Err(ERR_NOVERSION.into());
-        }
-        if afid != NOFID {
-            return Err(ERR_NOAUTH.into());
-        }
-        self.check_new_fid(fid)?;
+    fn attach(&mut self, _user: &str, dir: &str) -> Result<(Node, State), Reason> {
         let is_path = dir.starts_with(['/', '#']) && names::resolve("/", dir.as_bytes()).is_ok();
         if !dir.is_empty() && !is_path {
             return Err(ERR_SPEC.into());
         }
-        self.fids.insert(fid, Fid::new(Node::Root, dir.into()));
-        Ok(R::Attach { qid: Node::Root.qid() })
+        Ok((Node::Root, State::new(dir.into())))
     }
 
-    fn walk(
-        &mut self,
-        fid: u32,
-        newfid: u32,
-        names: &[&str],
-        session: &Session,
-    ) -> Result<R<'static>, Reason> {
-        let from = self.closed_fid(fid)?;
-        let (mut node, dir) = (from.node, Rc::clone(&from.dir));
-        if newfid != fid {
-            self.check_new_fid(newfid)?;
-        }
-        let mut qids = [Qid::default(); MAXWELEM];
-        let mut walked = 0;
-        for name in names {
-            match step(node, name, &session.editor) {
-                Ok(next) => node = next,
-                Err(why) if walked == 0 => return Err(why.into()),
-                Err(_) => break,
-            }
-            qids[walked] = node.qid();
-            walked += 1;
-        }
-        if walked == names.len() {
-            self.fids.insert(newfid, Fid::new(node, dir));
-        }
-        Ok(R::Walk { qids: Qids::new(&qids[..walked])? })
+    fn walked(&self, from: &State) -> State {
+        State::new(Rc::clone(&from.dir))
     }
 
-    fn open(&mut self, fid: u32, mode: u8, session: &mut Session) -> Result<R<'static>, Reason> {
-        let mut node = self.closed_fid(fid)?.node;
-        let access = mode & 3;
-        if mode & !(3 | OTRUNC) != 0 || access == OEXEC {
-            return Err(ERR_OPENMODE.into());
-        }
-        let (reads, writes) = node.access();
-        if access != OWRITE && !reads || (access != OREAD || mode & OTRUNC != 0) && !writes {
-            return Err(ERR_PERM.into());
-        }
-        let editor = &mut session.editor;
+    fn qid(&self, node: Node) -> Qid {
+        node.qid()
+    }
+
+    fn step(&self, node: Node, name: &str) -> Result<Node, Reason> {
+        Ok(step(node, name, &self.session.editor)?)
+    }
+
+    fn child(&self, dir: Node, next: u64) -> Result<Option<(Node, u64)>, Reason> {
+        child(dir, next, &self.session.editor)
+    }
+
+    fn stat(&self, node: Node, data: &mut Vec<u8>) -> Result<(), Reason> {
+        stat(node, &self.session.editor, data)
+    }
+
+    fn access(&self, node: Node) -> (bool, bool) {
+        node.access()
+    }
+
+    fn open(&mut self, mut node: Node, _state: &mut State, mode: u8) -> Result<Node, Reason> {
+        let editor = &mut self.session.editor;
         let is_new = matches!(node, Node::NewFile(_));
         if let Node::NewFile(kind) = node {
             if editor.windows().count() >= WINDOWS_MAX {
@@ -519,8 +323,8 @@ impl Server {
         }
         if let Node::File(id, kind) = node {
             let opened = match kind {
-                Kind::Event if access != OWRITE => editor.watch(id),
-                Kind::Ctl => control(&mut self.controls, id).map(|control| {
+                Kind::Event if mode & 3 != OWRITE => editor.watch(id),
+                Kind::Ctl => control(&mut self.held.controls, id).map(|control| {
                     if control.opens == 0 {
                         control.end_limit(editor);
                     }
@@ -536,168 +340,138 @@ impl Server {
             }
         }
         if is_new {
-            session.tell_changes(Origin::File);
+            self.session.tell_changes(Origin::File);
         }
-        let fid = self.fids.get_mut(&fid).ok_or(ERR_NOFID)?;
-        (fid.node, fid.mode) = (node, Some(mode));
-        Ok(R::Open { qid: node.qid(), iounit: max_data(self.msize as u32) })
+        Ok(node)
     }
 
-    /// Let go of `fid`, and write what it held back.
-    fn close(&mut self, fid: u32, session: &mut Session, out: &mut Vec<u8>) -> Result<(), Reason> {
-        let mut closed = self.fids.remove(&fid).ok_or(ERR_NOFID)?;
-        self.waiting.retain(|waiting| {
-            let is_other = waiting.fid != fid;
-            if !is_other {
-                put(waiting.tag, &R::Error { name: ERR_CLOSED }, out);
-            }
-            is_other
-        });
-        let Some(mode) = closed.mode else { return Ok(()) };
-        if !closed.tail.is_empty() {
-            let tail = core::mem::take(&mut closed.tail);
-            if let Node::File(id, Kind::Data | Kind::Xdata) = closed.node
-                && let Ok(control) = control(&mut self.controls, id)
-            {
-                let _ = control.leave_addr(&mut session.editor);
-            }
-            let _ = self.write_text(&mut closed, tail.bytes(), session);
-            session.tell_changes(origin(closed.node));
-        }
-        match closed.node {
-            Node::File(id, Kind::Event) if mode & 3 != OWRITE => session.editor.unwatch(id),
-            Node::File(id, Kind::Ctl) => {
-                if let Some(control) = self.controls.iter_mut().find(|held| held.window == id) {
-                    control.opens = control.opens.saturating_sub(1);
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Put up to `count` bytes of `fid` from `offset` on in `data`, and return true, or have the
-    /// read, whose tag is `tag`, wait.
     fn read(
         &mut self,
-        tag: u16,
-        fid: u32,
+        node: Node,
+        state: &mut State,
         offset: u64,
         count: usize,
-        session: &mut Session,
         data: &mut Vec<u8>,
-    ) -> Result<bool, Reason> {
-        let number = fid;
-        let fid = self.open_fid(fid, OWRITE)?;
-        let node = fid.node;
-        if node.is_dir() {
-            return read_dir(fid, offset, count, &session.editor, data).map(|()| true);
-        }
+    ) -> Result<Outcome, Reason> {
+        let editor = &mut self.session.editor;
         match node {
-            Node::File(id, Kind::Event) => {
-                if count == 0 {
-                    return Ok(true);
+            Node::File(id, Kind::Event) if count > 0 => {
+                if editor.desk.window(id).is_ok() && !editor.has_events(id) {
+                    return Ok(Outcome::Waits);
                 }
-                let is_first = self.waiting.iter().all(|waiting| waiting.window != id);
-                if is_first && has_events(&session.editor, id) {
-                    read_events(&mut session.editor, id, count, data)?;
-                    return Ok(true);
-                }
-                if self.waiting.len() >= WAITING_MAX {
-                    return Err(ERR_WAITING.into());
-                }
-                self.waiting.push(Waiting { tag, fid: number, window: id, count });
-                return Ok(false);
+                read_events(editor, id, count, data)?;
             }
             Node::File(id, kind @ (Kind::Data | Kind::Xdata)) => {
-                let control = control(&mut self.controls, id)?;
-                session.editor.desk.window(id)?;
-                control.read_data(&mut session.editor, count, kind == Kind::Xdata, data)?;
+                let control = control(&mut self.held.controls, id)?;
+                editor.desk.window(id)?;
+                control.read_data(editor, count, kind == Kind::Xdata, data)?;
             }
             Node::File(id, Kind::Body) => {
-                read_text(&session.editor, TextId::Body(id), offset, count, data)?;
+                read_text(editor, TextId::Body(id), offset, count, data)?;
             }
-            Node::File(id, Kind::Tag) => {
-                read_text(&session.editor, TextId::Tag(id), offset, count, data)?;
-            }
+            Node::File(id, Kind::Tag) => read_text(editor, TextId::Tag(id), offset, count, data)?,
             Node::Index | Node::File(_, Kind::Ctl | Kind::Addr) => {
-                if offset == 0 || fid.said.is_none() {
-                    fid.said = None;
-                    let mut said = Vec::new();
-                    match node {
-                        Node::File(id, Kind::Ctl) => {
-                            said.extend_from_slice(session.said_ctl(id)?.as_bytes());
-                        }
-                        Node::File(id, _) => {
-                            session.editor.desk.window(id)?;
-                            let control = control(&mut self.controls, id)?;
-                            said.extend_from_slice(control.said_addr(&session.editor)?.as_bytes());
-                        }
-                        _ => session.list_windows(&mut said)?,
-                    }
-                    let kept = self.fids.values().filter_map(|fid| fid.said.as_ref());
-                    if kept.map(Vec::capacity).sum::<usize>() + said.len() > SAID_MAX {
+                if offset == 0 || state.said.is_none() {
+                    self.held.forget_said(state);
+                    let said = self.said(node)?;
+                    if self.held.said + said.capacity() > SAID_MAX {
                         return Err(ERR_SAID.into());
                     }
-                    self.open_fid(number, OWRITE)?.said = Some(said);
+                    self.held.said += said.capacity();
+                    state.said = Some(said);
                 }
-                let said = self.fid(number)?.said.as_deref().unwrap_or_default();
+                let said = state.said.as_deref().unwrap_or_default();
                 let start = usize::try_from(offset).unwrap_or(usize::MAX).min(said.len());
                 let end = start.saturating_add(count).min(said.len());
                 data.extend_from_slice(&said[start..end]);
             }
             _ => {}
         }
-        Ok(true)
+        Ok(Outcome::Done)
     }
 
-    fn write(
-        &mut self,
-        fid: u32,
-        bytes: &[u8],
-        session: &mut Session,
-        files: &mut impl Files,
-    ) -> Result<(), Reason> {
-        let node = self.open_fid(fid, OREAD)?.node;
+    fn write(&mut self, node: Node, state: &mut State, bytes: &[u8]) -> Result<Outcome, Reason> {
         let result = match node {
             Node::File(id, kind @ (Kind::Addr | Kind::Ctl | Kind::Event)) => {
-                self.write_lines(id, kind, bytes, session, files)
+                self.write_lines(id, kind, bytes)
             }
             Node::Label => Ok(()),
             _ => {
-                let mut held = self.fids.remove(&fid).ok_or(ERR_NOFID)?;
-                let before = held.tail;
-                let whole = held.tail.join(bytes).map_err(|_| Reason::from(ERR_NOMEM));
-                let is_cut = !held.tail.is_empty();
+                let before = state.tail;
+                let whole = state.tail.join(bytes).map_err(|_| Reason::from(ERR_NOMEM));
+                let is_cut = !state.tail.is_empty();
                 let result = whole.and_then(|whole| match node {
-                    _ if !whole.is_empty() => self.write_text(&mut held, &whole, session),
+                    _ if !whole.is_empty() => self.write_text(node, state, &whole),
                     Node::File(_, Kind::Data | Kind::Xdata) if !is_cut => {
-                        self.write_text(&mut held, b"", session)
+                        self.write_text(node, state, b"")
                     }
                     _ => Ok(()),
                 });
                 if result.is_err() {
-                    held.tail = before;
+                    state.tail = before;
                 }
-                self.fids.insert(fid, held);
                 result
             }
         };
-        session.tell_changes(origin(node));
-        result
+        self.session.tell_changes(origin(node));
+        result.map(|()| Outcome::Done)
+    }
+
+    /// Write what the fid held back, and let go of what it had.
+    fn close(&mut self, node: Node, mut state: State, mode: u8) {
+        self.held.forget_said(&mut state);
+        if !state.tail.is_empty() {
+            let tail = core::mem::take(&mut state.tail);
+            if let Node::File(id, Kind::Data | Kind::Xdata) = node
+                && let Ok(control) = control(&mut self.held.controls, id)
+            {
+                let _ = control.leave_addr(&mut self.session.editor);
+            }
+            let _ = self.write_text(node, &mut state, tail.bytes());
+            self.session.tell_changes(origin(node));
+        }
+        match node {
+            Node::File(id, Kind::Event) if mode & 3 != OWRITE => self.session.editor.unwatch(id),
+            Node::File(id, Kind::Ctl) => {
+                let mut controls = self.held.controls.iter_mut();
+                if let Some(control) = controls.find(|held| held.window == id) {
+                    control.opens = control.opens.saturating_sub(1);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Held {
+    /// Let go of what the file of `state` said.
+    fn forget_said(&mut self, state: &mut State) {
+        self.said -= state.said.take().map_or(0, |said| said.capacity());
+    }
+}
+
+impl<F: Files> Served<'_, F> {
+    /// What `node` says when it is read from its start.
+    fn said(&mut self, node: Node) -> Result<Vec<u8>, Reason> {
+        let session = &mut *self.session;
+        let mut said = Vec::new();
+        match node {
+            Node::File(id, Kind::Ctl) => said.extend_from_slice(session.said_ctl(id)?.as_bytes()),
+            Node::File(id, _) => {
+                session.editor.desk.window(id)?;
+                let control = control(&mut self.held.controls, id)?;
+                said.extend_from_slice(control.said_addr(&session.editor)?.as_bytes());
+            }
+            _ => session.list_windows(&mut said)?,
+        }
+        Ok(said)
     }
 
     /// Do what is written to a file that takes messages.
-    fn write_lines(
-        &mut self,
-        id: WindowId,
-        kind: Kind,
-        bytes: &[u8],
-        session: &mut Session,
-        files: &mut impl Files,
-    ) -> Result<(), Reason> {
+    fn write_lines(&mut self, id: WindowId, kind: Kind, bytes: &[u8]) -> Result<(), Reason> {
+        let session = &mut *self.session;
         session.editor.desk.window(id)?;
-        let control = control(&mut self.controls, id)?;
+        let control = control(&mut self.held.controls, id)?;
         if kind == Kind::Addr {
             return control.write_addr(session, bytes);
         }
@@ -709,31 +483,27 @@ impl Server {
             }
             session.editor.desk.window(id)?;
             if kind == Kind::Ctl {
-                control.command(session, line, files)?;
+                control.command(session, line, self.files)?;
             } else {
-                self.is_end |= control.act(session, line, files)?;
+                self.held.is_end |= control.act(session, line, self.files)?;
             }
         }
         Ok(())
     }
 
     /// Put text where writes to a file go.
-    fn write_text(
-        &mut self,
-        fid: &mut Fid,
-        bytes: &[u8],
-        session: &mut Session,
-    ) -> Result<(), Reason> {
-        let dir = match fid.node {
-            Node::Cons if fid.dir.is_empty() => session.dir().clone(),
-            Node::Cons => String::from(&*fid.dir),
+    fn write_text(&mut self, node: Node, state: &mut State, bytes: &[u8]) -> Result<(), Reason> {
+        let session = &mut *self.session;
+        let dir = match node {
+            Node::Cons if state.dir.is_empty() => session.dir().clone(),
+            Node::Cons => String::from(&*state.dir),
             Node::File(id, Kind::Errors) => {
                 session.editor.desk.window(id)?;
                 session.directory(TextId::Tag(id))
             }
             Node::File(id, kind) => {
                 session.editor.desk.window(id)?;
-                let control = control(&mut self.controls, id)?;
+                let control = control(&mut self.held.controls, id)?;
                 let editor = &mut session.editor;
                 return match kind {
                     Kind::Body => control.append(editor, TextId::Body(id), bytes),
@@ -746,7 +516,7 @@ impl Server {
         if session.editor.windows().count() >= WINDOWS_MAX && !session.has_errors_window(&dir) {
             return Err(ERR_WINDOWS.into());
         }
-        let is_news = !core::mem::replace(&mut fid.is_heard, true);
+        let is_news = !core::mem::replace(&mut state.is_heard, true);
         Ok(session.add_errors(&dir, bytes, is_news)?)
     }
 }
@@ -770,11 +540,6 @@ fn origin(node: Node) -> Origin {
         Node::File(_, Kind::Body | Kind::Tag) => Origin::Text,
         _ => Origin::File,
     }
-}
-
-/// Whether a read of the events of a window doesn't wait, as also when that is gone.
-fn has_events(editor: &Editor, id: WindowId) -> bool {
-    editor.desk.window(id).is_err() || editor.has_events(id)
 }
 
 /// Take up to `count` bytes of the events of a window.
@@ -847,38 +612,6 @@ fn step(node: Node, name: &str, editor: &Editor) -> Result<Node, &'static str> {
     }
 }
 
-/// Add records of the directory `fid` to `data`.
-fn read_dir(
-    fid: &mut Fid,
-    offset: u64,
-    count: usize,
-    editor: &Editor,
-    data: &mut Vec<u8>,
-) -> Result<(), Reason> {
-    if offset == 0 {
-        (fid.offset, fid.next) = (0, 0);
-    }
-    if offset != fid.offset {
-        return Err(ERR_DIROFFSET.into());
-    }
-    data.try_reserve(count).map_err(|_| ERR_NOMEM)?;
-    let mut record = Vec::new();
-    while let Some((node, next)) = child(fid.node, fid.next, editor)? {
-        record.clear();
-        add_stat(node, editor, &mut record)?;
-        if data.len() + record.len() > count {
-            if data.is_empty() {
-                return Err(ERR_COUNT.into());
-            }
-            break;
-        }
-        data.extend_from_slice(&record);
-        fid.next = next;
-    }
-    fid.offset += data.len() as u64;
-    Ok(())
-}
-
 /// The file of a directory with the place `next` there, or the first after it, and the place after
 /// that.  Windows have places by their numbers, so that no other moves when one goes.
 fn child(dir: Node, next: u64, editor: &Editor) -> Result<Option<(Node, u64)>, Reason> {
@@ -903,7 +636,7 @@ fn child(dir: Node, next: u64, editor: &Editor) -> Result<Option<(Node, u64)>, R
 }
 
 /// Add the record of `node` to `data`.
-fn add_stat(node: Node, editor: &Editor, data: &mut Vec<u8>) -> Result<(), Reason> {
+fn stat(node: Node, editor: &Editor, data: &mut Vec<u8>) -> Result<(), Reason> {
     let number;
     let (name, mode) = match node {
         Node::Root => ("/", 0o555),
@@ -941,26 +674,5 @@ fn add_stat(node: Node, editor: &Editor, data: &mut Vec<u8>) -> Result<(), Reaso
         gid: "acme",
         muid: "acme",
     };
-    let start = data.len();
-    data.resize(start + stat.encoded_len()?, 0);
-    stat.encode(&mut data[start..])?;
-    Ok(())
-}
-
-/// Add the message `reply` to `out`, or an error if it can't be sent or there is no memory for it.
-fn put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) {
-    if let Err(name) = try_put(tag, reply, out) {
-        let _ = try_put(tag, &R::Error { name }, out);
-    }
-}
-
-fn try_put(tag: u16, reply: &R<'_>, out: &mut Vec<u8>) -> Result<(), &'static str> {
-    let start = out.len();
-    let data = if let R::Read { data } = reply { data.len() } else { 0 };
-    let room = MSIZE_MIN + data;
-    out.try_reserve(room).map_err(|_| ERR_NOMEM)?;
-    out.resize(start + room, 0);
-    let len = reply.encode(tag, &mut out[start..]);
-    out.truncate(start + len.unwrap_or(0));
-    len.map(drop)
+    Ok(add_stat(&stat, data)?)
 }
