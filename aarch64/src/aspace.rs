@@ -54,12 +54,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     pagealloc,
-    usercopy::{arch_user_copy_in, arch_user_copy_out},
     vm::{self, VmTrait},
 };
 use port::{
     arch::{
         AddrSpace, Forked, Owned, aspace_fork_pages, aspace_free, aspace_make, aspace_map, cpu_id,
+        user_copy_in, user_copy_out,
     },
     lock::IrqLock,
     mach::MAX_CPUS,
@@ -604,7 +604,8 @@ pub unsafe extern "Rust" fn arch_aspace_copy_out(
             let from = addr + offset;
             let chunk = (PAGE_SIZE_4K - from % PAGE_SIZE_4K).min(len - offset);
             // SAFETY: the caller's `dst` has room for `len` bytes.
-            let copied = unsafe { arch_user_copy_in(from, dst.add(offset), chunk) };
+            let to = unsafe { core::slice::from_raw_parts_mut(dst.add(offset), chunk) };
+            let copied = user_copy_in(from, to);
             offset += copied.done;
             if copied.done < chunk {
                 break;
@@ -645,7 +646,7 @@ pub unsafe extern "Rust" fn arch_aspace_write(
             return owned;
         }
         // SAFETY: the caller's `src` has `len` bytes.
-        let copied = unsafe { arch_user_copy_out(addr, src, len) };
+        let copied = user_copy_out(addr, unsafe { core::slice::from_raw_parts(src, len) });
         if copied.done == len { Owned::Yes } else { Owned::NotWritable }
     })
 }
@@ -867,7 +868,7 @@ fn selftest_unmap(space: AddrSpace, va: usize) {
 /// or the kernel's, ends a copy where it starts, whichever access of a step comes to it first.  The pages are as they were after it, but the second
 /// is a new one.
 fn selftest_user_copy(space: AddrSpace, va: usize) {
-    use port::arch::{Copied, user_copy_in, user_copy_out};
+    use port::arch::Copied;
     const LEN: usize = 205;
     let next = va + PAGE_SIZE_4K;
     let status = port::arch::splhi();
