@@ -367,6 +367,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "plumber"
+version = "0.1.0"
+dependencies = [
+ "fileserver",
+ "ninep",
+ "plumb",
+]
+
+[[package]]
 name = "port"
 version = "0.1.0"
 dependencies = [

@@ -334,7 +334,7 @@ The line that is told is the one with the fault, and for a whole set its first. 
 - An open of `send`, `trial` or `log` with truncation, as `>` in a shell does it, changes nothing. A port takes none, as it can't be written.
 - An empty write to `send` or `trial` is refused, as it is no message. One to `rules` does nothing. An empty read gives nothing at once and takes no message.
 - What comes after a whole message in one write is an error, and the message isn't sent. Who sends opens `send` anew for each.
-- **`rules`**: `include /usr/ann/lib/plumbing` in one write has the file read and checked as a whole, and that write gets `file:line: reason`. An open that truncates makes a new set of rules without variables, but with the ports that there are, which is in force when the first write after it is good. Sets written by hand are checked at each write, up to the last empty line; what is no whole set at the close is dropped, and `log` says so.
+- **`rules`**: `include /usr/ann/lib/plumbing` in one write has the file read and checked as a whole, and that write gets `file:line: reason`. An open that truncates makes a new set of rules without variables, but with the ports that there are, which is in force when the first write after it is good. Sets written by hand are checked at each write, up to the last empty line; what is left at the close is read then, and if it has a fault it is dropped, and the plumber shows and logs that. A text that has a fault isn't read again at the next write.
 - The offset of a write means nothing, nor that of a read, but for `rules`, `log` and a trial's answer. One open file at a time can write `rules`.
 
 **Ports**
@@ -347,7 +347,7 @@ The line that is told is the one with the fault, and for a whole set its first. 
 - `start` drops the message. `client` keeps it, and the port is *starting*: more messages for it are kept too, at most 32, and nothing is started again.
 - That ends when the port is opened, which gives all that is kept to whoever opened it; or 30 seconds after the start; or at once if what was started ends with a status that isn't empty. What is kept then is lost, and the plumber shows it in a menu of one item, as `textmenu` does with errors.
 - What the last reader leaves unread when it closes goes back to what is kept, for the same 30 seconds, and a message that was read in part is given from its start.
-- At most 4 programs that were started live at once and haven't opened a port. `/dev/null` is their input, and what they print goes to `log`.
+- At most 4 programs are being started at once: one counts until it opened its port, ended, or 30 seconds are over, so a page that stays open doesn't count for long. `/dev/null` is their input, and what they print goes to `log`.
 
 **Limits**: 16 half messages, 64 ports, 32 readers, 4 MiB for all that is kept.
 

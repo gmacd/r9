@@ -29,6 +29,7 @@ use regexp::{Match, Regexp};
 
 use crate::attributes::check;
 use crate::{ERR_LONG, ERR_NOMEM, MESSAGE_MAX, Message, add, copy, push};
+pub use parse::FILES_MAX;
 use word::{Special, Word, write_text};
 
 pub const ERR_QUOTE: &str = "missing end quote";
@@ -573,7 +574,7 @@ fn file_name(wdir: &[u8], name: &[u8]) -> Result<String, &'static str> {
 }
 
 /// Whether `c` neither controls a terminal nor changes the direction in which text is shown.
-fn is_shown(c: char) -> bool {
+pub fn is_shown(c: char) -> bool {
     let turns = matches!(
         c,
         '\u{61c}'
