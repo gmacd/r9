@@ -6,7 +6,7 @@ use alloc::string::String;
 
 use libr9::{Error, File, Forked, ORDWR, OREAD, OWRITE, RFENVG, RFFDG, RFNAMEG, RFPROC};
 
-use super::harness::expect;
+use super::harness::{capture, expect, write_file};
 use super::windows::wait_quietly;
 
 /// The error for a name that may not be taken.
@@ -71,6 +71,7 @@ pub fn check() {
     });
     check_names(&user);
     check_processes(&user);
+    in_child(OWN, check_none);
     expect(read("/dev/user") == owner, "a child changed its parent's user");
     libr9::println!("users: ok");
 }
@@ -165,6 +166,40 @@ fn check_processes(user: &File) {
             File::open(&format!("/proc/{pid}/ctl"), OWRITE).and_then(|ctl| ctl.write(b"kill"));
         expect(kill.is_ok() && libr9::wait().is_ok(), "the host's owner can't end it");
     }
+}
+
+/// `none` runs a command as `none`, with its input and output and nothing else that its caller has: no
+/// variable, no open file and no mount.  It can write its `/tmp`, which isn't the caller's.
+fn check_none() {
+    const KEPT: u64 = 40;
+    let own = File::open("/boot/lib/motd", OREAD).and_then(|file| file.dup_to(KEPT));
+    let bound = libr9::path_bind("/boot/lib", "/mnt", libr9::MREPL);
+    let is_ready = own.is_ok() && bound.is_ok() && libr9::putenv("secret", b"x").is_ok();
+    expect(is_ready, "nothing to hide");
+    write_file("/tmp/owners", b"");
+    expect(libr9::path_chdir("/boot/rc").is_ok(), "no /boot/rc");
+    let script = "echo `{cat /dev/user} $user $home $path $service; cat
+        for(i in /env/secret /fd/40 /mnt/motd /tmp/owners) if(test -e $i) echo $i
+        echo made >/tmp/f; cat /tmp/f; test -w /dev/time || echo no; pwd";
+    let seen = "none none /tmp /bin . terminal\nin\nmade\nno\n/boot/rc\n";
+    let sees = capture("/boot/bin/rc", &["-c", script], b"in\n");
+    let is_seen = |name: &str| sees.output.contains(name);
+    expect(
+        ["/env/secret", "/fd/40", "/mnt/motd", "/tmp/owners"].map(is_seen) == [true; 4],
+        "hidden",
+    );
+    capture("/boot/bin/none", &["rc", "-c", script], b"in\n").expect_ok(seen);
+
+    let file = "/tmp/lines";
+    write_file(file, b"# nothing\nbind /no /mnt\nbindd /boot /mnt\ncd /boot/lib\n");
+    let unknown = "/tmp/lines:3: unknown command\n";
+    let args = ["-n", file, "/boot/bin/pwd"];
+    capture("/boot/bin/none", &args, b"").expect_error("/boot/lib\n", unknown, "");
+    let args = [&["-d"], &args[..]].concat();
+    let both = format!("/tmp/lines:2: file does not exist\n{unknown}");
+    capture("/boot/bin/none", &args, b"").expect_error("/boot/lib\n", &both, "");
+    let ran = capture("/boot/bin/none", &["-n", "/tmp/no", "/boot/bin/echo", "a"], b"");
+    ran.expect_error("", "none: /tmp/no: file does not exist\n", "file does not exist");
 }
 
 /// Post a pipe for this user and one for everybody, and make a segment.

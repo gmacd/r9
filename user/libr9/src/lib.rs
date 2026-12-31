@@ -71,6 +71,7 @@ mod dir;
 mod env;
 mod error;
 mod file;
+mod identity;
 mod input;
 mod newfile;
 pub mod note;
@@ -94,6 +95,7 @@ pub use file::{
     path_bind, path_chdir, path_current, path_mount, path_remove, path_replace, path_replace_with,
     path_stat, path_unmount, path_wstat,
 };
+pub use identity::{NAMESPACE, become_user};
 pub use input::{Input, each_input};
 pub use newfile::{NewFile, may_unmark, remove_unfinished, replace_file};
 pub use ninep::{DMAPPEND, DMDIR, DMMOUNT, DMTMP, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};

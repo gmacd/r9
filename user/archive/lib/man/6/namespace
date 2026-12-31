@@ -1,0 +1,66 @@
+.TH NAMESPACE 6
+.SH NAME
+namespace \- how a name space is made
+.SH DESCRIPTION
+The file
+.B /boot/lib/namespace
+says how the name space of
+.IR none (1)
+is made.
+It starts with the devices of the kernel in
+.BR /dev ,
+.BR /env ,
+.BR /fd ,
+.B /proc
+and
+.BR /srv ,
+the files of the kernel in
+.BR /boot ,
+and nothing else.
+.PP
+Each line is a command.
+Empty lines and those that start with
+.L #
+do nothing.
+.TP
+.BI "bind \fR[\fP-abc\fR]\fP " "new old"
+.PD 0
+.TP
+.BI "mount \fR[\fP-abc\fR]\fP " "server old \fR[\fPspec\fR]\fP"
+.TP
+.BI "unmount \fR[\fP" new "\fR]\fP " old
+as in
+.IR bind (1)
+.TP
+.BI cd " directory"
+go there
+.TP
+.B clear
+start again
+.TP
+.BI . " file"
+do the lines of that file, which is looked for in the new name space
+.PD
+.PP
+.BI $ name
+stands for the first element of a variable, up to a blank,
+.LR / ,
+.LR . ,
+.LR ! ,
+.L $
+or a quote.
+A variable that isn't there is empty.
+Quotes are as in
+.IR rc (1).
+.PP
+A line that fails is passed over, so that one file can name servers that are only sometimes there.
+A line that has no meaning is reported.
+A server is only used if the name in
+.B /srv
+was made by the host's owner or by the user of the new name space, and never if
+.B none
+made it.
+.SH SEE ALSO
+.IR none (1),
+.IR ns (1),
+.IR bind (1)

@@ -8,6 +8,13 @@ use crate::{Error, File, Forked, TIME, fork, path_chdir, path_remove, pread, sys
 /// The number of descriptors a process can have.
 const NFD: u64 = 64;
 
+/// Close every descriptor from `first` on.
+pub(crate) fn close_from(first: u64) {
+    for fd in first..NFD {
+        let _ = File::from_fd(fd).close();
+    }
+}
+
 /// How a server is forked: with its own copy of the descriptors, to close, a
 /// name space with no mounts, an empty environment, a note group that no console
 /// interrupts, and no parent to wait for it.

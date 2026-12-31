@@ -42,8 +42,11 @@ A line is a command with arguments, with blanks and tabs between them. Empty lin
 **r9**
 - The environment is empty but for `user`, `home`, `path` and `service`: the owner's variables can have what isn't for others. Plan 9 keeps them.
 - All descriptors but 0 to 2 are closed. Those can be files of the owner's, as whoever types the command chose them.
-- The process gets a note group of its own. The command keeps the console, and with it can read what is typed there: the page says so.
-- The order: open the file; new descriptors, environment and note group; an empty name space; close the rest; become `none`; do the lines, so that each mount is `none`'s; run the command.
+- The process stays in its note group. In one of its own a `^C` wouldn't reach it, and if it took the console for that group, a script that runs `none` couldn't be interrupted after it, as only a shell's prompt takes the console back. The price: programs that `none` runs in one shell are in one group and can look at each other. A note still goes to processes of the sender's user only.
+- `/tmp` is a `ramfs` that the command starts as `none`, and the home.
+- The file is `/boot/lib/namespace` by that path, as `/lib` can be bound to anything.
+- The command keeps the console, and with it can read what is typed there: the page says so.
+- The order: open the file; new descriptors and environment; an empty name space; close the rest; become `none`; do the lines, so that each mount is `none`'s; run the command.
 - If any step up to `none` fails, or the process can still see a mount of the owner's, nothing is run.
 
 ## login

@@ -737,8 +737,8 @@ fn check_start() {
     let count = sleepers().map(|pid| write_file(&format!("/proc/{pid}/ctl"), b"kill")).count();
     expect(count == 1, "window ended before its command ran, or with it");
     expect(wait_until(|| sleepers().count() == 0), "the command of a window goes on");
-    let none = capture("/boot/bin/window", &["/boot/bin/none"], b"");
-    let text = "window: /boot/bin/none: file does not exist\n";
+    let none = capture("/boot/bin/window", &["/boot/bin/nothing"], b"");
+    let text = "window: /boot/bin/nothing: file does not exist\n";
     none.expect_error("", text, "file does not exist");
 }
 

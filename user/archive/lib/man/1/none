@@ -1,0 +1,74 @@
+.TH NONE 1
+.SH NAME
+none \- run a command that isn't trusted
+.SH SYNOPSIS
+.B none
+[
+.B -d
+]
+[
+.B -n
+.I file
+]
+[
+.I command
+[
+.I arg ...
+]
+]
+.SH DESCRIPTION
+.I None
+runs the command as the user
+.BR none ,
+who owns nothing and can read only what everybody can.
+Without a command it runs
+.LR "rc -i" .
+.PP
+The command gets nothing of its caller's but the descriptors 0 to 2, the current directory if that
+is there for
+.B none
+too, and the note group, so that
+.L ^C
+ends it.
+Its environment has only
+.LR user ,
+.LR home ,
+.L path
+and
+.LR service .
+Its name space is made by the lines of
+.BR /boot/lib/namespace ,
+see
+.IR namespace (6),
+and
+.B /tmp
+is in memory and its own.
+.TP
+.BI -n " file"
+Make the name space by that file.
+.TP
+.B -d
+Say which of its lines failed.
+Without this they are passed over.
+.SH EXAMPLES
+.TP
+.L "none awk -f new.awk <data"
+.SH FILES
+.B /boot/lib/namespace
+.SH SEE ALSO
+.IR rc (1),
+.IR ns (1),
+.IR ramfs (4),
+.IR namespace (6)
+.SH BUGS
+The command can read what is typed at its console for as long as it runs, also when it goes on in the
+background.
+.PP
+In a window
+.B /dev/cons
+is the console of the machine, as the window's files are its owner's.
+Descriptors 0 to 2 are the window.
+.PP
+Programs that
+.I none
+runs in one shell can look at each other.
