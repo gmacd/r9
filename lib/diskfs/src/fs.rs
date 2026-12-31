@@ -2,7 +2,7 @@
 
 use alloc::{format, vec::Vec};
 
-use fileserver::{Attributes, By, ERR_NOMEM, GROUPS_MAX, Groups, Id, Name};
+use fileserver::{Attributes, By, ERR_NOMEM, GROUPS_MAX, Groups, Id, KEEPER, Name};
 use ninep::{DMAPPEND, DMDIR, DMTMP, Qid, Stat};
 
 mod handover;
@@ -65,9 +65,6 @@ const OTHERS_WRITE: u32 = 0o022;
 
 /// Who changed a file last while two have a part in its text.
 const NOBODY: &str = "none";
-
-/// Whose the list of users may be besides the root's owner.
-const KEEPER: &str = "adm";
 
 /// A file that `count` fids have open, and whether it has been removed since.
 #[derive(Clone, Copy)]

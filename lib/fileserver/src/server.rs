@@ -6,7 +6,9 @@ use ninep::msg::{
 };
 use ninep::{DMAPPEND, DMDIR, DMEXCL, Qid, Stat};
 
-use crate::access::{Attributes, ERR_BADUSER, ERR_PERM, EXECUTE, Groups, Name, READ, WRITE};
+use crate::access::{
+    Attributes, ERR_BADUSER, ERR_PERM, EXECUTE, Groups, KEEPER, Name, READ, WRITE,
+};
 use crate::table::Table;
 use crate::tree::{By, ERR_GONE, Id, Tree, new_mode};
 
@@ -37,6 +39,7 @@ pub const ERR_NOTREE: &str = "no such tree";
 pub const ERR_NOFID: &str = "unknown fid";
 pub const ERR_FIDUSED: &str = "fid in use";
 pub const ERR_TOOMANY: &str = "too many fids";
+pub const ERR_MANYOPEN: &str = "too many open files";
 pub const ERR_OPEN: &str = "fid already open";
 pub const ERR_ACCESS: &str = "fid not open for that";
 pub const ERR_OPENMODE: &str = "bad open mode";
@@ -80,18 +83,29 @@ impl Open {
     }
 }
 
+/// How many fids a user has, and how many of them are open.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    fids: usize,
+    opens: usize,
+}
+
 /// The server of one connection and its tree, with a clock that gives the seconds since
 /// 1970.  The tree outlives the fids: a client that starts again with a Tversion finds the
 /// files as they were.
 ///
 /// It grants a request only to a user who has the permissions for it, unless it is told
-/// otherwise by [`set_checks`](Server::set_checks).
+/// otherwise by [`set_checks`](Server::set_checks).  Then a user may also have only half of the fids and open
+/// files that there is room for, and all users together three quarters.  The rest is for [`KEEPER`] and the owner
+/// of the root, so that nobody keeps them from the files.
 pub struct Server<F, C> {
     tree: F,
     now: C,
     fids: Table<u32, Fid>,
     users: [Name; NUSER],
     user_count: usize,
+    /// What each of the users has.
+    held: [Held; NUSER],
     groups: Groups,
     has_checks: bool,
     msize: usize,
@@ -107,6 +121,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
             fids: Table::new(),
             users: [Name::EMPTY; NUSER],
             user_count: 0,
+            held: [Held::default(); NUSER],
             groups: Groups::default(),
             has_checks: true,
             msize: MSIZE,
@@ -264,6 +279,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         if self.fids.get(fid).is_none() {
             self.fids.reserve()?;
             self.tree.take_fid()?;
+            self.held[usize::from(user)].fids += 1;
         }
         self.fids.insert(fid, Fid { file, open: None, user });
         Ok(())
@@ -279,7 +295,49 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
     fn take_fid(&mut self, fid: u32) -> Result<Fid, &'static str> {
         let taken = self.fids.remove(fid).ok_or(ERR_NOFID)?;
         self.tree.give_fid();
+        self.let_go(&taken);
         Ok(taken)
+    }
+
+    /// Count `fid`, which is no more, for its user no longer.
+    fn let_go(&mut self, fid: &Fid) {
+        let held = &mut self.held[usize::from(fid.user)];
+        held.fids -= 1;
+        held.opens -= usize::from(fid.open.is_some());
+    }
+
+    /// Whether `user` may have one more of what `count` counts, of which there is room for `max`.
+    fn has_share(
+        &mut self,
+        user: u8,
+        max: usize,
+        count: fn(&Held) -> usize,
+    ) -> Result<bool, &'static str> {
+        let used: usize = self.held.iter().map(count).sum();
+        if !self.has_checks || used < max / 2 {
+            return Ok(true);
+        }
+        let root = self.tree.root();
+        let owner = self.tree.attributes(root)?.uid;
+        let is_keeper = |name: &Name| {
+            crate::is_user(name.as_str()) && [KEEPER, owner.as_str()].contains(&name.as_str())
+        };
+        let kept = self.users.iter().zip(&self.held).filter(|(name, _)| is_keeper(name));
+        let others = used - kept.map(|(_, held)| count(held)).sum::<usize>();
+        let user = usize::from(user);
+        let is_within = count(&self.held[user]) < max / 2 && others < max / 4 * 3;
+        Ok(is_keeper(&self.users[user]) || is_within)
+    }
+
+    /// Fail unless `user` may have one more fid.
+    fn check_fid_share(&mut self, user: u8) -> Result<(), &'static str> {
+        if self.has_share(user, NFID, |held| held.fids)? { Ok(()) } else { Err(ERR_TOOMANY) }
+    }
+
+    /// Fail unless `user` may have one more file open.
+    fn check_open_share(&mut self, user: u8) -> Result<(), &'static str> {
+        let max = self.tree.open_max();
+        if self.has_share(user, max, |held| held.opens)? { Ok(()) } else { Err(ERR_MANYOPEN) }
     }
 
     /// Let go of the file of a fid that is no more, and remove it when it was
@@ -303,6 +361,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         let mut result = Ok(());
         while let Some(fid) = self.fids.pop() {
             self.tree.give_fid();
+            self.let_go(&fid);
             result = result.and(self.close(fid));
         }
         result
@@ -375,7 +434,8 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         let qid = self.tree.attributes(root)?.qid;
         let users = self.user_count;
         let user = self.user(uname)?;
-        self.put_fid(fid, root, user).inspect_err(|_| self.user_count = users)?;
+        let is_put = self.check_fid_share(user).and_then(|()| self.put_fid(fid, root, user));
+        is_put.inspect_err(|_| self.user_count = users)?;
         Ok(R::Attach { qid })
     }
 
@@ -384,6 +444,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         self.tree.parent(file)?;
         if newfid != fid {
             self.check_new_fid(newfid)?;
+            self.check_fid_share(user)?;
         }
         let mut dir = if names.is_empty() { None } else { Some(self.tree.attributes(file)?) };
         let mut qids = [Qid::default(); MAXWELEM];
@@ -428,6 +489,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         {
             return Err(ERR_EXCL);
         }
+        self.check_open_share(user)?;
         self.tree.open(file)?;
         let is_emptied = mode & OTRUNC != 0 && attributes.mode & DMAPPEND == 0;
         let emptied = match is_emptied {
@@ -452,6 +514,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
             self.check(&above, user, WRITE)?;
         }
         let perm = new_mode(perm, above.mode);
+        self.check_open_share(user)?;
         self.tree.check_open_room()?;
         let file = self.change(user, |tree, by| tree.create(dir, name, perm, by))?;
         if let Err(err) = self.tree.open(file) {
@@ -481,6 +544,7 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
             let fid = self.fids.get_mut(fid).ok_or(ERR_NOFID)?;
             fid.file = file;
             fid.open = Some(Open::new(mode));
+            self.held[usize::from(fid.user)].opens += 1;
             Ok(qid)
         });
         if opened.is_err() {

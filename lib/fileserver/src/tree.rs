@@ -61,6 +61,11 @@ pub trait Tree {
         Ok(())
     }
 
+    /// How many open files there is room for.
+    fn open_max(&self) -> usize {
+        crate::NFID
+    }
+
     /// Note that one more fid has the file `id` open, which must be in a directory.
     fn open(&mut self, id: Id) -> Result<(), &'static str>;
 
