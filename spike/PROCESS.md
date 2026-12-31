@@ -81,8 +81,8 @@ No `Signed-off-by`.
 - Boot stress finds races that timing can hit at a few percent. It does
   not find a state that needs a second contention, a kill or a failure to
   reach: M5-T3b passed 160 boots with four blockers in it. Changes to
-  locking, interrupt state or the exit path are reviewed by Opus, and
-  each fix shows a test failing with the fix removed.
+  locking, interrupt state or the exit path are preferably reviewed by Opus,
+  otherwise by a local model and each fix shows a test failing with the fix removed.
 - Stress runs are for changes to scheduling, interrupts or locking: 120
   boots on `virt` and 40 on raspi4b, side by side. Other subtasks run the
   gate only. A fix round reruns stress only if it touched those areas.
@@ -98,8 +98,9 @@ No `Signed-off-by`.
   programs) and weak on concurrency: on M5-T3b, T4 and T5a it took about
   50 minutes and review then found four to six blockers, which an Opus
   fix round cleared in 9 to 15 minutes. Subtasks that are mostly locking
-  or object lifetimes go to Opus for implementation, with a different
-  Opus agent and qwen-4 reviewing; qwen-4 keeps the rest.
+  or object lifetimes preferably go to Opus for implementation, otherwise
+  to a local model, with a different Opus agent and qwen-4 reviewing;
+  qwen-4 keeps the rest.
 - A host test that passes or fails by test order is a gate flake: when a
   gate fails in a test the subtask did not touch, run the suite many
   times before blaming the change.

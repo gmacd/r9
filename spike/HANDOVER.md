@@ -33,8 +33,9 @@ and review the file server; then M7-T5 to T7.
   writes its own cases from the reference sheet BEFORE reading the
   author's tests, and fixes in place. For kernel code it reads only
   through `git show`, and fixes go back to the author.
-- The local model does narrow second reviews only. It lost data in
-  seven ways implementing `sed`.
+- If Opus agents are unavailable, for example if current budget has been
+  reached, the local model should be used for coding and review work.
+  If Opus agents are available, the local model does narrow second review.
 - Briefs say: one worktree, no commit or branch switch, scratch
   outside the tree, every loop bounded, what to verify, what to
   report, "confirm nothing you started is still running".
@@ -86,7 +87,8 @@ and review the file server; then M7-T5 to T7.
   (`PROCESS.md`, Code rules).
 - Log reversible decisions in `decisions.md` and go on; ask about
   ones that change architecture or scope.
-- Confirmed: Opus may implement locking and lifetime work; the env
+- Confirmed: Opus is preferred to implement locking and lifetime work,
+  but local models can be used if Opus is unavailable; the env
   table stays growable; stat is real 9P2000.
 
 ## Hardware
