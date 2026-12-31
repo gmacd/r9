@@ -413,7 +413,7 @@ fn check_new_user(owner: &str) {
         with_disk(|| {
             in_child(libr9::RFNAMEG, || {
                 let is_adm = libr9::become_user("adm", "/", libr9::NAMESPACE, false);
-                is_adm.unwrap_or_else(|(what, err)| libr9::fail(&what, err));
+                is_adm.unwrap_or_else(|(what, err)| libr9::fail(what, err));
                 change("/n/disk/adm/users", Stat { name: "users.~old", ..Stat::unchanged() });
             });
             capture(NEWUSER, &["ann"], b"").expect_ok(said);
