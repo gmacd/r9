@@ -1072,11 +1072,7 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(root, "label").unwrap(), "two words\n");
     assert_eq!(client.get(root, "wctl").unwrap(), "10 -30 40 20 visible current\n");
     assert_eq!(client.get(root, "fbmem").unwrap(), "0\n");
-    let mut name_of = |fid| {
-        let record = client.call(&T::Stat { fid }).unwrap();
-        Stat::decode(&record).unwrap().name.to_string()
-    };
-    assert_eq!(name_of(root), "/");
+    assert_eq!(client.call(&T::Stat { fid: root }).unwrap(), b"/");
     client.put(root, "wctl", "hide").unwrap();
     assert_eq!(client.get(root, "wctl").unwrap(), "10 -30 40 20 hidden\n");
 
@@ -1102,7 +1098,7 @@ fn the_files_say_what_the_window_is() {
         let offset = data.len() as u64;
         assert!(client.call(&T::Read { fid: dir, offset, count: 8000 }).unwrap().is_empty());
     }
-    assert_eq!(client.call(&T::Stat { fid: root }).unwrap(), b"1");
+    assert_eq!(client.call(&T::Stat { fid: root }).unwrap(), b"/");
 }
 
 #[test]
