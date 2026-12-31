@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{ERR_ATTRIBUTE, ERR_NEWLINE, ERR_NOMEM, ERR_TWICE, ERR_ZERO, add, copy};
+use crate::{ERR_ATTRIBUTE, ERR_NEWLINE, ERR_TWICE, ERR_ZERO, add, copy, push};
 
 /// The attributes of a message in their order, no two of one name.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -23,6 +23,15 @@ impl Attributes {
             }
             attributes.push(name, value)?;
             left = skip_blanks(rest);
+        }
+        Ok(attributes)
+    }
+
+    pub(crate) fn try_clone(&self) -> Result<Attributes, &'static str> {
+        let mut attributes = Attributes::default();
+        for (name, value) in &self.0 {
+            let pair = (copy(name)?, copy(value)?);
+            push(&mut attributes.0, pair)?;
         }
         Ok(attributes)
     }
@@ -87,9 +96,7 @@ impl Attributes {
         check(name)?;
         check(&value)?;
         let name = copy(name)?;
-        self.0.try_reserve(1).map_err(|_| ERR_NOMEM)?;
-        self.0.push((name, value));
-        Ok(())
+        push(&mut self.0, (name, value))
     }
 }
 
@@ -101,7 +108,7 @@ pub(crate) fn check(bytes: &[u8]) -> Result<(), &'static str> {
     if bytes.contains(&b'\n') { Err(ERR_NEWLINE) } else { Ok(()) }
 }
 
-fn skip_blanks(text: &[u8]) -> &[u8] {
+pub(crate) fn skip_blanks(text: &[u8]) -> &[u8] {
     &text[text.iter().take_while(|byte| b" \t".contains(byte)).count()..]
 }
 

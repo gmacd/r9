@@ -10,7 +10,7 @@ const EMPTY: &[u8] = b"\n\n\n\n\n0\n";
 const CLICKED: &[u8] = b"plumb\n\n/usr/ann\ntext\nclick=3 addr='a b'\n7\nx.rs:12";
 const LINES: &[u8] = b"db\nedit\n/tmp\ntext\nname='it''s' eq='a=b' none=\n6\na\nb\nc\n";
 
-fn message(fields: [&str; 4], attributes: &[(&str, &str)], data: &[u8]) -> Message {
+pub(crate) fn message(fields: [&str; 4], attributes: &[(&str, &str)], data: &[u8]) -> Message {
     let [src, dst, wdir, kind] = fields.map(|field| field.as_bytes().to_vec());
     let mut message = Message { src, dst, wdir, kind, data: data.to_vec(), ..Message::default() };
     for (name, value) in attributes {
@@ -198,15 +198,15 @@ fn limits() {
     }
 }
 
-struct Random(u64);
+pub(crate) struct Random(u64);
 
 impl Random {
-    fn new(seed: u64) -> Random {
+    pub(crate) fn new(seed: u64) -> Random {
         Random((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
     }
 
     /// A number below `limit`.
-    fn below(&mut self, limit: usize) -> usize {
+    pub(crate) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -224,7 +224,7 @@ impl Random {
             .collect()
     }
 
-    fn message(&mut self) -> Message {
+    pub(crate) fn message(&mut self) -> Message {
         let mut line = |most| {
             let mut bytes = self.bytes(most, b" \t'=ab/$#\r\xc3\xa9");
             bytes.retain(|byte| !b"\0\n".contains(byte));
@@ -243,7 +243,7 @@ impl Random {
 
 /// How many random runs a test does: the number in the variable `PLUMB_ROUNDS` if there is
 /// one, and `usual` if not, or `few` under Miri.
-fn rounds(usual: u64, few: u64) -> u64 {
+pub(crate) fn rounds(usual: u64, few: u64) -> u64 {
     match std::env::var("PLUMB_ROUNDS") {
         Ok(text) => text.parse().unwrap(),
         Err(_) if cfg!(miri) => few,

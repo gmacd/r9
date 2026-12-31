@@ -268,6 +268,7 @@ What a format is exactly, and where Plan 9's two trees differ, is in `plumber-fo
 - `data matches` after a `data set` in the same set;
 - `attr add` whose argument isn't `name=value` pairs, or has a name twice, and `attr delete` of more than one name;
 - an `include` of a name with `/` in it that doesn't begin with one; the same for a program; an empty program;
+- a word with more than 4096 bytes of text, or more than 256 KiB in all words; more than 64 ports; a zero byte;
 - a port called `send`, `rules`, `log`, `trial`, `one`, `.` or `..`, an empty one, or one with `/`, a blank or a control character.
 
 The line that is told is the one with the fault, and for a whole set its first. A last line without a newline is read. A comment line ends a set, as there: who puts one in the middle is told that a set has no action.
@@ -276,7 +277,7 @@ The line that is told is the one with the fault, and for a whole set its first. 
 - Your own are put in when a rule is read, in every verb. So a later value changes no earlier rule.
 - The special ones are put in at the message, for `isfile`, `isdir`, `set`, `add`, `delete`, `start` and `client`. In `is`, `matches` and `to` they have no value, which is an error.
 - One word stays one word, whatever a variable holds, and what it holds isn't looked at again.
-- **`add`**: the word is made first, in which quotes are taken away and a `$` in quotes is text, as in every word. But the places of the special variables are kept, and the word is split into names and values around them. So a text can't bring attributes of its own: `'addr=a b'` is one attribute, `addr=$data` is always one. A variable in a name is an error. `add` replaces an attribute of that name.
+- **`add`**: the word is made first, in which quotes are taken away and a `$` in quotes is text, as in every word. But the places of the special variables are kept, and the word is split into names and values around them. So a text can't bring attributes of its own: `addr=$data` is always one, while `'addr=a b'` is an error, as `b` has no value. A variable in a name is an error. `add` replaces an attribute of that name.
 - **What can't be packed**: `set` or `add` that would put a newline or a zero byte in a line, or make the message too long, or `wdir` relative, doesn't fit. So the next set is tried, and `log` says why.
 - Your own may have the name of a special one, as in the manual's example. It is then known in `is`, `matches` and `to`, and the special one elsewhere.
 
@@ -285,6 +286,7 @@ The line that is told is the one with the fault, and for a whole set its first. 
 - Without `click`, and for other fields than the data, a pattern must fit the whole. Patterns are those of `lib/regexp` with its usual options: `.` and `[^...]` take no newline, and `\n` is one, unlike there.
 - With `click`: the starts are the characters from 4096 bytes before the place up to it. From each the leftmost match, and the longest there, is looked for. **The first that contains or touches the place is taken.** `^` fits only at the start of the text or of a line, unlike there.
 - If the match from one start begins later, the search goes on after that place. If there is none, or it begins after the click, it is over. The result is the same.
+- The click is where the message says it when it comes, whatever a rule does to that attribute.
 - All searches for one message share one limit of 10 million steps, as `find_within` counts them. Beyond it the message is refused: `text takes too long to match`.
 - All `data matches` of a set that used the click must give the same piece.
 - `$0` to `$9` are of the last `matches` that fitted, in the whole set. A group that took no part is empty, and the others keep their number.
@@ -298,7 +300,7 @@ The line that is told is the one with the fault, and for a whole set its first. 
 
 **Actions**
 - `start` and `client`: one word is one argument, and an empty one an empty argument, at most 32 and 8 KiB together. More is an error, and nothing is started.
-- The program is looked for in `/bin`, or by a whole name.
+- The program is looked for in `/bin`, or by a whole name. Its name has no variable that the message gives a value, so a text never chooses what runs.
 
 **The files of rules**
 - The user's `$home/lib/plumbing`, else `/lib/plumb/basic`. `include` takes a whole name, or one without `/`, which is under `/lib/plumb`; files are nested at most 10 deep.

@@ -53,6 +53,17 @@ impl Message {
         Ok(packed)
     }
 
+    pub(crate) fn try_clone(&self) -> Result<Message, &'static str> {
+        Ok(Message {
+            src: copy(&self.src)?,
+            dst: copy(&self.dst)?,
+            wdir: copy(&self.wdir)?,
+            kind: copy(&self.kind)?,
+            attributes: self.attributes.try_clone()?,
+            data: copy(&self.data)?,
+        })
+    }
+
     /// The message whose packed form is `packed`.
     pub fn unpack(packed: &[u8]) -> Result<Message, &'static str> {
         Reader::default().read(packed)?.ok_or(ERR_UNFINISHED)

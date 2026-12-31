@@ -14,6 +14,8 @@
 //! - No part has a zero byte.
 //!
 //! What a program of Plan 9 packs is read all the same, but for these last two.
+//!
+//! [`Rules`] say what is done with a message.
 
 #![no_std]
 #![cfg_attr(not(test), forbid(unsafe_code))]
@@ -22,6 +24,7 @@ extern crate alloc;
 
 mod attributes;
 mod message;
+mod rules;
 #[cfg(test)]
 #[path = "../../command/src/testalloc.rs"]
 mod testalloc;
@@ -30,6 +33,7 @@ mod tests;
 
 pub use attributes::Attributes;
 pub use message::{MESSAGE_MAX, Message, Reader};
+pub use rules::*;
 
 use alloc::vec::Vec;
 
@@ -47,6 +51,12 @@ pub const ERR_UNFINISHED: &str = "message ends too early";
 fn add(to: &mut Vec<u8>, bytes: &[u8]) -> Result<(), &'static str> {
     to.try_reserve(bytes.len()).map_err(|_| ERR_NOMEM)?;
     to.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn push<T>(to: &mut Vec<T>, item: T) -> Result<(), &'static str> {
+    to.try_reserve(1).map_err(|_| ERR_NOMEM)?;
+    to.push(item);
     Ok(())
 }
 
