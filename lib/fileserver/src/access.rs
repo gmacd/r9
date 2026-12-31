@@ -79,6 +79,9 @@ impl Attributes {
     }
 }
 
+/// The user whom the lists of users, groups and passwords of a disk belong to.
+pub const KEEPER: &str = "adm";
+
 /// The most bytes of the list of groups.
 pub const GROUPS_MAX: usize = 64 * 1024;
 
