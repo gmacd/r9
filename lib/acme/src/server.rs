@@ -223,6 +223,11 @@ impl Server {
     pub(crate) fn waiting(&self) -> impl Iterator<Item = u16> {
         self.fids.waiting()
     }
+
+    /// The bytes that are kept of what files said.
+    pub(crate) fn held(&self) -> usize {
+        self.held.said
+    }
 }
 
 impl Server {

@@ -286,6 +286,38 @@ fn a_write_waits_for_its_verdict() {
     assert_eq!((client.waiting(), client.toy.forgotten.len()), (vec![], 0));
 }
 
+/// A read and a write to one open file don't wait for each other.
+#[test]
+fn a_read_that_waits_holds_up_no_write() {
+    let mut client = Client::new();
+    client.open(1, "port", ORDWR);
+    assert_eq!((client.read(10, 1, 9), client.write(11, 1, b"one")), (vec![], vec![]));
+    client.toy.verdict = Some(Ok(()));
+    assert_eq!(client.answer(), [(11, Reply::Wrote(3))]);
+    assert_eq!(client.write(12, 1, b"two"), []);
+    client.toy.verdict = None;
+    client.toy.give(b"ab");
+    assert_eq!(client.answer(), [(10, data(b"ab"))]);
+    assert_eq!(client.waiting(), [12]);
+}
+
+/// A read gives no more than goes in a message of the size agreed on, which each new session
+/// agrees on anew.
+#[test]
+fn a_read_fits_the_message() {
+    let mut client = Client::new();
+    for (msize, fits) in [(512, 512 - 24), (9000, 4096 - 24)] {
+        let version = T::Version { msize, version: VERSION };
+        assert_eq!(client.ask(NOTAG, &version), [(NOTAG, Reply::Other)]);
+        assert_eq!(client.ask(1, &attach(0, "ann", "")), [(1, Reply::Other)]);
+        client.open(1, "port", OREAD);
+        client.toy.give(&[b'x'; 9000]);
+        let replies = client.read(2, 1, 9000);
+        let [(2, Reply::Data(bytes))] = &replies[..] else { panic!("{replies:?}") };
+        assert_eq!(bytes.len(), fits);
+    }
+}
+
 /// A flushed request has no reply but that of the flush, and what is flushed takes nothing.
 #[test]
 fn flushes() {
@@ -376,10 +408,27 @@ fn what_is_refused() {
     assert_eq!(client.ask(1, &attach(9, "bob", "")), [(1, error("not for you"))]);
     assert_eq!(client.ask(1, &T::Open { fid: 0, mode: OWRITE }), [(1, error("permission denied"))]);
     assert_eq!(client.ask(1, &T::Open { fid: 1, mode: OREAD }), [(1, error("fid already open"))]);
+    let names = ninep::msg::Names::new(&["text"]).unwrap();
+    client.ask(1, &T::Walk { fid: 0, newfid: 4, names });
+    let truncate = T::Open { fid: 4, mode: OREAD | OTRUNC };
+    assert_eq!(client.ask(1, &truncate), [(1, error("permission denied"))]);
+    assert_eq!(client.ask(NOTAG, &T::Clunk { fid: 4 }), [(NOTAG, error("bad tag"))]);
     let unchanged = T::Wstat { fid: 3, stat: Stat::unchanged() };
     assert_eq!(client.ask(1, &unchanged), [(1, Reply::Other)]);
     let named = T::Wstat { fid: 3, stat: Stat { name: "new", ..Stat::unchanged() } };
     assert_eq!(client.ask(1, &named), [(1, error("permission denied"))]);
+}
+
+#[test]
+fn a_limit_on_fids() {
+    let mut client = Client::new();
+    let names = ninep::msg::Names::new(&[]).unwrap();
+    for newfid in 1..4096 {
+        client.ask(1, &T::Walk { fid: 0, newfid, names });
+    }
+    let refused = error("too many fids");
+    assert_eq!(client.ask(1, &T::Walk { fid: 0, newfid: 9999, names }), [(1, refused.clone())]);
+    assert_eq!(client.ask(1, &attach(9999, "ann", "")), [(1, refused)]);
 }
 
 /// A directory reads in pieces of whole records, and a file from any offset.

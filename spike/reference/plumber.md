@@ -30,7 +30,7 @@ In short:
 **Rules**
 - The file is sets of lines, with an empty line between. The first set whose patterns all fit does its actions, and no other is looked at. So the order is from special to general.
 - A pattern is a part of the message, a verb and an argument: `is`, `matches`, `isfile`, `isdir`, and three that change the message: `set`, `add`, `delete`.
-- `matches` must fit the whole part. **With `click` it fits the longest piece around the place that was pointed at**, and that piece becomes the data. Several `matches` on the data in one set must fit the same piece: so the first says how far a file name goes, and the second that it ends in `.c`.
+- `matches` must fit the whole part. **With `click` it fits a piece around the place that was pointed at**, and that piece becomes the data. Several `matches` on the data in one set must fit the same piece: so the first says how far a file name goes, and the second that it ends in `.c`.
 - `isfile` and `isdir` look the name up from the directory of the message, and give `$file` or `$dir`, whole.
 - `$0` to `$9` are what the last `matches` found. Variables are set between the sets; `include` takes in another file, first from the plumber's own directory, then from `/sys/lib/plumb`.
 - Actions: `plumb to` names the port. When nobody has it open, `plumb start` runs a program and drops the message; `plumb client` runs it and keeps the message until the port is opened. With neither the sender gets an error.
@@ -223,7 +223,7 @@ Many pages were read through a tool that summarises them, so look at the page it
 | A new rules file checked whole, the old rules kept if it is wrong, with the line in the error | A typing fault shouldn't leave the user without rules |
 | `client` holds the message up to a deadline and a fixed number; if the program ends or the time runs out, the message goes and the user is told | D-Bus lacks the limit. Without one, a program that crashes at start leaves a message for ever |
 | Several messages for one port while it starts: start once, queue the rest | Otherwise three fast clicks give three editors |
-| acme: the plumber first, its own search if nothing matches | A click then always does something. It is what users describe for newer acmes |
+| acme: files itself, then the plumber, then its search (7.6) | A click then always does something |
 
 | Avoid | Why |
 |---|---|
@@ -256,62 +256,67 @@ What a format is exactly, and where Plan 9's two trees differ, is in `plumber-fo
 - As there, and stricter where Plan 9 reads something else than was meant: the head of `lib/plumb` has the list.
 - A packed message has at most 64 KiB, its six lines at most 8 KiB. No zero byte is in it.
 - `wdir` begins with `/` or is empty. Anything else is refused by the plumber, not by the library. With an empty one only names that begin with `/` are found.
-- `click` counts **characters** from 0, and bytes that are no UTF-8 count as one each. Only digits; a place after the end is the end.
+- `click` counts **characters** from 0, and bytes that are no UTF-8 count as one each. It has only digits, else the message is refused. A place after the end is the end, however large the number.
 
 ### 7.3 Rules
 
 **Lines and sets** are as there, with these differences. Each is an error that is told with file and line, where Plan 9 drops or changes something without a word:
-- a missing end quote; a word after the argument of a verb that takes one, unless it begins with `#`;
-- a variable that has no value, in any place. A `$` before anything but a letter or digit stays as it is;
+- a missing end quote; a word after the argument of a verb that takes one, or after the value of an assignment, unless it begins with `#`;
+- a variable that nobody gave a value, in any place. `$0` to `$9` always have one, empty if there is none. A `$` before anything but a letter or digit stays as it is;
 - a combination that can never fit, or does nothing: those marked "never" and "nothing" in the table there;
 - `client` in a set without `plumb to`; two `plumb to` in a set that has patterns;
 - `data matches` after a `data set` in the same set;
-- `attr add` whose argument isn't `name=value` pairs, and `attr delete` of more than one name;
+- `attr add` whose argument isn't `name=value` pairs, or has a name twice, and `attr delete` of more than one name;
+- an `include` of a name with `/` in it that doesn't begin with one; the same for a program; an empty program;
 - a port called `send`, `rules`, `log`, `trial`, `one`, `.` or `..`, an empty one, or one with `/`, a blank or a control character.
 
-A last line without a newline is read. A comment line ends a set, as there: who puts one in the middle is told that a set has no action.
+The line that is told is the one with the fault, and for a whole set its first. A last line without a newline is read. A comment line ends a set, as there: who puts one in the middle is told that a set has no action.
 
 **Variables**
 - Your own are put in when a rule is read, in every verb. So a later value changes no earlier rule.
 - The special ones are put in at the message, for `isfile`, `isdir`, `set`, `add`, `delete`, `start` and `client`. In `is`, `matches` and `to` they have no value, which is an error.
 - One word stays one word, whatever a variable holds, and what it holds isn't looked at again.
-- **`add` is split into names and values when it is read**, before anything is put in. A value takes its variables then, and is quoted when packed. So a text can't bring attributes of its own. `add` replaces an attribute of that name.
+- **`add`**: the word is made first, in which quotes are taken away and a `$` in quotes is text, as in every word. But the places of the special variables are kept, and the word is split into names and values around them. So a text can't bring attributes of its own: `'addr=a b'` is one attribute, `addr=$data` is always one. A variable in a name is an error. `add` replaces an attribute of that name.
+- **What can't be packed**: `set` or `add` that would put a newline or a zero byte in a line, or make the message too long, or `wdir` relative, doesn't fit. So the next set is tried, and `log` says why.
 - Your own may have the name of a special one, as in the manual's example. It is then known in `is`, `matches` and `to`, and the special one elsewhere.
 
 **Matching**
 - Sets are tried in order, each on a copy of the message as it came. A set whose `to` isn't the port that the message names is passed over before all else.
-- Without `click`, and for other fields than the data, a pattern must fit the whole. The option of `lib/regexp` is the usual one, in which `.` and `[^...]` take no newline.
-- With `click`: the starts are the characters from 4 KiB before the place up to it. From each the leftmost match, and the longest there, is looked for. **The first that contains or touches the place is taken.** `^` fits only at the start of the text or of a line, unlike there.
+- Without `click`, and for other fields than the data, a pattern must fit the whole. Patterns are those of `lib/regexp` with its usual options: `.` and `[^...]` take no newline, and `\n` is one, unlike there.
+- With `click`: the starts are the characters from 4096 bytes before the place up to it. From each the leftmost match, and the longest there, is looked for. **The first that contains or touches the place is taken.** `^` fits only at the start of the text or of a line, unlike there.
 - If the match from one start begins later, the search goes on after that place. If there is none, or it begins after the click, it is over. The result is the same.
-- All searches for one message share one limit of steps. Beyond it the message is refused: `text takes too long to match`.
+- All searches for one message share one limit of 10 million steps, as `find_within` counts them. Beyond it the message is refused: `text takes too long to match`.
 - All `data matches` of a set that used the click must give the same piece.
 - `$0` to `$9` are of the last `matches` that fitted, in the whole set. A group that took no part is empty, and the others keep their number.
 - **After a set fitted the data is the piece**, and not `$0`, unless `data set` came later. `click` is taken away then.
 - `delete` of an attribute that isn't there fits.
 
 **Files**
-- `isfile` is anything but a directory, `isdir` a directory. A relative name is from `wdir`. `$file` and `$dir` are whole and cleaned names; without a pattern `isfile` or `isdir` in the set before, `$file` or `$dir` is an error when it is read.
+- `isfile` is anything but a directory, `isdir` a directory. A relative name is from `wdir`. `$file` and `$dir` are whole and cleaned names; without an `isfile` or `isdir` in the set, `$file` or `$dir` is an error when it is read. In an action that may stand anywhere in the set, for a pattern it must stand before.
 - **A name with a control character, or one that changes the direction of writing, is no file.** Those are U+0000 to U+001F, U+007F to U+009F, U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069, and what is no UTF-8. `log` says why.
-- A name that begins with `#` is no file: it would open a device around the name space.
+- A name that begins with `#` is no file, as it would open a device around the name space, and an empty name is none.
 
 **Actions**
 - `start` and `client`: one word is one argument, and an empty one an empty argument, at most 32 and 8 KiB together. More is an error, and nothing is started.
-- The program is looked for in `/bin`, or by a name that begins with `/`.
+- The program is looked for in `/bin`, or by a whole name.
 
 **The files of rules**
 - The user's `$home/lib/plumbing`, else `/lib/plumb/basic`. `include` takes a whole name, or one without `/`, which is under `/lib/plumb`; files are nested at most 10 deep.
 - A file is taken as a whole or not at all, with the ports, and the rules from before stay when it has an error.
-- `rules` reads back as there. Variables are left out, as they are put in already.
+- `rules` reads back as there, but your own variables are put in, and each word is quoted where that is needed, so that it reads in again as the same rules.
+- If no set fits and the message names a port, it goes there as it came.
 
 **The rules that come with r9** are in this order, as the first that fits wins: a page by `ls(1)`; `name:line:column`; the same under `/src`; `name:address`, for a number, `#number`, `/text/` and `$`; the same under `/src`; a file; a directory; the last two under `/src`. Places may end in a colon. **No rule gives text to a shell, or starts anything but `acme` and the script for a page.**
 
 ### 7.4 The plumber
 
 **One process that never waits.** It does no file operation but on its connection and its private files.
-- A child matches each message: it alone looks for files, reads rules, and starts programs. It gives its answer by a private file, and the write to `send` waits for that (`Outcome::Waits`).
+- A child matches each message: it alone looks for files and reads rules. **It gives back what the message became and what would be started, and does nothing itself.** The write to `send` waits for that (`Outcome::Waits`).
+- **The plumber decides**, as only it knows whether a port is open or *starting*. Then a second kind of child starts the program, which the limit of 2 seconds doesn't touch, waits for its end and tells the status. So two clicks start one editor.
 - The children are processes with a memory of their own, though r9 can share it now: one that hangs in a mount would hold up the end of the whole plumber else.
-- After 2 seconds the sender gets `the plumber's look at the files takes too long`. The child is killed. At most 4 can be stuck so; then every message is refused with that reason.
-- The child mounts the plumber's own connection on `/mnt/plumb` first, in a name space of its own, so that what it starts can open its port. The plumber itself never has that mount.
+- After 2 seconds the sender gets `the plumber's look at the files takes too long`. The child is killed. At most 4 children match at once. Messages wait for one that is free, for the same 2 seconds from their write on, so with 4 that are stuck each is refused with that reason.
+- A child mounts the plumber's post on `/mnt/plumb` first, in a name space of its own, as any program does, so that what it starts can open its port. The plumber itself never has that mount.
+- **What the plumber waits for** is one pipe, as in `acme`: a process passes on the requests of its connection, another writes to the pipe at each tenth of a second while something has a limit of time, and each child writes its answer there, in one write with its number in front, or several for a long one. The write end is inherited and in no file, so nobody else can answer. For rules a child gives back the files that it read, by name, at most 256 KiB in all, and the plumber reads the rules in them; so a trial can name file and line.
 
 **The files**, in a tree that only the owner can attach:
 
@@ -324,15 +329,16 @@ A last line without a newline is read. A comment line ends a set, as there: who 
 | a port | 400 | messages for it, a copy for each that has it open |
 | `one` | 500 | a directory with the ports again, which have `DMEXCL` there: a second open fails while the first lasts |
 
+- An open of `send`, `trial` or `log` with truncation, as `>` in a shell does it, changes nothing. A port takes none, as it can't be written.
 - An empty write to `send` or `trial` is refused, as it is no message. One to `rules` does nothing. An empty read gives nothing at once and takes no message.
 - What comes after a whole message in one write is an error, and the message isn't sent. Who sends opens `send` anew for each.
 - **`rules`**: `include /usr/ann/lib/plumbing` in one write has the file read and checked as a whole, and that write gets `file:line: reason`. An open that truncates makes a new set of rules, which is in force when the first write after it is good. Sets written by hand are checked at each write, up to the last empty line; what is no whole set at the close is dropped, and `log` says so.
-- The offset of a read or write means nothing, but for `rules`, `log` and a trial's answer.
+- The offset of a write means nothing, nor that of a read, but for `rules`, `log` and a trial's answer. One open file at a time can write `rules`.
 
 **Ports**
 - A read gives at most what is left of one message.
 - A reader has at most 32 messages that it hasn't read. A full one misses the next, which `log` says, and stops nobody else. The write to `send` fails only if no reader got it.
-- `DMEXCL` is freed when the program ends, however it ends, as its connection or its fid goes.
+- `DMEXCL` is freed when the last descriptor goes. The kernel closes those of a program however it ends, but a child may have one too: so `acme` opens it with `OCEXEC`, and its children close it.
 - A message for a port that doesn't exist is refused: `no such port`.
 
 **Programs that are started**
@@ -359,7 +365,7 @@ A last line without a newline is read. A comment line ends a set, as there: who 
 - **A window**: the file `plumb` of each window gives the packed message for what is selected there, or for the word around the last click, up to blanks. `textmenu` gets the item `Plumb` and copies that to `send`; the script is the process that waits, and shows the error in its menu.
 - `wdir` is a file of each window. An interactive `rc` writes its directory there at each `cd`, as a whole path; one in a subshell doesn't. `/dev/wdir` is hidden in a new window as `label` is.
 - `/mnt` is taken today by the scripts, which mount `wsys` there. They take `/mnt/wsys`.
-- **`acme`**, button 3: it looks for files itself first, as now, then sends, then looks for the text. So nothing gets slower or worse where it finds a file, and a rule of the user's for a file that is there isn't asked. It sends from a process of its own, and after 2 seconds without an answer goes on by itself; a later answer is ignored.
+- **`acme`**, button 3: it looks for files itself first, as now, then sends, then looks for the text. So nothing gets slower or worse where it finds a file, and a rule of the user's for a file that is there isn't asked. It sends from a process of its own, and after 3 seconds without an answer flushes the write and goes on by itself. The plumber answers within 2, and a message whose write was flushed before the plumber decided is dropped, so a click acts once.
 - **Only a click or a command sends.** No output of a program makes a message, and there are no links whose target isn't the text that is shown.
 
 ### 7.7 Who receives
@@ -379,7 +385,7 @@ A last line without a newline is read. A comment line ends a set, as there: who 
 ### 7.9 What can go wrong
 
 - **Text on the screen comes from anybody.** A click must do nothing that can't be undone, so the rules that come with r9 open and show.
-- Who may write `rules` runs any program as the user; who may write `send` runs what the rules let them; who may read a port or `log` sees each click. So all is the owner's alone, and `none` has no plumber: `/lib/namespace` doesn't mount it for them.
+- Who may write `rules` runs any program as the user; who may write `send` runs what the rules let them; who may read a port or `log` sees each click. So all is the owner's alone. A program that only takes the name `none` keeps its mounts, and so the owner's plumber: M20's command `none` makes a new name space, in which `/lib/namespace` has no plumber. That file mounts none by a name, as 7.5 forbids it.
 - What goes to a terminal, `log` too, is shown with control characters and those of 7.3 replaced.
 - A rules file is as good as a program.
 

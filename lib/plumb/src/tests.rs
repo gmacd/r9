@@ -143,9 +143,16 @@ fn attributes_change_in_their_places() {
     assert!(attributes.remove(b"a") && !attributes.remove(b"a"));
     assert_eq!((attributes.get(b"b"), attributes.get(b"a")), (Some(&b"x y"[..]), None));
     let before = attributes.clone();
-    for (name, value) in
-        [("", "1"), ("a b", "1"), ("a=", "1"), ("a'", ""), ("e", "\n"), ("b", "\0")]
-    {
+    for (name, value) in [
+        ("a\n", "1"),
+        ("a\0", "1"),
+        ("", "1"),
+        ("a b", "1"),
+        ("a=", "1"),
+        ("a'", ""),
+        ("e", "\n"),
+        ("b", "\0"),
+    ] {
         assert!(attributes.set(name.as_bytes(), value.as_bytes()).is_err(), "{name:?} {value:?}");
     }
     assert_eq!(attributes, before);

@@ -206,7 +206,8 @@ impl<N: Copy, S> LiveServer<N, S> {
         let mut stopped = Vec::new();
         self.waiting.retain(|waiting| {
             let Some(fid) = fids.get_mut(&waiting.fid) else { return false };
-            if stopped.contains(&waiting.fid) {
+            let is_read = matches!(waiting.kind, Kind::Read { .. });
+            if is_read && stopped.contains(&waiting.fid) {
                 return true;
             }
             let mut data = Vec::new();

@@ -253,3 +253,19 @@ All tried. `^` is the click. The program cuts the word at blanks, as a window do
 By the author, 2026-12-30: all changes are accepted, and `reference/plumber.md` says at its section 7 that they hold where the two differ. They are worked into the sheet, and that is read again, before M21-T2 and T4 begin.
 
 2026-12-31: worked into section 7 of the sheet, which was written anew. There `rules`, `trial` and `one` are as said here, and what M20, M23-T2 and M18 changed is in it too.
+
+## The second reading
+
+2026-12-31, of the new section 7 and of T1 and T3, by an agent that had seen neither. Verdict: T1 fit to merge, T3 for `acme` too; T2 and T4 not ready to write from the text.
+
+| Finding | What was done |
+|---|---|
+| A dozen places in 7.3 where two authors would differ: quotes and variables in `add`, values that can't be packed, `$3` without a value, a bad `click`, the limit of steps, names that are empty | each is said now |
+| A child that matches also started programs, so two clicks could start two editors | the child only answers, and the plumber decides |
+| `acme` and the plumber gave up at the same 2 s, so a click could act twice | 3 s for `acme`, and it flushes its write first |
+| In `LiveServer` a read that waits held up a write to the same open file | mended, with a test |
+| `> send` truncates, which was refused | it changes nothing |
+| `one/edit` stays taken while a child has the descriptor | `OCEXEC`, and the children close it |
+| 11 of 20 mutations of T1 and T3 survived | a test for each |
+
+It ran the first review's rules on 52 of its texts with a pattern matcher of its own: all agree with the tables.
