@@ -327,7 +327,7 @@ The first is recommended. The server's own end stays with the server. A server o
 ### 7.5 Servers
 
 - `lib/fileserver` does the checks, once for all: walk, open, create, remove and wstat by the rules of `intro(5)` and `stat(5)`. The cases are in `permissions.md`. A tree gives the owner, the group, the mode and the directory of a file. The server has the list of groups and answers who is in one or leads it (done, `Groups` in `lib/fileserver`). The programs have the checks off until T7 and T8, as the kernel attaches everybody as `none` before T5.
-- `diskfs` reads `/adm/users` when it starts, and at a mount when it has changed (done, T7). It uses only a list that nobody but `adm` and the root's owner can change now, by the owners, the modes and who changed it last. That proves nothing for the time before (decision 88). Without the file each user leads their own group, as `ramfs` does.
+- `diskfs` reads `/adm/users` when it starts, and at a mount when it has changed (done, T7). It uses only a list that nobody but `adm` and the root's owner can change now, by the owners, the modes and who changed it last. That proves nothing for the time before (decision 88). Without the file each user leads their own group, as `ramfs` does, but where others could have removed it nobody leads one.
 - `diskfs -a` checks nothing, to mend a file system, and only the host's owner can start it, as the disk is theirs.
 - `ramfs` keeps the owner of each file.
 - `wsys` and `acme`: the files belong to the user who started the server. Others are refused at the attach.

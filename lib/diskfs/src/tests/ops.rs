@@ -1,7 +1,7 @@
 //! Each operation and each limit.
 
 use super::*;
-use crate::fs::{ERR_OLD_GROUPS, ERR_OPEN_GROUPS, GROUPS_MAX};
+use crate::fs::{ERR_NO_GROUPS, ERR_OLD_GROUPS, ERR_OPEN_GROUPS, GROUPS_MAX};
 use crate::layout::{BITS, DIRECT, FANOUT, FILE_BLOCKS, Inode, SLOTS, SUPER};
 use crate::tests::disk::ERR_DISK;
 use fileserver::Groups;
@@ -833,6 +833,7 @@ fn groups_that_others_can_change_do_not_count() {
 #[test]
 fn a_list_that_others_can_remove_is_not_missed() {
     let mut fs = new_fs(400);
+    fs.set_report(|text| SAID.with_borrow_mut(|said| said.push(text.to_string())));
     let leads = |groups: Option<Groups>| groups.map(|groups| groups.has_leader("dev", "dev"));
     assert_eq!(fs.new_groups().map(leads), Ok(Some(true)));
     let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
@@ -842,27 +843,50 @@ fn a_list_that_others_can_remove_is_not_missed() {
         fs.wstat(id, &Stat { mode: DMDIR | 0o755, ..wanted() }, BY).unwrap();
         assert_eq!(fs.new_groups().map(leads), Ok(Some(true)));
     }
+    assert_eq!(SAID.take(), [ERR_NO_GROUPS; 2]);
 }
 
-/// Wherever the power goes while somebody writes over a file of another's, the file has the old text or
-/// says who wrote the new one.
+/// Wherever the power goes, or the disk fails, while somebody writes over a file of another's, neither
+/// text has the name of the other.
 #[test]
 fn a_text_never_has_the_name_of_another_writer() {
-    let mut fs = new_fs(400);
-    let id = fs.create(ROOT, "list", 0o666, BY).unwrap();
-    fs.write(id, 0, b"old", BY).unwrap();
-    let mut disk = fs.dev.clone();
-    fs.dev.log = Some(Vec::new());
-    fs.write(id, 0, b"new", By { uid: "eve", time: 200 }).unwrap();
-    let log = fs.dev.log.take().unwrap();
-    assert!(log.len() >= 3, "a name, a text and a change");
-    for write in &log {
-        disk.set(write);
-        let mut cut = Fs::mount(disk.clone()).unwrap();
-        let mut text = [0; 3];
-        cut.read(id, 0, &mut text).unwrap();
-        let muid = cut.attributes(id).unwrap().muid;
-        assert!(&text == b"old" || muid.as_str() == "eve");
+    for (first, second) in [("adm", "eve"), ("eve", "adm")] {
+        let mut fs = new_fs(400);
+        let id = fs.create(ROOT, "list", 0o666, BY).unwrap();
+        fs.write(id, 0, b"old", By { uid: first, time: 100 }).unwrap();
+        let check = |fs: &mut Fs<Disk>| {
+            let mut text = [0; 3];
+            fs.read(id, 0, &mut text).unwrap();
+            let muid = fs.attributes(id).unwrap().muid;
+            let writer = if &text == b"old" { first } else { second };
+            assert!([writer, "none"].contains(&muid.as_str()), "{text:?} of {muid:?}");
+        };
+        let before = fs.dev.clone();
+        let mut disk = before.clone();
+        fs.dev.log = Some(Vec::new());
+        let by = By { uid: second, time: 200 };
+        fs.write(id, 0, b"new", by).unwrap();
+        assert_eq!(fs.attributes(id).unwrap().muid.as_str(), second);
+        let log = fs.dev.log.take().unwrap();
+        assert_eq!(log.len(), 3, "nobody's name, a text and a name");
+        for write in &log {
+            disk.set(write);
+            check(&mut Fs::mount(disk.clone()).unwrap());
+        }
+        for block in (0..before.count).filter(|&at| before.block(at) != [0; BLOCK]) {
+            let mut fs = Fs::mount(before.clone()).unwrap();
+            fs.dev.failing.insert(block);
+            let _ = fs.write(id, 0, b"new", by);
+            fs.dev.failing.clear();
+            check(&mut fs);
+        }
+        for writes in 0..3 {
+            let mut fs = Fs::mount(before.clone()).unwrap();
+            fs.dev.writes_left = writes;
+            assert!(fs.write(id, 0, b"new", by).is_err());
+            fs.dev.writes_left = usize::MAX;
+            check(&mut fs);
+        }
     }
 }
 
@@ -886,12 +910,20 @@ fn groups_that_cannot_be_read_stay() {
     });
     assert!(failed.count() >= 5, "the inodes, two directories and the list");
     assert_eq!(SAID.take(), [ERR_OLD_GROUPS]);
-    fs.known_groups = None;
-    assert!(fs.new_groups().unwrap().is_some());
-    fs.dev.failing.extend(&used);
-    assert!(fs.new_groups().is_err());
-    fs.dev.failing.clear();
+    let fails = |fs: &mut Fs<Disk>| {
+        fs.dev.failing.extend(&used);
+        assert!(fs.new_groups().is_err());
+        fs.dev.failing.clear();
+    };
+    fs.new_groups().unwrap();
+    fails(&mut fs);
     assert_eq!(SAID.take(), [ERR_OLD_GROUPS], "it could be read in between");
+    fs.wstat(ROOT, &Stat { mode: DMDIR | 0o777, ..wanted() }, BY).unwrap();
+    assert!(fs.new_groups().unwrap().is_some());
+    fails(&mut fs);
+    assert!(fs.new_groups().unwrap().is_some());
+    assert_eq!(SAID.take(), [ERR_OPEN_GROUPS, ERR_OLD_GROUPS, ERR_OPEN_GROUPS]);
+    fs.wstat(ROOT, &Stat { mode: DMDIR | 0o755, ..wanted() }, BY).unwrap();
     fs.known_groups = None;
     let groups = fs.new_groups().unwrap().unwrap();
     assert!(groups.has_member("dev", "ann"));

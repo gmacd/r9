@@ -240,6 +240,16 @@ fn the_owner_takes_a_name_only_in_its_place() {
     let place = find("/srv/place", false);
     ns.bind(&find("/srv/bound", true), &place, MREPL).expect("it binds");
     assert_eq!(make(&ns, "/srv/place").err(), Some(ERR_EXISTS));
+    for count in 0.. {
+        let (made, is_short) = crate::testalloc::without_allocation_if_any(count, || {
+            make(&ns, "/srv/place").map(drop)
+        });
+        if !is_short {
+            assert!(count > 6, "two walks and a look at the directory");
+            break;
+        }
+        assert_eq!(made, Err(ERR_NOMEM), "allocation {count}");
+    }
     ns.unmount(None, &find("/srv/place", false)).expect("it can be undone");
     for path in ["/srv/union", "/srv/bound", "/srv/place"] {
         assert_eq!(namespace::remove(&ns, path.as_bytes()), Ok(()), "{path}");

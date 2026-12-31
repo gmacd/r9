@@ -526,7 +526,7 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 /// A file that [`dev::is_for_device`] isn't opened but made, if it would be in the same place.
 pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
     let (dir, name) = match lookup(ns, path, true) {
-        Ok(chan) => match place_to_replace(ns, path, &chan) {
+        Ok(chan) => match place_to_replace(ns, path, &chan)? {
             Some(place) => place,
             None => return dev::open(chan, mode | OTRUNC),
         },
@@ -568,14 +568,24 @@ fn place_to_create<'a>(
 /// that.  It isn't when the new file would be in another directory of a union, so that the old one
 /// would still have the name, nor when something is mounted on the name, which could not be
 /// unmounted any more.
-fn place_to_replace<'a>(ns: &Nspace, path: &'a [u8], chan: &Chan) -> Option<(Arc<Chan>, &'a [u8])> {
+fn place_to_replace<'a>(
+    ns: &Nspace,
+    path: &'a [u8],
+    chan: &Chan,
+) -> crate::Result<Option<(Arc<Chan>, &'a [u8])>> {
     if !dev::is_for_device(chan) {
-        return None;
+        return Ok(None);
     }
-    let place = place_to_create(ns, path, ERR_NOENT).ok()?;
-    let is_same_device = place.0.dev() == chan.dev();
-    let is_mounted_on = lookup(ns, path, false).is_ok_and(|file| ns.union_on(&file).is_some());
-    (is_same_device && !is_mounted_on).then_some(place)
+    let found = place_to_create(ns, path, ERR_NOENT)
+        .and_then(|place| Ok((place, lookup(ns, path, false)?)));
+    match found {
+        Ok((place, file)) => {
+            let is_its = place.0.dev() == chan.dev() && ns.union_on(&file).is_none();
+            Ok(is_its.then_some(place))
+        }
+        Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => Err(err),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Remove the file `path` names in the name space `ns`, looked up as

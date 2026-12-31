@@ -90,6 +90,9 @@ and the list must belong to one of the two, who must also be the last who change
 nothing may be
 .BR none 's.
 Then nobody leads a group.
+Without a list each user leads the group of their own name, but nobody leads one where the root or
+.B /adm
+is open to others, who could have removed it.
 .PP
 That can't show what was done before.
 Others may have put any owner on a file while the disk was served with

@@ -725,7 +725,7 @@ period, the next tick comes at once, but how much is left varies, so that doesn'
 
 - It is no new right, as the host's owner may remove any name there. But `echo 0 >/srv/x` and `ramfs -s x` of the owner's now replace a name of `ann`'s without a word. A name of the owner's own still gives `file already exists`.
 - Who has the old file open or mounted keeps it, with its server. A program that mounted a false server by hand isn't told.
-- It isn't done where something is mounted on the name, nor where the create of a union would go to another device: then the file exists, as before.
+- It isn't done where something is mounted on the name, nor where the create of a union would go to another device: then the file is opened, as before.
 - Names that only the owner can make would have done it too, but each program would need such a name.
 
 ## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before

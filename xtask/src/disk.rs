@@ -373,7 +373,7 @@ mod tests {
         fs::write(from.join("small"), "small").unwrap();
         let large: Vec<u8> = (0..300_000).map(|at| (at / 9) as u8).collect();
         fs::write(from.join("sub/large"), &large).unwrap();
-        fs::set_permissions(from.join("small"), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(from.join("small"), fs::Permissions::from_mode(0o662)).unwrap();
         let time = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         File::open(from.join("small")).unwrap().set_modified(time).unwrap();
         File::open(from.join("sub")).unwrap().set_modified(time).unwrap();

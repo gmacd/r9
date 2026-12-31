@@ -30,6 +30,11 @@ pub const ERR_OPEN_GROUPS: &str = "/adm/users: nobody leads a group, as others c
     and must be adm's or the root's owner's, as must the last change of the list. \
     Read the list before you mend that: a touch or an edit accepts what is in it";
 
+/// What is said when there is no list, and others could have removed it.
+pub const ERR_NO_GROUPS: &str = "/adm/users: nobody leads a group, as there is no list and others \
+    could have removed it: the root, and /adm if it is there, must not be writable by group or \
+    others, and must be adm's or the root's owner's";
+
 /// What is said of a list on a disk that is damaged there.
 pub const ERR_LOST_GROUPS: &str = "/adm/users: not used, as the disk is damaged there";
 
@@ -38,6 +43,9 @@ pub const ERR_OLD_GROUPS: &str = "/adm/users: can't be read now, so no change of
 
 /// The bits of a mode that let others than the owner write a file.
 const OTHERS_WRITE: u32 = 0o022;
+
+/// Who changed a file last while two have a part in its text.
+const NOBODY: &str = "none";
 
 /// Whose the list of users may be besides the root's owner.
 const KEEPER: &str = "adm";
@@ -286,10 +294,13 @@ impl<D: Device> Fs<D> {
     /// it was served without checks.
     pub fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
         let (found, groups) = match self.find_groups() {
-            Ok(found) if self.known_groups == Some(found) => {
-                self.wrong_groups = self.wrong_groups.filter(|&wrong| wrong != ERR_OLD_GROUPS);
+            Ok(found)
+                if self.known_groups == Some(found)
+                    && self.wrong_groups != Some(ERR_OLD_GROUPS) =>
+            {
                 return Ok(None);
             }
+            Ok(found @ (None, false)) => (Some(found), Err(ERR_NO_GROUPS)),
             Ok(found @ (_, false)) => (Some(found), Err(ERR_OPEN_GROUPS)),
             Ok(found @ (None, true)) => (Some(found), Ok(Groups::default())),
             Ok(found @ (Some(qid), true)) => (Some(found), self.read_groups(qid.path)),
@@ -298,7 +309,7 @@ impl<D: Device> Fs<D> {
         let (wrong, groups) = match groups {
             Ok(groups) => (None, Ok(groups)),
             Err(ERR_GROUPS | ERR_ISDIR) => (Some(ERR_GROUPS), Ok(Groups::unknown())),
-            Err(ERR_OPEN_GROUPS) => (Some(ERR_OPEN_GROUPS), Ok(Groups::unknown())),
+            Err(err @ (ERR_OPEN_GROUPS | ERR_NO_GROUPS)) => (Some(err), Ok(Groups::unknown())),
             Err(ERR_DAMAGED) => (Some(ERR_LOST_GROUPS), Ok(Groups::unknown())),
             Err(err) => (Some(ERR_OLD_GROUPS), Err(err)),
         };
@@ -663,8 +674,8 @@ impl<D: Device> Fs<D> {
     /// over, for which its version is raised.  What was written after its end is taken out again,
     /// and when that fails too, all changes end.
     ///
-    /// Who writes over a text of somebody else's is noted before the text is there, so that a power cut
-    /// can't leave it in the other's name.
+    /// A text of somebody else's is nobody's before it is written over, and the writer's once that is
+    /// done.  So a power cut or an error never leaves the text of one in the name of the other.
     pub fn write(
         &mut self,
         id: Id,
@@ -686,7 +697,7 @@ impl<D: Device> Fs<D> {
         let user = owner(by.uid)?;
         self.make_room(&inode, offset, data.len())?;
         if user != inode.muid && offset < inode.length {
-            inode.muid = user;
+            inode.muid = owner(NOBODY)?;
             self.write_inode(ino, &inode)?;
             self.flush()?;
         }
@@ -697,7 +708,8 @@ impl<D: Device> Fs<D> {
             self.write_inode(ino, &inode)
         });
         if stored.is_err() {
-            touch(&mut old, user, by.time);
+            let is_same = user == old.muid;
+            touch(&mut old, if is_same { user } else { owner(NOBODY)? }, by.time);
             let is_undone = self.end_at_length(ino, &mut old).is_ok();
             self.is_stopped |= self.must_undo && !is_undone;
             let _ = self.flush();
