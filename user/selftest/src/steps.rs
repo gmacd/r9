@@ -459,7 +459,8 @@ fn check_another_user() {
     collect("killed");
 }
 
-/// `db` ends a process that somebody else waits for.
+/// `db` ends a process that somebody else waits for.  The three may end in any order, and what ran
+/// `db` has the status of the first.
 fn check_a_kill_beside_another() {
     let pid = child(libr9::RFFDG, || _ = libr9::sleep(600_000));
     let control = libr9::File::open(&alloc::format!("/proc/{pid}/ctl"), libr9::OWRITE);
@@ -470,9 +471,9 @@ fn check_a_kill_beside_another() {
     super::interrupt::wait_asleep(waiter);
     let ran = db(&[&alloc::format!("{pid}")], "kill\n");
     expect(ran.errors == alloc::format!("db: {pid}: in use\n"), &ran.errors);
-    let mut ended = [super::notes::wait_status(), super::notes::wait_status()];
+    let mut ended = [ran.status, super::notes::wait_status(), super::notes::wait_status()];
     ended.sort();
-    expect(ended == ["", "killed"], "db left a process");
+    expect(ended == ["", "in use", "killed"], "db left a process");
 }
 
 /// Wait until the process `pid`, which may be asleep in a call, has come to the stop it is to make,
