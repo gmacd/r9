@@ -513,7 +513,7 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 }
 
 /// Open the file `path` names in the name space `ns` with `mode`, truncated
-/// when it exists and otherwise made with the permissions `perm`, and return
+/// when it exists, but for a file that [`dev::is_for_device`], and otherwise made with the permissions `perm`, and return
 /// its open Chan.  The path is one [`lookup`] takes.  A new file is made in the
 /// directory that holds it, or, when something is mounted there, in the first
 /// member bound with [`MCREATE`].  When the device does not make it and the
@@ -524,6 +524,7 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 /// too, and so does an interrupted create or an interrupted second walk.
 pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
     let missing = match lookup(ns, path, true) {
+        Ok(chan) if dev::is_for_device(&chan) => dev::ERR_EXISTS,
         Ok(chan) => return dev::open(chan, mode | OTRUNC),
         Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
         Err(err) => err,

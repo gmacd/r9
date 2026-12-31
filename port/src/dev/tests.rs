@@ -171,6 +171,48 @@ fn a_remove_is_for_the_owner() {
     reset_for_test();
 }
 
+/// A create by the host's owner takes the place of a name that another user made, which then can't be
+/// made again by them, and what they have open is another file.  Files in a segment's directory are
+/// opened, as ever.
+#[test]
+fn the_owner_takes_a_name_from_others() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    drop(run_for_test("owner"));
+    let owner = crate::proc::up().expect("it runs");
+    let ns = namespace::boot().expect("there is memory");
+    let anns = run_as("ann");
+    let ann = crate::proc::up().expect("it runs");
+    let run = |pid| crate::mach::mach().current.store(pid, Ordering::Relaxed);
+    let names = [("/srv/post", OWRITE, 0o600), ("#g/segment", OREAD, ninep::DMDIR | 0o700)];
+    for (path, mode, perm) in names {
+        let make = |ns| namespace::create(ns, path.as_bytes(), mode, perm);
+        let theirs = make(&anns).expect(path);
+        run(owner);
+        let ours = make(&ns).expect(path);
+        assert_ne!(ours.qid(), theirs.qid(), "{path}");
+        let found = namespace::lookup(&ns, path.as_bytes(), true).expect(path);
+        assert_eq!(found.qid(), ours.qid(), "{path}");
+        run(ann);
+        assert!(make(&anns).is_err(), "{path}");
+        assert!(remove(theirs).is_err(), "{path}");
+        run(owner);
+        assert!(namespace::lookup(&ns, path.as_bytes(), true).is_ok(), "{path}");
+        if mode == OWRITE {
+            assert_eq!(make(&ns).err(), Some(ERR_EXISTS), "the owner's own name stays");
+        }
+        run(ann);
+    }
+    let theirs = namespace::create(&anns, b"#g/anns", OREAD, ninep::DMDIR | 0o777).expect("made");
+    run(owner);
+    namespace::create(&ns, b"#g/anns/ctl", OWRITE, 0).expect("it opens");
+    drop(theirs);
+    for path in ["/srv/post", "#g/segment", "#g/anns"] {
+        assert_eq!(namespace::remove(&ns, path.as_bytes()), Ok(()), "{path}");
+    }
+    reset_for_test();
+}
+
 /// A file's record names whoever is the host's owner now, and a variable's whoever asks.
 #[test]
 fn a_record_has_the_owners_name() {
