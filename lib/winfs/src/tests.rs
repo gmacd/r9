@@ -1420,6 +1420,81 @@ fn a_new_version_starts_again() {
     client.attach("").unwrap();
 }
 
+/// What no file here can do is refused, and leaves the fids as they were.
+#[test]
+fn what_the_files_cannot_do_is_refused() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    let auth = T::Auth { afid: 90, uname: "test", aname: "" };
+    assert_eq!(client.call(&auth).unwrap_err(), "authentication not required");
+    assert_eq!(client.call(&T::Clunk { fid: 90 }).unwrap_err(), "unknown fid");
+    let create = T::Create { fid: root, name: "new", perm: 0o644, mode: OREAD };
+    assert_eq!(client.call(&create).unwrap_err(), "permission denied");
+    let wanted = Stat { name: "other", ..Stat::unchanged() };
+    let wstat = T::Wstat { fid: root, stat: wanted };
+    assert_eq!(client.call(&wstat).unwrap_err(), "permission denied");
+    client.get(root, "label").unwrap();
+    for spec in ["", "new"] {
+        assert_eq!(client.attach_as(root, spec).unwrap_err(), "fid in use");
+    }
+    let label = client.open(root, "label", OREAD).unwrap();
+    assert_eq!(client.call(&T::Open { fid: label, mode: OREAD }).unwrap_err(), "fid already open");
+    client.read(label).unwrap();
+}
+
+/// Only a version may have no tag, and one that isn't known starts nothing.
+#[test]
+fn a_version_is_first_and_alone_without_a_tag() {
+    let mut client = Client::new();
+    let root = client.attach("").unwrap();
+    let requests = [T::Stat { fid: root }, T::Flush { oldtag: 1 }, T::Clunk { fid: root }];
+    for request in requests {
+        let out = client.send(NOTAG, &request);
+        assert_eq!(replies(&out), [(NOTAG, R::Error { name: "bad tag" })]);
+    }
+    client.call(&T::Stat { fid: root }).unwrap();
+    let out = client.send(NOTAG, &T::Version { msize: 1 << 20, version: "9P1999" });
+    let unknown = R::Version { msize: MSIZE as u32, version: "unknown" };
+    assert_eq!(replies(&out), [(NOTAG, unknown)]);
+    assert_eq!(client.attach("").unwrap_err(), "no version agreed");
+    assert_eq!(client.call(&T::Stat { fid: root }).unwrap_err(), "unknown fid");
+}
+
+/// A directory is read from its start, or from where the last read ended.
+#[test]
+fn a_directory_is_read_on_only_from_where_it_was() {
+    let mut client = Client::new();
+    client.attach("new").unwrap();
+    let all = client.attach("").unwrap();
+    let dir = client.open(all, "", OREAD).unwrap();
+    let mut read = |offset, count| client.call(&T::Read { fid: dir, offset, count });
+    let first = read(0, 100).unwrap();
+    let len = first.len() as u64;
+    assert!(len > 0);
+    for offset in [1, len - 1, len + 1, u64::MAX] {
+        assert_eq!(read(offset, 100).unwrap_err(), "bad offset in directory");
+    }
+    let second = read(len, 100).unwrap();
+    assert!(!second.is_empty() && second != first);
+    assert_eq!(read(len, 100).unwrap_err(), "bad offset in directory");
+    assert_eq!(read(0, 100).unwrap(), first);
+    assert_eq!(read(0, 10).unwrap_err(), "count too small for a directory entry");
+}
+
+/// Each of several flushes of a request has its answer, in their order, as has one of a request
+/// that nobody made.
+#[test]
+fn every_flush_is_answered() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    let mouse = client.open(root, "mouse", OREAD).unwrap();
+    client.drain(mouse);
+    assert_eq!(client.start_read(20, mouse), []);
+    for (tag, oldtag) in [(21, 20), (22, 20), (23, 23), (24, 999)] {
+        assert_eq!(replies(&client.send(tag, &T::Flush { oldtag })), [(tag, R::Flush)]);
+    }
+}
+
 #[test]
 fn only_some_modes_open_a_file() {
     let mut client = Client::new();
