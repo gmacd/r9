@@ -65,7 +65,7 @@ impl Files for NoFiles {
     fn set_mode(&mut self, _: &str, _: u32) -> Result<(), Reason> {
         Err(NONE.into())
     }
-    fn replace(&mut self, _: &str, _: &str) -> Result<(), Reason> {
+    fn replace(&mut self, _: &str, _: &str, _: u32) -> Result<(), Reason> {
         Err(NONE.into())
     }
     fn remove(&mut self, _: &str) -> Result<(), Reason> {

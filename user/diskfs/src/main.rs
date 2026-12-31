@@ -55,7 +55,7 @@ extern crate alloc;
 
 use alloc::{boxed::Box, format, vec::Vec};
 
-use diskfs::{Aside, BLOCK, Block, By, CACHE_MAX, Cache, Device, Finding, Fs};
+use diskfs::{Aside, BLOCK, Block, By, CACHE_MAX, Cache, Device, Finding, Fs, Settled};
 use fileserver::Server;
 use libr9::{Clock, Error, File, path};
 
@@ -167,8 +167,18 @@ fn start(file: &str, is_repair: bool, has_checks: bool, name: Option<&str>) -> R
     let mut fs = Fs::mount(disk)?;
     if is_repair && !aside.is_empty() {
         let by = By { uid: &libr9::own_user()?, time: Clock::open().now() };
-        let settled = fs.settle(&aside, by, |name| {
-            libr9::eprintln!("diskfs: {file}: {name}: the old one, as the new one was cut short");
+        let settled = fs.settle(&aside, by, |settled| match settled {
+            Settled::Back(name) => {
+                libr9::eprintln!(
+                    "diskfs: {file}: {name}: the old one, as the new one was cut short"
+                )
+            }
+            Settled::Removed(name) => {
+                libr9::eprintln!("diskfs: {file}: {name}: removed, as its writing was cut short")
+            }
+            Settled::Kept(name) => {
+                libr9::eprintln!("diskfs: {file}: {name}: kept, as no file has the name it was for")
+            }
         });
         settled.unwrap_or_else(|err| {
             libr9::eprintln!("diskfs: {file}: files put aside: {err}");

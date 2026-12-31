@@ -2,6 +2,7 @@
 //! has the old contents, so it is the same as a cut before it.
 
 use super::*;
+use ninep::DMTMP;
 use std::println;
 use std::rc::Rc;
 
@@ -490,9 +491,9 @@ fn a_cut_while_a_file_is_replaced_leaves_the_old_or_the_new_one() {
             let mut cut = Fs::mount(cut).unwrap();
             let mut names = Vec::new();
             if !aside.is_empty() {
-                cut.settle(&aside, BY, |name| names.push(name.to_string())).unwrap();
+                cut.settle(&aside, BY, |settled| names.push(format!("{settled:?}"))).unwrap();
             }
-            assert!(names.iter().all(|name| name == "large") && names.len() < 2);
+            assert!(names.iter().all(|name| name == "Back(\"large\")") && names.len() < 2);
             settled += names.len();
             assert_clean(&mut cut);
             let now = all_files(&mut cut)[&op_path(old)].clone();
@@ -501,6 +502,204 @@ fn a_cut_while_a_file_is_replaced_leaves_the_old_or_the_new_one() {
         }
     }
     assert!(settled > 0 && found[0] > 0 && found[1] > 0, "{settled} {found:?}");
+}
+
+/// A new file as `libr9` makes it, with the mark until it has its name: wherever that is cut off, the
+/// name leads to the old one or the new one, whole, once the disk is repaired and settled, and the
+/// new one is under no other name.
+#[test]
+fn a_cut_leaves_no_unfinished_file() {
+    const NEW: &str = "/dir/large.~7.0";
+    let step = |fs: &mut Fs<Disk>, step: usize| {
+        let dir = find(fs, "/dir");
+        let id = |fs: &mut Fs<Disk>, path| find(fs, path);
+        let (old, unchanged) = ("/dir/large", Stat::unchanged());
+        match step {
+            0 => fs.create(dir, "large.~7.0", DMTMP | 0o644, BY).map(drop),
+            1..=3 => {
+                let new = id(fs, NEW);
+                let at = (step - 1) * 3 * BLOCK;
+                fs.write(new, at as u64, &[9; 3 * BLOCK], BY).map(drop)
+            }
+            4 => {
+                let old = id(fs, old);
+                fs.wstat(old, &Stat { name: "large.~old", ..unchanged }, BY)
+            }
+            5 => {
+                let new = id(fs, NEW);
+                fs.wstat(new, &Stat { name: "large", mode: 0o640, ..unchanged }, BY)
+            }
+            _ => {
+                let old = id(fs, "/dir/large.~old");
+                fs.remove(old, BY)
+            }
+        }
+    };
+    let mut fs = Fs::mount(used_disk(200)).unwrap();
+    let before = all_files(&mut fs)["/dir/large"].clone();
+    let after = Some(vec![9; 9 * BLOCK]);
+    let mut disk = fs.dev.clone();
+    let (mut back, mut removed, mut is_marked, mut found) = (0, 0, 0, [0; 2]);
+    for at in 0..7 {
+        fs.dev.log = Some(Vec::new());
+        step(&mut fs, at).unwrap();
+        for write in in_steps(&disk, fs.dev.log.take().unwrap()) {
+            disk.set(&write);
+            let mut cut = disk.clone();
+            repair_disk(&mut cut).unwrap();
+            let aside = check_disk(&mut cut).1.aside;
+            let mut cut = Fs::mount(cut).unwrap();
+            let is_put_aside = all_files(&mut cut).get("/dir/large").is_none();
+            let mut done = [0; 2];
+            cut.settle(&aside, BY, |settled| match settled {
+                Settled::Back(name) => {
+                    assert_eq!(name, "large");
+                    done[0] += 1;
+                }
+                Settled::Removed(name) => {
+                    assert_eq!(name, "large.~7.0");
+                    done[1] += 1;
+                }
+                Settled::Kept(name) => panic!("{name} was kept"),
+            })
+            .unwrap();
+            assert_eq!(done[0] == 1, is_put_aside, "step {at}");
+            (back, removed) = (back + done[0], removed + done[1]);
+            assert_clean(&mut cut);
+            let files = all_files(&mut cut);
+            let now = files["/dir/large"].clone();
+            assert!(now == before || now == after, "step {at}");
+            assert!(at < 5 || is_put_aside || now == after, "step {at}");
+            assert!(!files.contains_key(NEW), "step {at}");
+            found[usize::from(now == after)] += 1;
+            let id = find(&mut cut, "/dir/large");
+            with_stat(&mut cut, id, |stat| is_marked += usize::from(stat.mode & DMTMP != 0));
+        }
+    }
+    assert!(back > 0 && removed > back && is_marked == 1, "{back} {removed} {is_marked}");
+    assert!(found[0] > 0 && found[1] > 0, "{found:?}");
+    let id = find(&mut fs, "/dir/large");
+    with_stat(&mut fs, id, |stat| assert_eq!(stat.mode, 0o640));
+}
+
+/// When the mark can't be taken off once the name is written, that is an error, and the file has the
+/// name and all its bytes.  The old one can't take the name back.
+#[test]
+fn a_name_whose_mark_stays_is_an_error() {
+    let mut fs = new_fs(100);
+    add(&mut fs, "file.~old", b"old");
+    let id = fs.create(ROOT, "file.~7.0", DMTMP | 0o644, BY).unwrap();
+    fs.write(id, 0, b"new", BY).unwrap();
+    let wanted = Stat { name: "file", mode: 0o644, ..Stat::unchanged() };
+    fs.dev.writes_left = 1;
+    assert!(fs.wstat(id, &wanted, BY).is_err());
+    fs.dev.writes_left = usize::MAX;
+    let old = find(&mut fs, "/file.~old");
+    assert!(fs.wstat(old, &Stat { name: "file", ..Stat::unchanged() }, BY).is_err());
+    let mut fs = Fs::mount(fs.dev.clone()).unwrap();
+    let aside = check_disk(&mut fs.dev).1.aside;
+    fs.settle(&aside, BY, |settled| panic!("{settled:?}")).unwrap();
+    let files = all_files(&mut fs);
+    assert_eq!(
+        (&files["/file"], &files["/file.~old"]),
+        (&Some(b"new".to_vec()), &Some(b"old".to_vec()))
+    );
+    with_stat(&mut fs, id, |stat| assert_eq!(stat.mode, DMTMP | 0o644));
+}
+
+/// Only a file with both, the mark and the form of the name, is removed, and only if there is a
+/// file of the name that it was to get.
+#[test]
+fn settling_removes_only_what_has_the_mark_and_the_name() {
+    let mut fs = new_fs(100);
+    let names = [
+        "a.~1.2.~30.4",
+        "a.~1.2",
+        "a.~.2",
+        "a.~1.",
+        "a.~1",
+        "a.~1.2.3",
+        "a.~1.x",
+        ".~1.2",
+        "a~1.2",
+        "a.~1.2 ",
+        "a.~+1.2",
+        "plain",
+        "a.~old.~1",
+    ];
+    for name in names {
+        fs.create(ROOT, name, DMTMP | 0o644, BY).unwrap();
+    }
+    for name in ["a", "a.~1.2", "a.~1.2.~30.4", "b.~1.2", "b", "c"] {
+        if fs.walk(ROOT, name).is_err() {
+            fs.create(ROOT, name, 0o644, BY).unwrap();
+        }
+    }
+    fs.create(ROOT, "gone.~1.2", DMTMP | 0o644, BY).unwrap();
+    fs.create(ROOT, "d", 0o644, BY).unwrap();
+    fs.create(ROOT, "d.~1.2", DMDIR | DMTMP | 0o755, BY).unwrap();
+    let mut gone = Vec::new();
+    let aside = check_disk(&mut fs.dev).1.aside;
+    fs.settle(&aside, BY, |settled| gone.push(format!("{settled:?}"))).unwrap();
+    assert_eq!(gone, ["Removed(\"a.~1.2.~30.4\")", "Removed(\"a.~1.2\")", "Kept(\"gone.~1.2\")"]);
+    assert_eq!(all_files(&mut fs).len(), names.len() - 2 + 7);
+    assert_clean(&mut fs);
+}
+
+/// A whole copy that was kept, as nothing had its name, is there at the next start too, when the
+/// name has been used again.
+#[test]
+fn a_copy_that_was_kept_stays() {
+    let mut fs = new_fs(100);
+    let id = fs.create(ROOT, "f.~7.1", DMTMP | 0o644, BY).unwrap();
+    fs.write(id, 0, b"the only copy", BY).unwrap();
+    for said in [&["Kept(\"f.~7.1\")"][..], &[]] {
+        let aside = check_disk(&mut fs.dev).1.aside;
+        let mut settled = Vec::new();
+        fs.settle(&aside, BY, |what| settled.push(format!("{what:?}"))).unwrap();
+        assert_eq!(settled, said);
+        assert_eq!(all_files(&mut fs)["/f.~7.1"], Some(b"the only copy".to_vec()));
+        assert_eq!(with_stat(&mut fs, id, |stat| stat.mode), 0o644);
+        if !said.is_empty() {
+            add(&mut fs, "f", b"short");
+        }
+    }
+}
+
+/// Unless a file is one to be removed before or after a wstat, no cut in that has it removed, with
+/// every mix of names, marks and lengths, and there are the files whose names it could want.
+#[test]
+fn a_cut_in_a_wstat_never_leaves_a_file_to_be_removed() {
+    let names = ["f", "g", "f.~1.2", "g.~3.4", "f.~old"];
+    let is_doomed = |name, mark| unfinished(name).is_some() && mark != 0;
+    let pairs = names.iter().flat_map(|from| names.iter().map(move |to| (*from, *to)));
+    let marks = [(0, 0), (0, DMTMP), (DMTMP, 0), (DMTMP, DMTMP)];
+    for ((from, to), (before, after)) in pairs.flat_map(|pair| marks.map(|marks| (pair, marks))) {
+        if is_doomed(from, before) || is_doomed(to, after) {
+            continue;
+        }
+        for length in [u64::MAX, 0, 3, 9000] {
+            let mut fs = new_fs(100);
+            let others = ["f", "g"].iter().filter(|name| **name != from && **name != to);
+            let count = 1 + others.map(|name| add(&mut fs, name, b"other")).count();
+            let id = fs.create(ROOT, from, before | 0o644, BY).unwrap();
+            fs.write(id, 0, b"the text", BY).unwrap();
+            let mut disk = fs.dev.clone();
+            fs.dev.log = Some(Vec::new());
+            let wanted = Stat { name: to, mode: after | 0o600, length, ..Stat::unchanged() };
+            fs.wstat(id, &wanted, BY).unwrap();
+            for write in in_steps(&disk, fs.dev.log.take().unwrap()) {
+                disk.set(&write);
+                let mut cut = disk.clone();
+                repair_disk(&mut cut).unwrap();
+                let aside = check_disk(&mut cut).1.aside;
+                let mut cut = Fs::mount(cut).unwrap();
+                cut.settle(&aside, BY, |_| {}).unwrap();
+                let left = all_files(&mut cut).len();
+                assert_eq!(left, count, "{from} {before:x} to {to} {after:x}, {length}");
+            }
+        }
+    }
 }
 
 /// Only a file that nothing has taken the place of is given its name back.
@@ -513,8 +712,8 @@ fn settling_changes_no_other_name() {
     fs.create(ROOT, "dir.~old", DMDIR | 0o755, BY).unwrap();
     let mut names = Vec::new();
     let aside = check_disk(&mut fs.dev).1.aside;
-    fs.settle(&aside, BY, |name| names.push(name.to_string())).unwrap();
-    assert_eq!(names, ["alone"]);
+    fs.settle(&aside, BY, |settled| names.push(format!("{settled:?}"))).unwrap();
+    assert_eq!(names, ["Back(\"alone\")"]);
     let mut left: Vec<_> = all_files(&mut fs).into_keys().collect();
     left.sort();
     assert_eq!(left, ["/.~old", "/alone", "/both", "/both.~old", "/dir.~old", "/other.~older"]);
@@ -536,4 +735,84 @@ fn settling_reaches_every_directory() {
         assert_eq!(settled, count);
         assert!((0..count).all(|index| all_files(&mut fs).contains_key(&format!("/d{index}/f"))));
     }
+}
+
+/// Whatever a cut leaves of a [`Fs::settle`], the next one ends as if nothing had been cut, also when
+/// that is cut again, and no file that is the only one of its name's family ever goes.
+#[test]
+fn a_cut_in_a_settle_changes_nothing() {
+    let family = [
+        ("f", 0),
+        ("f.~old", 0),
+        ("f.~old", DMTMP),
+        ("f.~7.0", DMTMP),
+        ("f.~8.0", DMTMP),
+        ("f.~9.0", 0),
+    ];
+    for order in [false, true] {
+        for set in 1..1_usize << family.len() {
+            let mut files: Vec<_> = family
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| set >> at & 1 != 0)
+                .map(|(_, file)| *file)
+                .collect();
+            if files.iter().filter(|(name, _)| *name == "f.~old").count() > 1 {
+                continue;
+            }
+            if order {
+                files.reverse();
+            }
+            let mut fs = new_fs(100);
+            for (name, mode) in &files {
+                let id = fs.create(ROOT, name, mode | 0o644, BY).unwrap();
+                fs.write(id, 0, name.as_bytes(), BY).unwrap();
+            }
+            let settle = |mut disk: Disk, is_logged: bool| {
+                repair_disk(&mut disk).unwrap();
+                let aside = check_disk(&mut disk).1.aside;
+                let mut fs = Fs::mount(disk).unwrap();
+                let before = fs.dev.clone();
+                fs.dev.log = is_logged.then(Vec::new);
+                fs.settle(&aside, BY, |_| {}).unwrap();
+                let writes = fs.dev.log.take().unwrap_or_default();
+                let mut states = Vec::new();
+                for (name, _) in list(&mut fs, ROOT, 8192) {
+                    let id = find(&mut fs, &format!("/{name}"));
+                    let text = contents(&mut fs, id);
+                    states.push((name, text, with_stat(&mut fs, id, |stat| stat.mode)));
+                }
+                states.sort();
+                (states, before, writes)
+            };
+            let (want, mut disk, writes) = settle(fs.dev.clone(), true);
+            let has = |text: &str| want.iter().any(|(_, held, _)| held == text.as_bytes());
+            let olds = files.iter().any(|(name, _)| ["f", "f.~old"].contains(name));
+            for (name, mode) in &files {
+                assert!(has(name) || olds && *mode != 0 && *name != "f.~old", "{files:?}: {name}");
+            }
+            for write in in_steps(&disk.clone(), writes) {
+                disk.set(&write);
+                let (now, mut again, writes) = settle(disk.clone(), true);
+                assert_eq!(now, want, "{files:?}");
+                for write in in_steps(&again.clone(), writes) {
+                    again.set(&write);
+                    assert_eq!(settle(again.clone(), false).0, want, "{files:?}, twice");
+                }
+            }
+        }
+    }
+}
+
+/// A flush that failed may have lost a write for good, so a later one that works says nothing of it.
+#[test]
+fn a_flush_that_failed_is_never_made_good() {
+    let mut fs = new_fs(100);
+    let id = fs.create(ROOT, "f.~7.0", DMTMP | 0o644, BY).unwrap();
+    fs.dev.is_flush_failing = true;
+    let wanted = Stat { name: "f", mode: 0o644, ..Stat::unchanged() };
+    assert!(fs.wstat(id, &wanted, BY).is_err());
+    assert_eq!(find(&mut fs, "/f"), id);
+    fs.dev.is_flush_failing = false;
+    assert!(fs.wstat(id, &Stat::unchanged(), BY).is_err());
 }

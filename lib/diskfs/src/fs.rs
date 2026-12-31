@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use fileserver::{Attributes, By, ERR_NOMEM, Groups, Id, Name};
-use ninep::{DMAPPEND, DMDIR, Qid, Stat};
+use ninep::{DMAPPEND, DMDIR, DMTMP, Qid, Stat};
 
 use crate::file::Bitmap;
 use crate::layout::*;
@@ -14,6 +14,20 @@ pub const ROOT: Id = ROOT_INO as Id;
 
 /// The most files open at once.
 pub const NOPEN: usize = 256;
+
+/// The seconds after which the time of the last access is written anew though nothing has changed.
+const DAY: u32 = 24 * 60 * 60;
+
+/// What [`Fs::settle`] has done, with the name of the file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Settled<'a> {
+    /// The old file has its name again.
+    Back(&'a str),
+    /// A new file that was not in its place is gone.
+    Removed(&'a str),
+    /// The new file of this name, which may be the only copy, was kept.
+    Kept(&'a str),
+}
 
 /// The file that lists the users and groups, by the names on the way to it.
 const GROUPS: [&str; 2] = ["adm", "users"];
@@ -232,8 +246,12 @@ impl<D: Device> Fs<D> {
         self.dev.write(at, data).inspect_err(|_| self.is_stopped = true)
     }
 
-    /// Wait until all that was written is safe.
+    /// Wait until all that was written is safe.  Once that failed it always does, as a disk may say
+    /// only once that it lost a write.
     fn flush(&mut self) -> Result<(), &'static str> {
+        if self.is_stopped {
+            return Err(ERR_STOPPED);
+        }
         self.dev.flush().inspect_err(|_| self.is_stopped = true)
     }
 
@@ -731,12 +749,19 @@ impl<D: Device> Fs<D> {
         self.flush()
     }
 
-    /// Set the time the file `id` was last read, which [`read`](Fs::read) does not.
+    /// Set the time the file `id` was last read, which [`read`](Fs::read) does not.  It is written
+    /// only if the one that is there is older than the last change of the file, or not within a day
+    /// of `time`, so that reading costs few writes.  A change that is later than `time` doesn't
+    /// count: on a machine without a clock that is each file it was given.
     pub fn set_atime(&mut self, id: Id, time: u32) -> Result<(), &'static str> {
         if self.is_read_only {
             return Ok(());
         }
         let (ino, mut inode) = self.inode(id)?;
+        let is_changed = inode.atime < inode.mtime && inode.mtime <= time;
+        if !is_changed && inode.atime.abs_diff(time) < DAY {
+            return Ok(());
+        }
         inode.atime = time;
         self.write_inode(ino, &inode)?;
         self.flush()
@@ -799,6 +824,11 @@ impl<D: Device> Fs<D> {
     /// [`DMDIR`], the mtime, the length of a file, and the uid, gid and muid.  Any
     /// other is refused, and then nothing changes.  A file that has been removed has no
     /// name to change.  A new length or mtime makes the user of `by` the muid, unless `wanted` has one.
+    ///
+    /// The name and the mode are in two blocks.  When [`DMTMP`] changes with the name, the name is
+    /// written first, unless it is one that [`unfinished`] knows: so a file that was only half
+    /// renamed is never one that [`settle`](Fs::settle) removes.  When the second write fails, this
+    /// is an error although the file has the new name.
     pub fn wstat(&mut self, id: Id, wanted: &Stat<'_>, by: By<'_>) -> Result<(), &'static str> {
         self.check_writable()?;
         const KEEP: Stat<'static> = Stat::unchanged();
@@ -810,6 +840,7 @@ impl<D: Device> Fs<D> {
         if *wanted == KEEP {
             return self.flush();
         }
+        let is_marked = inode.mode & DMTMP != 0;
         if wanted.mode != KEEP.mode {
             if (wanted.mode ^ inode.mode) & !MODES != 0 {
                 return Err(ERR_BADMODE);
@@ -817,7 +848,7 @@ impl<D: Device> Fs<D> {
             inode.mode = wanted.mode;
         }
         let user = owner(by.uid)?;
-        let renamed = match self.check_rename(id, ino, &inode, wanted.name)? {
+        let mut renamed = match self.check_rename(id, ino, &inode, wanted.name)? {
             Some(slot) => Some((slot, self.read_used(inode.parent)?)),
             None => None,
         };
@@ -847,19 +878,29 @@ impl<D: Device> Fs<D> {
         }
         inode.version = inode.version.wrapping_add(1);
         let len = if wanted.length == KEEP.length { inode.length } else { wanted.length };
+        let is_mark_changed = is_marked != (inode.mode & DMTMP != 0);
+        let is_name_first = is_mark_changed && unfinished(wanted.name).is_none();
+        if is_name_first && let Some((slot, above)) = &mut renamed {
+            self.store_slot(above, *slot, &Entry::new(ino, wanted.name)?.encode())?;
+        }
         self.resize(ino, &mut inode, len)?;
         if let Some((slot, mut above)) = renamed {
-            self.store_slot(&mut above, slot, &Entry::new(ino, wanted.name)?.encode())?;
+            if !is_name_first {
+                self.store_slot(&mut above, slot, &Entry::new(ino, wanted.name)?.encode())?;
+            }
             touch(&mut above, user, by.time);
             self.write_inode(inode.parent, &above)?;
         }
         self.flush()
     }
 
-    /// Give each file that is called something with [`ASIDE`] at the end its name back, if nothing
-    /// else has that, and tell `report` the name.  The power went then after the old file had been
-    /// put aside and before the new one was in its place.  Nothing is removed: where there is a
-    /// file of the name, the one put aside stays.
+    /// End the replacements of files that a loss of power cut short, and tell `report` what was
+    /// done.  Each file that is called something with [`ASIDE`] at the end gets its name back, if
+    /// nothing else has that: the old one had been put aside, and the new one was not in its place.
+    /// Where there is a file of the name, the one put aside stays.  A new file that did not get its
+    /// name is removed after that: one with [`DMTMP`] and a name as [`unfinished`] says, if there
+    /// is a file of the name that it was to get.  Else it may be the only whole copy, and
+    /// stays, without the mark, so that it isn't removed later when there is such a file.
     ///
     /// `aside` is what [`check`] or [`repair`] found.  Only those directories are read, or, when
     /// they are too many, all inodes.
@@ -867,7 +908,7 @@ impl<D: Device> Fs<D> {
         &mut self,
         aside: &Aside,
         by: By<'_>,
-        mut report: impl FnMut(&str),
+        mut report: impl FnMut(Settled),
     ) -> Result<(), &'static str> {
         if let Some(dirs) = aside.dirs() {
             return dirs.iter().try_for_each(|&dir| self.settle_dir(dir, by, &mut report));
@@ -899,7 +940,7 @@ impl<D: Device> Fs<D> {
         &mut self,
         ino: u32,
         by: By<'_>,
-        report: &mut impl FnMut(&str),
+        report: &mut impl FnMut(Settled),
     ) -> Result<(), &'static str> {
         let dir = self.read_used(ino)?;
         for at in 0..blocks_in(dir.length) * SLOTS {
@@ -912,7 +953,23 @@ impl<D: Device> Fs<D> {
             }
             let wanted = Stat { name, muid: file.muid.as_str(), ..Stat::unchanged() };
             self.wstat(file.id(entry.ino), &wanted, by)?;
-            report(name);
+            report(Settled::Back(name));
+        }
+        for at in 0..blocks_in(dir.length) * SLOTS {
+            let Some(entry) = self.read_entry(&dir, at)? else { continue };
+            let Some(whose) = unfinished(entry.name()) else { continue };
+            let file = self.read_used(entry.ino)?;
+            if file.is_dir() || file.mode & DMTMP == 0 {
+                continue;
+            }
+            if self.find(&dir, Want::Name(whose))?.entry.is_some() {
+                self.remove(file.id(entry.ino), by)?;
+                report(Settled::Removed(entry.name()));
+            } else {
+                let wanted = Stat { mode: file.mode & !DMTMP, ..Stat::unchanged() };
+                self.wstat(file.id(entry.ino), &wanted, by)?;
+                report(Settled::Kept(entry.name()));
+            }
         }
         Ok(())
     }

@@ -18,7 +18,7 @@ use std::vec::Vec;
 
 use command::{Error as Reason, OwnedStat};
 use input::{Key, Pointer};
-use ninep::{DMDIR, Qid, Stat};
+use ninep::{DMDIR, DMTMP, Qid, Stat};
 
 use crate::editor::{Editor, TextId, WindowId, copied};
 use crate::session::{Files, Give, Session};
@@ -153,6 +153,17 @@ impl Disk {
         Ok(OwnedStat::from(&stat))
     }
 
+    /// Do [`rename`](Disk::rename), and give the file `mode` with it.
+    fn place_as(&mut self, path: &str, name: &str, mode: u32) -> Result<(), Reason> {
+        let id = self.file(path).map(|file| file.id);
+        self.rename(path, name)?;
+        if mode != Stat::unchanged().mode {
+            self.act("mark", path)?;
+            self.files.values_mut().find(|file| Ok(file.id) == id).unwrap().mode = mode;
+        }
+        Ok(())
+    }
+
     /// Give the file that `path` leads to another name, where it is.
     fn rename(&mut self, path: &str, name: &str) -> Result<(), Reason> {
         self.act("rename", path)?;
@@ -180,6 +191,16 @@ impl Disk {
             self.put(path, 0o644, bytes);
         }
         result
+    }
+
+    /// As `diskfs -r` does it with the file `/d/f`.
+    fn settle(&mut self) {
+        if let Some(old) = self.files.remove("/d/f.~old") {
+            self.files.entry("/d/f".into()).or_insert(old);
+        }
+        let is_there = self.files.contains_key("/d/f");
+        self.files
+            .retain(|path, file| !is_there || !path.ends_with(".~0.1") || file.mode & DMTMP == 0);
     }
 
     /// As `libr9` does it.
@@ -290,16 +311,19 @@ impl Files for Disk {
 
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason> {
         self.act("mode", path)?;
-        self.file(path)?.mode = mode;
+        let file = self.file(path)?;
+        if mode != Stat::unchanged().mode {
+            file.mode = mode;
+        }
         Ok(())
     }
 
     /// As `libr9` does it.
-    fn replace(&mut self, path: &str, new: &str) -> Result<(), Reason> {
+    fn replace(&mut self, path: &str, new: &str, mode: u32) -> Result<(), Reason> {
         self.finish(path)?;
         let name = split(path).1;
         match self.stat_now(path) {
-            Err(err) if err.is_not_found() => return self.rename(new, name),
+            Err(err) if err.is_not_found() => return self.place_as(new, name, mode),
             stat => stat?,
         };
         let (place, beside) = (self.place(path).unwrap(), self.place(new).unwrap());
@@ -312,7 +336,7 @@ impl Files for Disk {
         }
         let aside = format!("{path}.~old");
         self.rename(path, split(&aside).1)?;
-        if let Err(err) = self.rename(new, name) {
+        if let Err(err) = self.place_as(new, name, mode) {
             let _ = self.rename(&aside, name);
             return Err(err);
         }
@@ -494,6 +518,7 @@ fn put_replaces_the_file_and_keeps_its_mode() {
             "mode /d/f.~0.1",
             "rename /d/f",
             "rename /d/f.~0.1",
+            "mark /d/f.~0.1",
             "remove /d/f.~old"
         ]
     );
@@ -695,6 +720,7 @@ fn no_step_that_fails_loses_a_text() {
         };
         if !user.is_unsaved(id) {
             assert!(has("/d/f", NEW), "{case}");
+            assert_eq!(user.disk.files["/d/f"].mode, 0o600, "{case}");
         } else {
             assert!(said.contains(why) && said.starts_with("/d/f: "), "{case} {said}");
             let is_named = |path, text| has(path, text) && said.contains(path);
@@ -702,7 +728,8 @@ fn no_step_that_fails_loses_a_text() {
             let is_aside = is_named("/d/f.~old", "old\n") && is_new_named;
             let is_damaged = said.contains("damaged");
             let is_told = is_new_named || said.contains("only in the window");
-            assert!(has("/d/f", "old\n") || is_aside || is_damaged && is_told, "{case} {said}");
+            let is_whole = has("/d/f", "old\n") || has("/d/f", NEW);
+            assert!(is_whole || is_aside || is_damaged && is_told, "{case} {said}");
             assert!(!is_damaged || !has("/d/f", "old\n"), "{case} {said}");
         }
         let left = usize::from(user.disk.files.contains_key("/d/f.~0.1"));
@@ -720,10 +747,12 @@ fn no_step_that_fails_loses_a_text() {
 }
 
 /// When acme is killed after any step, or in the middle of a write, the old or the new text is
-/// whole in some file.  Only where no new file can be made is there none for a moment.
+/// whole in some file that `diskfs -r` doesn't remove, as it does a new one with the mark.  Only
+/// where no new file can be made is there none for a moment.
 #[test]
 fn no_kill_loses_both_texts() {
-    let is_there = |user: User, _, case: &str| {
+    let is_there = |mut user: User, _, case: &str| {
+        user.disk.settle();
         let mut texts = user.disk.files.values().map(|file| &file.bytes[..]);
         assert!(texts.any(|text| text == b"old\n" || text == NEW.as_bytes()), "{case}");
     };
@@ -748,6 +777,69 @@ fn no_kill_loses_both_texts() {
     }
 }
 
+/// When the new file has its name but the server says that the mark can't be taken off, or that the
+/// name isn't on its disk, that is tried once more, and told of if it fails again.
+#[test]
+fn a_save_that_ends_in_an_error_is_tried_once_more() {
+    let put = |faults: &[(&'static str, &'static str)]| {
+        let (mut user, id) = with_faults(faults);
+        user.disk.file("/d/f").unwrap().mode = 0o644;
+        user.edit(id, NEW);
+        user.run(id, "Put");
+        assert_eq!(user.disk.said("/d/f"), NEW);
+        (user.disk.files["/d/f"].mode, user.errors("/d"))
+    };
+    let mark = ("mark /d/f.~0.1", "disk error");
+    assert_eq!(put(&[mark]), (0o644, String::new()));
+    let (mode, said) = put(&[mark, ("mode /d/f", "still no")]);
+    assert_eq!(
+        (mode, &said[..]),
+        (DMTMP | 0o644, "/d/f: still no; the new text may not be on the disk yet\n")
+    );
+}
+
+/// The text of a file that isn't there yet is in some file after a kill, from when it was whole.
+#[test]
+fn no_kill_loses_a_new_file() {
+    let make = || {
+        let mut user = User::new(&[]);
+        let id = user.open("f");
+        (user, id)
+    };
+    let look = |mut user: User, _, case: &str| {
+        let is_whole =
+            |user: &User| user.disk.files.values().any(|file| file.bytes == NEW.as_bytes());
+        let was_whole = is_whole(&user);
+        user.disk.settle();
+        assert_eq!(is_whole(&user), was_whole, "{case}");
+    };
+    at_each_step(make, "killed", true, look);
+}
+
+/// The new file has the mark while it is written.  When that can't be taken off, nothing is written
+/// in place, and where both files are left the message says that the new one won't stay.
+#[test]
+fn a_mark_that_stays_is_told_of() {
+    let (mut user, id) = with_faults(NO_RENAME);
+    user.disk.faults.push(("mode /d/f.~0.1", "disk error"));
+    user.disk.faults.push(("remove /d/f.~0.1", "disk error"));
+    user.disk.file("/d/f").unwrap().mode = 0o644;
+    user.edit(id, NEW);
+    user.run(id, "Put");
+    assert_eq!(user.disk.files["/d/f.~0.1"].mode, DMTMP | 0o644);
+    assert_eq!(user.disk.said("/d/f"), "old\n");
+    let (mut user, id) = with_faults(&[
+        ("rename /d/f.~0.1", "disk error"),
+        ("rename /d/f.~old", "no"),
+        ("mode /d/f.~0.1", "no"),
+    ]);
+    user.disk.file("/d/f").unwrap().mode = 0o644;
+    user.edit(id, NEW);
+    user.run(id, "Put");
+    let said = user.errors("/d");
+    assert!(said.ends_with("new one /d/f.~0.1, until the machine starts again\n"), "{said}");
+}
+
 #[test]
 fn a_file_without_its_name_is_told_of_and_gets_it_back() {
     let (mut user, id) = User::with_file("old\n");
@@ -760,6 +852,7 @@ fn a_file_without_its_name_is_told_of_and_gets_it_back() {
          /d/f.~0.1\n"
     );
     assert_eq!(user.disk.said("/d/f.~old") + &user.disk.said("/d/f.~0.1"), "old\nnew\n");
+    assert_eq!(user.disk.files["/d/f.~0.1"].mode, 0o644);
     assert!(user.is_unsaved(id));
     user.disk.faults.clear();
     user.open("f");

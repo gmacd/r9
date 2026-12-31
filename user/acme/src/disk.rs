@@ -71,6 +71,18 @@ impl Surface for Picture<'_> {
     }
 }
 
+/// Make a file, without the mark for temporary ones if its server doesn't take that or this user
+/// couldn't take it off again.
+fn create(path: &str, mode: u32) -> Result<File, Error> {
+    let mode = if libr9::may_unmark() { mode } else { mode & !libr9::DMTMP };
+    File::create(path, libr9::OWRITE, mode).or_else(|err| {
+        if mode & libr9::DMTMP == 0 {
+            return Err(err);
+        }
+        File::create(path, libr9::OWRITE, mode & !libr9::DMTMP)
+    })
+}
+
 impl Files for Disk {
     /// A picture that fails is told of when the next one does.
     fn show(&mut self, editor: &mut Editor) {
@@ -165,13 +177,13 @@ impl Files for Disk {
     }
 
     fn write(&mut self, path: &str, mode: u32, pieces: [&[u8]; 2]) -> Result<(), Error> {
-        let file = File::create(path, libr9::OWRITE, mode)?;
+        let file = create(path, mode)?;
         pieces.into_iter().try_for_each(|piece| file.write(piece))?;
         file.close()
     }
 
     fn write_by(&mut self, path: &str, mode: u32, give: &mut Give) -> Result<(), Error> {
-        let file = File::create(path, libr9::OWRITE, mode)?;
+        let file = create(path, mode)?;
         give(&mut |piece| file.write(piece))?;
         file.close()
     }
@@ -180,8 +192,8 @@ impl Files for Disk {
         libr9::path_wstat(path, &Stat { mode, ..Stat::unchanged() })
     }
 
-    fn replace(&mut self, path: &str, new: &str) -> Result<(), Error> {
-        libr9::path_replace(path, new)
+    fn replace(&mut self, path: &str, new: &str, mode: u32) -> Result<(), Error> {
+        libr9::path_replace_with(path, new, mode)
     }
 
     fn remove(&mut self, path: &str) -> Result<(), Error> {

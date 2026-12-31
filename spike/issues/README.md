@@ -86,7 +86,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-84 | A server's owner names and errors reach the terminal unchecked | done |
 | S-85 | Four bytes from any program end a file server | done |
 | S-86 | A `mount` that is killed at the wrong moment ends the server | open |
-| S-90 | What a cut replacement of a file leaves beside it | open |
+| S-90 | What a cut replacement of a file leaves beside it | closed |
 | S-91 | Saving over a file takes three times as long as a new one | a cache is made, the board's figures are to come |
 | S-92 | While a file is replaced, there is a moment without it | open |
 | S-93 | On a busy host a script of a few commands takes half a minute, or r9 stands still | done, but for the board |

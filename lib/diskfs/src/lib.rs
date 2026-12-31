@@ -123,12 +123,21 @@ mod tests;
 pub use cache::{CACHE_MAX, Cache};
 pub use check::{Aside, Finding, Summary, check, repair, scratch_len};
 pub use fileserver::{By, ERR_GONE, Id};
-pub use fs::{Fs, NOPEN, ROOT, format};
+pub use fs::{Fs, NOPEN, ROOT, Settled, format};
 pub use layout::{BLOCKS_MIN, BLOCKS_PER_INODE, FILE_MAX, Layout, NAME_MAX, OWNER_MAX};
 
 /// What the name of a file has at its end while another takes its place, as `libr9` does it.  The
 /// file gets its name back from [`Fs::settle`] when that was cut short.
 pub const ASIDE: &str = ".~old";
+
+/// The name that a new file is to get, if `name` is of the form that `libr9` and `acme` give it
+/// until it takes another's place: `name.~PID.N`.
+pub fn unfinished(name: &str) -> Option<&str> {
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let (whose, numbers) = name.rsplit_once(".~")?;
+    let (pid, count) = numbers.split_once('.')?;
+    (!whose.is_empty() && is_number(pid) && is_number(count)).then_some(whose)
+}
 
 /// The bytes of a block.
 pub const BLOCK: usize = 4096;

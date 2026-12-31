@@ -257,6 +257,59 @@ fn the_owner_takes_a_name_only_in_its_place() {
     reset_for_test();
 }
 
+/// A create by the host's owner works, and the name is theirs, wherever another user removes the file
+/// of that name, or makes it, or both.
+#[test]
+fn the_owner_gets_a_name_that_changes_meanwhile() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    drop(run_for_test("owner"));
+    let owner = crate::proc::up().expect("it runs");
+    let ns = namespace::boot().expect("there is memory");
+    let anns = run_as("ann");
+    let ann = crate::proc::up().expect("it runs");
+    let run = |pid| crate::mach::mach().current.store(pid, Ordering::Relaxed);
+    const PATH: &[u8] = b"/srv/race";
+    let make = |ns: &Nspace| namespace::create(ns, PATH, OWRITE, 0o600);
+    for (is_there, removes, makes) in [
+        (true, true, false),
+        (true, true, true),
+        (true, false, true),
+        (false, true, true),
+        (false, false, true),
+    ] {
+        for after in 0.. {
+            if is_there {
+                run(ann);
+                make(&anns).expect("it is made");
+            }
+            run(owner);
+            let theirs = Arc::clone(&anns);
+            let other = move || {
+                run(ann);
+                if removes {
+                    let _ = namespace::remove(&theirs, PATH);
+                }
+                if makes {
+                    let _ = make(&theirs);
+                }
+                run(owner);
+            };
+            let (made, is_cut) = crate::arch::preempt_after(after, other, || make(&ns));
+            let case = (is_there, removes, makes, after);
+            let made = made.unwrap_or_else(|err| panic!("{case:?}: {err}"));
+            let found = namespace::lookup(&ns, PATH, true).map(|found| found.qid());
+            assert!(found.is_ok_and(|found| found == made.qid()), "{case:?}");
+            assert_eq!(namespace::remove(&ns, PATH), Ok(()), "{case:?}");
+            if !is_cut {
+                assert!(after > 10, "{case:?}");
+                break;
+            }
+        }
+    }
+    reset_for_test();
+}
+
 /// A file's record names whoever is the host's owner now, and a variable's whoever asks.
 #[test]
 fn a_record_has_the_owners_name() {
