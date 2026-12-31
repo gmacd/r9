@@ -5,7 +5,6 @@ extern crate std;
 use std::format;
 use std::ops::Range;
 use std::string::{String, ToString};
-use std::vec;
 use std::vec::Vec;
 
 use crate::address::AddressError::{self, *};
@@ -276,8 +275,11 @@ fn a_name_is_found_before_a_place() {
     }
 }
 
+/// Whether an expression matches all of a range of a text.
+type Matches = fn(&[u8], Range<usize>) -> bool;
+
 /// The expressions that the slow way knows, each with whether it matches all of `range`.
-const EXPRESSIONS: [(&str, fn(&[u8], Range<usize>) -> bool); 7] = [
+const EXPRESSIONS: [(&str, Matches); 7] = [
     ("a", |text, range| text[range] == *b"a"),
     ("b\\n", |text, range| text[range] == *b"b\n"),
     ("a*", |text, range| text[range].iter().all(|&b| b == b'a')),
@@ -366,7 +368,7 @@ impl Slow {
                         let is_before =
                             |line: &&Range<usize>| line.end <= from.start && !line.is_empty();
                         let before: Vec<_> = lines.iter().filter(is_before).cloned().collect();
-                        [vec![0..0], before].concat().into_iter().rev().nth(n - 1)?
+                        core::iter::once(0..0).chain(before).rev().nth(n - 1)?
                     }
                 };
                 Some((self.whole(line), false))

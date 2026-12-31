@@ -325,7 +325,7 @@ mod tests {
     /// user address space, below the machine's recursive root entry.
     #[test]
     fn limits_fit_a_stack() {
-        assert!(USTKTOP - USTACK_SIZE > UZERO);
+        const { assert!(USTKTOP - USTACK_SIZE > UZERO) };
         assert!(UZERO.is_multiple_of(PAGE));
         assert!(USTACK_SIZE.is_multiple_of(PAGE));
         assert!(USTKTOP.is_multiple_of(PAGE));

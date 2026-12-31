@@ -500,7 +500,7 @@ impl World {
         let is_dismissed =
             popup.is_some_and(|at| !is_held && buttons != 0 && !self.models[at].rect.has(x, y));
         if let Some(at) = popup {
-            self.holder = Some(self.models[at].root).filter(|_| !is_dismissed);
+            self.holder = (!is_dismissed).then_some(self.models[at].root);
         }
         self.pull(x, y, buttons);
         let is_changed = buttons != self.buttons;

@@ -1179,7 +1179,7 @@ pub(crate) mod tests {
                         *sink.borrow_mut() = read(&shared);
                     })
                 }));
-                let payload = unwound.err().expect("the second reader is unwound");
+                let payload = unwound.expect_err("the second reader is unwound");
                 assert!(payload.is::<SwitchedOut>(), "the second reader panicked");
                 crate::arch::splx(crate::arch::IntrStatus::Enabled);
                 crate::mach::mach().current.store(a, Ordering::Relaxed);

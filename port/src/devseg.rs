@@ -395,7 +395,7 @@ mod tests {
         make("one", OREAD).expect("it is made");
         assert_eq!(make("one", OREAD).err(), Some(ERR_EXISTS));
         assert_eq!(open("one/data", ORDWR).err(), Some(ERR_NOSIZE));
-        assert_eq!(dev::read(&*open("one/ctl", OREAD).unwrap(), 0, &mut [0; 9]), Err(ERR_NOSIZE));
+        assert_eq!(dev::read(&open("one/ctl", OREAD).unwrap(), 0, &mut [0; 9]), Err(ERR_NOSIZE));
         for message in
             ["", "size", "size 0", "size -1", "size 1 2", "va 1", "size 99999999999999999999"]
         {
@@ -408,10 +408,10 @@ mod tests {
         assert_eq!(control("one", "size 1"), Err(ERR_SIZED));
         assert_eq!(shared_pages(), 2);
         let mut line = [0; 32];
-        assert_eq!(dev::read(&*open("one/ctl", OREAD).unwrap(), 0, &mut line), Ok(10));
+        assert_eq!(dev::read(&open("one/ctl", OREAD).unwrap(), 0, &mut line), Ok(10));
         assert_eq!(&line[..10], b"size 8192\n");
         let mut record = [0; 256];
-        let n = dev::stat(&*walk("one/data").unwrap(), &mut record).expect("a record");
+        let n = dev::stat(&walk("one/data").unwrap(), &mut record).expect("a record");
         assert_eq!(ninep::Stat::decode(&record[..n]).expect("it decodes").length, 8192);
         assert_eq!(open("one/data", OWRITE).err(), Some(ERR_BADARG));
         assert_eq!(open("one/data", OEXEC).err(), Some(ERR_PERM));

@@ -139,7 +139,7 @@ fn mirror(is_bad: bool) {
             let step = random.below(9);
             log.push((step, a, b));
             match step {
-                0 | 1 | 2 => {
+                0..=2 => {
                     client.write(addr, &format!("#{a},#{b}")).unwrap();
                     let good: [&[u8]; 4] = [b"x", "é\n".as_bytes(), "€y".as_bytes(), b"zz"];
                     let bad: [&[u8]; 4] = [b"\xc3x", b"\xa9", b"\xe2\x82", b"\xacz"];
@@ -298,9 +298,10 @@ fn each_request_has_one_reply() {
                     let names = Names::new(names).unwrap();
                     T::Walk { fid: if random.below(2) == 0 { 0 } else { fid }, newfid, names }
                 }
-                3..=5 => {
-                    T::Open { fid, mode: random.below(4) as u8 | (random.below(5) == 0) as u8 * 16 }
-                }
+                3..=5 => T::Open {
+                    fid,
+                    mode: random.below(4) as u8 | ((random.below(5) == 0) as u8 * 16),
+                },
                 6..=8 => T::Read {
                     fid,
                     offset: if random.below(9) == 0 {

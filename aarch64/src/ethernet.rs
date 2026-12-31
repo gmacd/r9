@@ -529,16 +529,15 @@ mod tests {
         (rp1, board, mac)
     }
 
+    type Stopped = (Result<()>, Vec<String>, Mac, Vec<(usize, u32)>);
+
     /// Stop `mac`.  Returns what came of it, the lines, and the MAC and the writes after it.
     /// Every line but those of bus errors comes before the first write.
-    fn stop(mac: Mac) -> (Result<()>, Vec<String>, Mac, Vec<(usize, u32)>) {
+    fn stop(mac: Mac) -> Stopped {
         stop_with(mac, &|| false)
     }
 
-    fn stop_with(
-        mac: Mac,
-        bus_error: &dyn Fn() -> bool,
-    ) -> (Result<()>, Vec<String>, Mac, Vec<(usize, u32)>) {
+    fn stop_with(mac: Mac, bus_error: &dyn Fn() -> bool) -> Stopped {
         let (rp1, board, mac) = board_with(mac);
         let mut lines = vec![];
         let print = &mut |line: fmt::Arguments<'_>| {

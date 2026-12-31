@@ -549,7 +549,7 @@ fn a_cut_leaves_no_unfinished_file() {
             repair_disk(&mut cut).unwrap();
             let aside = check_disk(&mut cut).1.aside;
             let mut cut = Fs::mount(cut).unwrap();
-            let is_put_aside = all_files(&mut cut).get("/dir/large").is_none();
+            let is_put_aside = !all_files(&mut cut).contains_key("/dir/large");
             let mut done = [0; 2];
             cut.settle(&aside, BY, |settled| match settled {
                 Settled::Back(name) => {

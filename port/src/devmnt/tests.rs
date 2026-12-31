@@ -1212,7 +1212,8 @@ fn an_open_may_give_another_file() {
 #[test]
 fn a_reply_that_cannot_be_placed_ends_the_session() {
     let _guard = setup();
-    let bad: [(&str, fn(u16) -> Vec<u8>); 9] = [
+    type Reply = fn(u16) -> Vec<u8>;
+    let bad: [(&str, Reply); 9] = [
         ("size under 7", |_| vec![6, 0, 0, 0, 121, 0, 0]),
         ("size 0", |_| vec![0; 7]),
         ("size over msize", |tag| {

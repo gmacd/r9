@@ -392,7 +392,7 @@ mod tests {
     fn a_replaced_post_closes_after_the_hold() {
         let (_guard, group) = setup();
         alloc_file(&group, OREAD);
-        dev::write(&*make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
+        dev::write(&make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
         group.close(0).expect("it closes");
         let user = crate::proc::User::new(b"ann").expect("a name");
         POSTS.with(|posts| {
@@ -412,7 +412,7 @@ mod tests {
         let (_guard, group) = setup();
         let (before, masked) = (closes(), masked_closes());
         alloc_file(&group, OREAD);
-        dev::write(&*make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
+        dev::write(&make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
         group.close(0).expect("it closes");
         assert_eq!(closes(), before);
         remove("x").expect("it goes");
@@ -687,7 +687,7 @@ mod tests {
         for (after, mode) in (0..).flat_map(|after| [(after, OREAD), (after, OWRITE)]) {
             let (before, masked) = (closes(), masked_closes());
             alloc_file(&group, OREAD);
-            dev::write(&*make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
+            dev::write(&make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
             group.close(0).expect("it closes");
             let gone = walk("x").expect("it is there");
             let other = move || dev::remove(gone).expect("it goes");

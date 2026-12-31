@@ -794,7 +794,7 @@ mod tests {
             let blocked = catch_unwind(AssertUnwindSafe(|| {
                 preempt_after(usize::MAX, switched_out, || read(&second, 1))
             }));
-            let payload = blocked.err().expect("the second reader blocks");
+            let payload = blocked.expect_err("the second reader blocks");
             assert!(payload.is::<SwitchedOut>(), "the second reader panicked");
             assert_eq!((state_of(A), state_of(B)), (State::Sleeping, State::Sleeping));
             run(C);

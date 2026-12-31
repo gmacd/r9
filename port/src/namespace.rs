@@ -1188,7 +1188,8 @@ mod tests {
         let bin = lookup(&ns, b"/bin", false).expect("bin walks");
         let (env, cons) =
             (lookup(&ns, b"#e", true).expect("env"), lookup(&ns, b"#c", true).expect("cons"));
-        let cases: [(&[(&Arc<Chan>, u64)], _); 5] = [
+        type Binds<'a> = &'a [(&'a Arc<Chan>, u64)];
+        let cases: [(Binds, _); 5] = [
             (&[(&env, MREPL)], Some(ERR_NOCREATE)),
             (&[(&env, MAFTER), (&cons, MBEFORE)], Some(ERR_NOCREATE)),
             (&[(&env, MREPL | MCREATE)], None),

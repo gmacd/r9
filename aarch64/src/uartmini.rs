@@ -180,6 +180,6 @@ mod tests {
     #[test]
     fn the_baud_register_divides_the_clock_down_to_the_baud_rate() {
         assert_eq!(BAUD_REG, 541);
-        assert!((UART_CLOCK / ((BAUD_REG + 1) * 8)) >= BAUDRATE);
+        const { assert!((UART_CLOCK / ((BAUD_REG + 1) * 8)) >= BAUDRATE) };
     }
 }

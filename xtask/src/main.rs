@@ -1928,7 +1928,7 @@ mod tests {
     fn qemu_gives_the_kernel_boot_arguments_only_when_asked() {
         for machine in [Machine::Virt, Machine::Raspi4b] {
             let args = |no_windows| machine_qemu_args(machine, None, no_windows).unwrap();
-            assert!(!args(false).contains(&"-append".to_string()));
+            assert!(args(false).iter().all(|arg| arg != "-append"));
             assert!(args(true).ends_with(&["-append", "windows=no"].map(String::from)));
         }
     }

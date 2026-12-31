@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn a_truncating_open_empties_the_value() {
         let _guard = setup();
-        dev::write(&*make("v", OWRITE).expect("it is made"), 0, b"old").expect("it writes");
+        dev::write(&make("v", OWRITE).expect("it is made"), 0, b"old").expect("it writes");
         assert_eq!(open("v", OEXEC | OTRUNC).err(), Some(ERR_PERM));
         assert_eq!(open("v", 128 | OTRUNC).err(), Some(ERR_BADARG));
         open("v", OWRITE).expect("it opens");
@@ -628,7 +628,7 @@ mod tests {
                         sink.set(Some(shared.make(new_path(), b"v")))
                     })
                 }));
-                let payload = unwound.err().expect("the second is unwound");
+                let payload = unwound.expect_err("the second is unwound");
                 assert!(payload.is::<SwitchedOut>(), "the second panicked");
                 crate::arch::splx(crate::arch::IntrStatus::Enabled);
                 run(a);
