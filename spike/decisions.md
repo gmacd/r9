@@ -722,11 +722,11 @@ Graham's choice, 2026-12-31, for S-67: the window goes when the command that it 
 has its `fb`, `mouse`, `kbd` or `cons` open. So a Doom started with `&` keeps its window, and an invisible helper keeps none.
 
 How it is read, by the sessions and still to be confirmed by Graham: a `cons` that is open only to write doesn't count, as every command with `&`
-has the console for its output, and a helper would keep the window for ever. What such a command prints after the window has gone is lost. A program
-with `&` that hasn't opened the screen yet when its shell ends has no window any more.
+has the console for its output, and a helper would keep the window for ever. The window is put away and not removed: it comes back, in front, when a
+program that was left in it opens the screen, the mouse, the keyboard, or the console to read. It is removed when the last that has its files ends.
 
 ## 152. Cut saves are cleared up, and the last access is written less often
 
 Graham's choices, 2026-12-31. `diskfs -r` removes a file that has 9P's mark for temporary files and a name of the
 form that a replacement gives, both (S-90). The time of the last access is written only if the one that
-is there is older than the last change of the file, or than a day (S-91, step 3).
+is there is older than the last change of the file, or than a day (S-91, step 3). Decision 121 has the rule for a time that lies in the future.
