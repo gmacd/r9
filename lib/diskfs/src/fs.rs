@@ -25,6 +25,8 @@ pub enum Settled<'a> {
     Back(&'a str),
     /// A new file that was not in its place is gone.
     Removed(&'a str),
+    /// The new file of this name, which may be the only copy, was kept.
+    Kept(&'a str),
 }
 
 /// The file that lists the users and groups, by the names on the way to it.
@@ -838,7 +840,8 @@ impl<D: Device> Fs<D> {
     /// nothing else has that: the old one had been put aside, and the new one was not in its place.
     /// Where there is a file of the name, the one put aside stays.  A new file that did not get its
     /// name is removed after that: one with [`DMTMP`] and a name as [`unfinished`] says, if there
-    /// is a file of the name that it was to get.  Else it may be the only whole copy, and stays.
+    /// is a file of the name that it was to get.  Else it may be the only whole copy, and
+    /// stays, without the mark, so that it isn't removed later when there is such a file.
     ///
     /// `aside` is what [`check`] or [`repair`] found.  Only those directories are read, or, when
     /// they are too many, all inodes.
@@ -897,10 +900,16 @@ impl<D: Device> Fs<D> {
             let Some(entry) = self.read_entry(&dir, at)? else { continue };
             let Some(whose) = unfinished(entry.name()) else { continue };
             let file = self.read_used(entry.ino)?;
-            let is_marked = !file.is_dir() && file.mode & DMTMP != 0;
-            if is_marked && self.find(&dir, Want::Name(whose))?.entry.is_some() {
+            if file.is_dir() || file.mode & DMTMP == 0 {
+                continue;
+            }
+            if self.find(&dir, Want::Name(whose))?.entry.is_some() {
                 self.remove(file.id(entry.ino), by)?;
                 report(Settled::Removed(entry.name()));
+            } else {
+                let wanted = Stat { mode: file.mode & !DMTMP, ..Stat::unchanged() };
+                self.wstat(file.id(entry.ino), &wanted, by)?;
+                report(Settled::Kept(entry.name()));
             }
         }
         Ok(())

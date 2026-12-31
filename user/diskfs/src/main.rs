@@ -171,6 +171,9 @@ fn start(file: &str, is_repair: bool, has_checks: bool, name: Option<&str>) -> R
             Settled::Removed(name) => {
                 libr9::eprintln!("diskfs: {file}: {name}: removed, as its writing was cut short")
             }
+            Settled::Kept(name) => {
+                libr9::eprintln!("diskfs: {file}: {name}: kept, as no file has the name it was for")
+            }
         });
         settled.unwrap_or_else(|err| {
             libr9::eprintln!("diskfs: {file}: files put aside: {err}");

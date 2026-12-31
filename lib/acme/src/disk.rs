@@ -158,6 +158,7 @@ impl Disk {
         let id = self.file(path).map(|file| file.id);
         self.rename(path, name)?;
         if mode != Stat::unchanged().mode {
+            self.act("mark", path)?;
             self.files.values_mut().find(|file| Ok(file.id) == id).unwrap().mode = mode;
         }
         Ok(())
@@ -310,7 +311,10 @@ impl Files for Disk {
 
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason> {
         self.act("mode", path)?;
-        self.file(path)?.mode = mode;
+        let file = self.file(path)?;
+        if mode != Stat::unchanged().mode {
+            file.mode = mode;
+        }
         Ok(())
     }
 
@@ -514,6 +518,7 @@ fn put_replaces_the_file_and_keeps_its_mode() {
             "mode /d/f.~0.1",
             "rename /d/f",
             "rename /d/f.~0.1",
+            "mark /d/f.~0.1",
             "remove /d/f.~old"
         ]
     );
@@ -723,7 +728,8 @@ fn no_step_that_fails_loses_a_text() {
             let is_aside = is_named("/d/f.~old", "old\n") && is_new_named;
             let is_damaged = said.contains("damaged");
             let is_told = is_new_named || said.contains("only in the window");
-            assert!(has("/d/f", "old\n") || is_aside || is_damaged && is_told, "{case} {said}");
+            let is_whole = has("/d/f", "old\n") || has("/d/f", NEW);
+            assert!(is_whole || is_aside || is_damaged && is_told, "{case} {said}");
             assert!(!is_damaged || !has("/d/f", "old\n"), "{case} {said}");
         }
         let left = usize::from(user.disk.files.contains_key("/d/f.~0.1"));
@@ -769,6 +775,27 @@ fn no_kill_loses_both_texts() {
         };
         at_each_step(union, "killed", true, is_there);
     }
+}
+
+/// When the new file has its name but the server says that the mark can't be taken off, or that the
+/// name isn't on its disk, that is tried once more, and told of if it fails again.
+#[test]
+fn a_save_that_ends_in_an_error_is_tried_once_more() {
+    let put = |faults: &[(&'static str, &'static str)]| {
+        let (mut user, id) = with_faults(faults);
+        user.disk.file("/d/f").unwrap().mode = 0o644;
+        user.edit(id, NEW);
+        user.run(id, "Put");
+        assert_eq!(user.disk.said("/d/f"), NEW);
+        (user.disk.files["/d/f"].mode, user.errors("/d"))
+    };
+    let mark = ("mark /d/f.~0.1", "disk error");
+    assert_eq!(put(&[mark]), (0o644, String::new()));
+    let (mode, said) = put(&[mark, ("mode /d/f", "still no")]);
+    assert_eq!(
+        (mode, &said[..]),
+        (DMTMP | 0o644, "/d/f: still no; the new text may not be on the disk yet\n")
+    );
 }
 
 /// The text of a file that isn't there yet is in some file after a kill, from when it was whole.

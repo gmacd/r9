@@ -184,6 +184,7 @@ mod tests {
         let stat = Stat { ty: 77, dev: 2, qid, name: "a", ..Stat::unchanged() };
         let same = |other: Stat| OwnedStat::from(&stat).is_same_file(&OwnedStat::from(&other));
         assert!(same(Stat { name: "b", qid: Qid { version: 2, ..qid }, length: 0, ..stat }));
+        assert!(same(Stat { qid: Qid { ty: QTTMP, ..qid }, ..stat }), "the mark was taken off");
         assert!(!same(Stat { dev: 3, ..stat }));
         assert!(!same(Stat { ty: 0, ..stat }));
         assert!(!same(Stat { qid: Qid { path: 8, ..qid }, ..stat }));
