@@ -28,6 +28,7 @@ Post the connection as that name in
 .B /srv
 and mount nothing.
 If that fails because another user has the name, don't go on to mount it: the files there are theirs.
+The host's owner takes the name from others, without a word.
 .SH SEE ALSO
 .IR bind (1),
 .IR diskfs (4)

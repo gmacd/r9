@@ -337,9 +337,9 @@ pub const RFNOWAIT: u64 = 1 << 6;
 /// it is refused.  The child doesn't return from the call: it starts at the entry in x1, on a new
 /// stack of at least x2 bytes, with what is in x3 in its x0 and its TPIDR_EL0, and zero in all other
 /// registers.  A stack is of 16 KiB to 2 MiB, and below it is a page that faults.  Each can read
-/// and write all stacks.  A child that ends takes only its own away.  A space has 128
-/// stacks at most, beside the first.  A copy that a plain fork makes has all that the space had, and
-/// those of others stay until it execs or ends; the call fails with `too many stacks` then.  The call fails with
+/// and write all stacks.  A child that ends takes only its own away.  A copy that a plain fork makes
+/// has all that the space had, and those of others stay as long as its memory does.  With 128
+/// stacks, beside the first, the call fails with `too many stacks`.  It fails with
 /// `bad address` for an entry that isn't in the text and `bad argument` for another length.  The number
 /// is Plan 9's.
 pub const RFMEM: u64 = 1 << 5;

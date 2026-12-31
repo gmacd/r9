@@ -71,16 +71,16 @@ fn set(client: &mut Disks, path: &[&str], stat: Stat<'_>) {
 
 /// Everybody attached to a disk whose root is `ann`'s, 755, with the group `dev`.
 fn new_client() -> Disks {
-    let mut disk = Disk::formatted(BLOCKS).mount();
-    disk.new_groups().unwrap();
-    let mut client = Client::new(disk);
-    client.server.set_groups(Groups::new(GROUPS).unwrap());
+    let mut client = Client::new(Disk::formatted(BLOCKS).mount());
     for (fid, uname) in (0..).zip(USERS).skip(1) {
         client.ok(T::Attach { fid, afid: NOFID, uname, aname: "" });
     }
     let stat = Stat { uid: "ann", gid: "dev", mode: DMDIR | 0o755, ..KEEP };
     client.ok(T::Wstat { fid: NONE, stat });
     client.server.set_checks(true);
+    client.ok(T::Attach { fid: SETUP, afid: NOFID, uname: "ann", aname: "" });
+    client.ok(T::Clunk { fid: SETUP });
+    client.server.set_groups(Groups::new(GROUPS).unwrap());
     client
 }
 
@@ -734,6 +734,7 @@ fn the_groups_change_with_their_file() {
         client.write(SETUP, 0, b"7:new::cat\n");
         client.ok(T::Clunk { fid: SETUP });
     });
+    set(&mut client, &["adm", "users"], Stat { muid: "adm", ..KEEP });
     assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), denied());
     client.ok(T::Attach { fid: 40, afid: NOFID, uname: "bob", aname: "" });
     assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), Ok(()));

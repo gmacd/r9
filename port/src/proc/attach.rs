@@ -64,7 +64,7 @@ impl<'a> Layout<'a> {
         self.own
     }
 
-    /// How many bytes it has that no other space has, but for pages of a fork.
+    /// How many bytes it has, but for what is attached.
     pub(super) fn own_size(&self) -> usize {
         self.own.iter().chain(self.stacks).map(Segment::size).sum()
     }

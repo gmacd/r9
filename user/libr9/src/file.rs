@@ -207,6 +207,12 @@ pub fn open_post(path: &str) -> Result<File, Error> {
     if path_stat(path)?.qid == before.qid { Ok(server) } else { Err(ERR_OTHERS_POST.into()) }
 }
 
+/// Whether this process belongs to the host's owner, who can make a name in `/srv` or `#g` though another
+/// user has it.
+pub fn is_host_owner() -> Result<bool, Error> {
+    Ok(short_text("/dev/hostowner")? == own_user()?)
+}
+
 /// The user that this process belongs to.
 pub fn own_user() -> Result<String, Error> {
     short_text("/dev/user")

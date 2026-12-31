@@ -387,6 +387,24 @@ mod tests {
         assert_eq!((closes(), masked_closes()), (before + 1, masked));
     }
 
+    /// What the host's owner replaces is closed after the hold, once.
+    #[test]
+    fn a_replaced_post_closes_after_the_hold() {
+        let (_guard, group) = setup();
+        alloc_file(&group, OREAD);
+        dev::write(&*make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
+        group.close(0).expect("it closes");
+        let user = crate::proc::User::new(b"ann").expect("a name");
+        POSTS.with(|posts| {
+            let post = posts.iter_mut().flatten().next().expect("it is there");
+            post.owner = Owner::Maker(crate::proc::Maker::for_test(user));
+        });
+        let (before, masked) = (closes(), masked_closes());
+        make("x", OWRITE).expect("it takes the place");
+        assert_eq!((closes(), masked_closes()), (before + 1, masked));
+        assert_eq!(listing(), ["x"]);
+    }
+
     /// A remove that has the last reference closes the Chan, and with interrupts
     /// on, though it takes it out of the table with them masked.
     #[test]

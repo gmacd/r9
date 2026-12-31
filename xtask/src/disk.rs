@@ -240,12 +240,13 @@ fn copy_dir(fs: &mut Fs<Image>, dir: Id, from: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copy the host's file or directory `path` to `dir`, with its permissions and mtime.
+/// Copy the host's file or directory `path` to `dir`, with its mtime, and its permissions but that only the
+/// owner may write.
 fn copy_file(fs: &mut Fs<Image>, dir: Id, path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     let name = path.file_name().and_then(|name| name.to_str()).ok_or("bad file name")?;
     let by = By { uid: OWNER, time: seconds(metadata.mtime()) };
-    let mode = metadata.permissions().mode() & 0o777;
+    let mode = metadata.permissions().mode() & 0o755;
     let id = if metadata.is_dir() {
         let id = fs.create(dir, name, DMDIR | mode, by)?;
         copy_dir(fs, id, path)?;
@@ -372,7 +373,7 @@ mod tests {
         fs::write(from.join("small"), "small").unwrap();
         let large: Vec<u8> = (0..300_000).map(|at| (at / 9) as u8).collect();
         fs::write(from.join("sub/large"), &large).unwrap();
-        fs::set_permissions(from.join("small"), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(from.join("small"), fs::Permissions::from_mode(0o662)).unwrap();
         let time = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         File::open(from.join("small")).unwrap().set_modified(time).unwrap();
         File::open(from.join("sub")).unwrap().set_modified(time).unwrap();
@@ -421,7 +422,7 @@ mod tests {
             client.walk(fid, new, &[&name(path)]);
             let metadata = path.metadata().unwrap();
             assert_eq!(client.mtime(new), metadata.mtime() as u32);
-            assert_eq!(client.stat(new).1 & 0o777, metadata.mode() & 0o777);
+            assert_eq!(client.stat(new).1 & 0o777, metadata.mode() & 0o755);
             if path.is_dir() {
                 count += compare(client, new, path);
             } else {

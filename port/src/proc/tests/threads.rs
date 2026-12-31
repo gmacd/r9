@@ -197,7 +197,11 @@ fn stacks_of_others_are_counted() {
     (0..12).for_each(|_| leave_one(USTACK_SIZE).expect("there is room"));
     assert!(!is_kept());
     (32..MAX_STACKS).for_each(|_| leave_one(SMALL).expect("there is room"));
+    let kept = tests::broken::keep_one();
     assert_eq!(leave_one(SMALL), Err(stacks::ERR_STACKS));
+    let state = slot(kept, |proc| proc.state);
+    assert_eq!(state, State::Broken, "it was ended for a shortage");
+    kill(kept).expect("it is there");
     set_broken_limit(0).expect("it is a limit");
     end_all(&[one], others);
 }

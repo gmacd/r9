@@ -655,8 +655,9 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 2026-12-30, M20-T7. `diskfs -f` and `cargo xtask mkfs` made it 777, which said nothing while nothing was checked. With the checks on, everybody could make files in it, and remove or rename those of others.
 
 - It belongs to who makes the file system, as before. `ramfs` keeps 777, as it is for `/tmp`; T8 looks at that.
-- A file system that is there keeps its mode, and so do the directories that were made in it, which are 777 too. Who can write the root or `/adm` can put a list of their own at `/adm/users` and lead every group by it. So the user's card needs more than a `chmod` of its root when it is handed over (T9), and `diskfs` doesn't use a list that everybody can write, or could have put there.
-- `cargo xtask mkfs` makes files for `r9`, as those of `none` are nobody's.
+- A file system that is there keeps its mode, and so do the directories that were made in it, which are 777 too. Who can write the root or `/adm` can put a list of their own at `/adm/users` and lead every group by it. So the user's card needs more than a `chmod` of its root when it is handed over (T9), and `diskfs` uses a list only if nobody but `adm` and the root's owner could change it now. It goes by the owners of the root, of `/adm` and of the list, by who changed the list last, and by the bits for the group and for others. The group's bit counts because the list itself says who is in the group. The disk can't show what was done before: with `-a` anybody can set any owner, in an open directory anybody can move files of others, and a `touch` accepts what is there. Three reviews found such ways. So the rule guards a disk that was sound, and doesn't make one sound: that is one step of the hand-over, with the disk not served (T9).
+- Who writes over a text of somebody else's is written to the disk before the text, at the cost of one more write when the writer changes.
+- `cargo xtask mkfs` leaves out the bits that let the group and others write, as they come from the umask of the machine that it runs on, and makes files for `r9`, as those of `none` are nobody's.
 
 ## 89. In `/adm/users` only the name counts
 
@@ -717,6 +718,15 @@ as on the Pi, one waits for the turn under way and one of each other CPU, as bef
 Missed ticks count as one, and the next is always ahead of now. S-9 had them taken one after another, so that none was lost. But a tick whose handler takes longer than a period then
 never lets its CPU go on. The changed lock alone cures the standstill that was seen, so only unit tests cover this part. If what follows the handler takes as long as is left of the
 period, the next tick comes at once, but how much is left varies, so that doesn't last. Nothing needs them all: sleeps, alarms and timeouts go by the counter, and only the time slice counts ticks, where a late one now counts once.
+
+## 100. The host's owner takes a name in `/srv` and `#g` from others
+
+2026-12-31, S-109. A user who made `/srv/wsys` again and again kept the window system from starting. Now a create by the host's owner takes the place of another user's file, in one hold of the table.
+
+- It is no new right, as the host's owner may remove any name there. But `echo 0 >/srv/x` and `ramfs -s x` of the owner's now replace a name of `ann`'s without a word. A name of the owner's own still gives `file already exists`.
+- Who has the old file open or mounted keeps it, with its server. A program that mounted a false server by hand isn't told.
+- It isn't done where something is mounted on the name, nor where the create of a union would go to another device: then the file is opened, as before.
+- Names that only the owner can make would have done it too, but each program would need such a name.
 
 ## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before
 

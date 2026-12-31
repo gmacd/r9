@@ -95,7 +95,7 @@ fn wait_for_end() {
 }
 
 /// What is written is there after the server has ended and another has checked the disk,
-/// with its time.
+/// with its time, also if somebody else had taken the name of that one.
 fn check_serve() {
     let data = vec![7; 60_000];
     let old = Stat { mtime: 240_598_232, ..Stat::unchanged() };
@@ -106,7 +106,9 @@ fn check_serve() {
     libr9::path_wstat("/mnt/old", &old).unwrap_or_else(|err| libr9::fail("/mnt/old", err));
     remove_all(&["/mnt/gone"]);
     unmount();
+    let squatter = crate::users::squat("/srv/disk");
     mount(&["-s", "disk", IMAGE], "disk");
+    drop(squatter);
     expect(read_file("/mnt/large") == data, "a file on a disk read back wrong");
     let is_right =
         path_stat("/mnt/old").is_ok_and(|stat| (stat.mtime, stat.length) == (old.mtime, 3));

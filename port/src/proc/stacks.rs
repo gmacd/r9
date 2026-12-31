@@ -69,10 +69,9 @@ fn forget(space: &Space, base: usize) -> Option<usize> {
 /// Unmap the stack at `base` in `space`, for the process that had it, which runs no more there.
 pub(super) fn unmap(space: &Space, base: usize) {
     space.change(|| {
-        if let Some(len) = forget(space, base) {
-            let is_unmapped = aspace_unmap(space.aspace(), base, len);
-            debug_assert!(is_unmapped, "a stack was not mapped");
-        }
+        let is_unmapped =
+            forget(space, base).is_some_and(|len| aspace_unmap(space.aspace(), base, len));
+        debug_assert!(is_unmapped, "a stack was not there");
     });
 }
 

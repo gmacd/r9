@@ -7,7 +7,7 @@
 //! The file system is checked first, and when anything is wrong with it that is printed and
 //! nothing is served.  `-r` repairs it, prints what that was, and serves it, unless something
 //! cannot be repaired: then nothing is changed.  Neither is done when `/srv` has the name
-//! already.  `-r` also gives a file its name back that was put aside, as `name.~old`, for another
+//! already, unless it is another user's and this is the host's owner.  `-r` also gives a file its name back that was put aside, as `name.~old`, for another
 //! that did not come to take its place.  A partition that is served can't be opened for writing, nor can one that shares
 //! a sector with it, so it is not served again, repaired or formatted.  Any other file that
 //! can be written can be: that destroys files.  The check needs memory: a bit for each block of 4096 bytes and a
@@ -19,9 +19,12 @@
 //!
 //! A request is granted by the owner, the group and the mode of a file, as `fileserver` says.  Who is
 //! in which group is in `/adm/users` of the same disk, which is read when it has changed and somebody
-//! mounts.  Without it each user is alone in the group of their own name.  So it is when the list can't
-//! be used, or when everybody can write it, `/adm` or the root, as anybody could give themselves a
-//! group then.  That is said once.
+//! mounts.  Without it each user is alone in the group of their own name, and leads that if nobody else
+//! could have removed the list.  A list that can't be used
+//! counts for nothing, and nobody leads a group then.  Nor is one used that others could
+//! change now, as anybody could give themselves a group: the root, `/adm` and the list must not be open
+//! to others or the group to write, and the last two, and the last change of the list, must be of
+//! `adm` or the owner of the root.  What is wrong is said at the console.
 //! With `-a` nothing is refused for a lack of permission, and the owner of a file can be set, to put
 //! a file system in order.
 //!
@@ -150,7 +153,9 @@ fn start(file: &str, is_repair: bool, has_checks: bool, name: Option<&str>) -> R
             format!("{dir}{last}")
         }
     };
-    if libr9::path_stat(&format!("/srv/{name}")).is_ok() {
+    if let Ok(posted) = libr9::path_stat(&format!("/srv/{name}"))
+        && !(libr9::is_host_owner()? && posted.uid != libr9::own_user()?)
+    {
         return Err(ERR_POSTED.into());
     }
     let is_repair = is_repair && is_writable;
