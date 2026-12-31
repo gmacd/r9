@@ -28,7 +28,7 @@ use crate::dev::{
     PATH_MAX,
 };
 use crate::lock::IrqLock;
-use crate::syscall::{MAFTER, MBEFORE, MCREATE, MREPL, OTRUNC};
+use crate::syscall::{MAFTER, MBEFORE, MCREATE, MREPL, OEXCL, OTRUNC};
 
 /// The number of mount points a group holds.
 pub const NMOUNT: usize = 32;
@@ -522,10 +522,14 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 /// process removes after the walk found it fails the call.  A walk that ran out
 /// of memory or was interrupted says nothing about the file, so it fails the call
 /// too, and so does a create that is interrupted or has no memory, or an interrupted second walk.
+/// With [`OEXCL`] in `mode` the file is only made: one that is there is [`dev::ERR_EXISTS`], and one
+/// that is made meanwhile is what the device says of it.
 ///
 /// A file that [`dev::is_for_device`] isn't opened but made, if it would be in the same place.
 pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
+    let is_new = mode & OEXCL != 0;
     let (dir, name) = match lookup(ns, path, true) {
+        Ok(_) if is_new => return Err(dev::ERR_EXISTS),
         Ok(chan) => match place_to_replace(ns, path, &chan)? {
             Some(place) => place,
             None => return dev::open(chan, mode | OTRUNC),
@@ -534,7 +538,7 @@ pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<A
         Err(missing) => place_to_create(ns, path, missing)?,
     };
     dev::create(&dir, name, mode, perm).or_else(|err| {
-        if matches!(err, ERR_INTERRUPTED | ERR_NOMEM) {
+        if is_new || matches!(err, ERR_INTERRUPTED | ERR_NOMEM) {
             return Err(err);
         }
         let kept = KeptError::new(err);
@@ -633,7 +637,7 @@ mod tests {
     use super::*;
     use crate::chan::tests::{closes, masked_closes, opens};
     use crate::chan::{QTDIR, Qid};
-    use crate::syscall::{ORCLOSE, OREAD, OWRITE};
+    use crate::syscall::{OEXCL, ORCLOSE, OREAD, OWRITE};
 
     /// A directory Chan of the root device at the qid path `path`, the
     /// qids the table tests fabricate: the bind never walks them, so the
@@ -1230,6 +1234,36 @@ mod tests {
             }
             assert!(!found(&ns, b"/env/x"));
         }
+    }
+
+    /// With [`OEXCL`] a file that is there isn't opened, wherever another process makes it.
+    #[test]
+    fn an_exclusive_create_only_makes() {
+        let _guard = with_process();
+        let ns = boot().expect("there is memory");
+        let is_made = core::cell::Cell::new(0);
+        for after in 0.. {
+            let other_ns = Arc::clone(&ns);
+            let other = move || {
+                if !crate::proc::current_env().is_busy() {
+                    create(&other_ns, b"/env/x", OWRITE | OEXCL, 0).map(drop).is_ok()
+                } else {
+                    false
+                }
+            };
+            let was_other = alloc::rc::Rc::new(core::cell::Cell::new(false));
+            let told = alloc::rc::Rc::clone(&was_other);
+            let op = || create(&ns, b"/env/x", OWRITE | OEXCL, 0).map(drop);
+            let (made, cut) = crate::arch::preempt_after(after, move || told.set(other()), op);
+            assert_ne!(made.is_ok(), was_other.get(), "cut {after}: {made:?}");
+            is_made.set(is_made.get() + usize::from(made.is_ok()));
+            assert_eq!(create(&ns, b"/env/x", OWRITE | OEXCL, 0).err(), Some(dev::ERR_EXISTS));
+            remove(&ns, b"/env/x").expect("it is there");
+            if !cut {
+                break;
+            }
+        }
+        assert!(is_made.get() > 0);
     }
 
     /// Run `op` with memory for no allocation, then for one, and so on until it

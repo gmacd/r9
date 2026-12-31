@@ -13,7 +13,7 @@ static QUIET: OneThread<bool> = OneThread::new(false);
 
 /// Why the last system call that failed did so.
 pub fn last_error() -> Error {
-    Error::from(syscall::errstr(&mut [0; 64]).unwrap_or(""))
+    Error::from(syscall::errstr(&mut [0; crate::ERRSTR_LEN]).unwrap_or(""))
 }
 
 /// The result of a system call that says only whether it was `done`.

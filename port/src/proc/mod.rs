@@ -229,9 +229,6 @@ impl fmt::Display for DeathReason {
     }
 }
 
-/// The length of a process's error string buffer.
-pub const ERRSTR_LEN: usize = 64;
-
 /// The last error a call set for a process: a short string in a fixed
 /// buffer, set by every failing call and copied out by the `errstr` call.
 #[derive(Clone, Copy)]

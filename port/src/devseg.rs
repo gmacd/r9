@@ -26,7 +26,7 @@ use crate::dev::{
 };
 use crate::lock::IrqLock;
 use crate::shared::Shared;
-use crate::syscall::{ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
+use crate::syscall::{OEXCL, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The most segments with a name.
 pub const NSEG: usize = 64;
@@ -219,6 +219,7 @@ impl Dev for Segments {
 
     /// Make a segment, a directory in the root.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
+        let (mode, is_exclusive) = (mode & !OEXCL, mode & OEXCL != 0);
         if dir.qid() != root_qid() || mode & !ORCLOSE != OREAD || perm & ninep::DMDIR == 0 {
             return Err(ERR_BADARG);
         }
@@ -232,8 +233,8 @@ impl Dev for Segments {
         };
         let chan = dir.child(Node::from(qid_of(number, File::Dir)), name)?;
         let places = crate::proc::places(NSEG, KEPT);
-        let replaced =
-            SEGMENTS.with(|segments| dev::put_made(segments, places, named, ERR_FULL))?;
+        let replaced = SEGMENTS
+            .with(|segments| dev::put_made(segments, places, named, ERR_FULL, is_exclusive))?;
         drop(replaced);
         Ok(chan)
     }

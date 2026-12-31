@@ -350,6 +350,9 @@ pub const RFNOWAIT: u64 = 1 << 6;
 /// is Plan 9's.
 pub const RFMEM: u64 = 1 << 5;
 
+/// The most bytes of the text of an error.  A longer one is cut.
+pub const ERRSTR_LEN: usize = 128;
+
 /// The `open` mode that opens a file for reading.
 pub const OREAD: u64 = 0;
 
@@ -371,6 +374,11 @@ pub const OCEXEC: u64 = 32;
 /// The `open` flag that removes the file when its last descriptor closes.  A
 /// device whose files cannot be removed refuses it.
 pub const ORCLOSE: u64 = 64;
+
+/// The `create` flag that has the call fail when the file is there, and not open it.  Of several
+/// programs that make one file with it only one succeeds.  A call that fails for want of memory or of
+/// a free descriptor may leave the file, as any create may.
+pub const OEXCL: u64 = 0x1000;
 
 /// The `seek` position that measures from the start of the file.
 pub const SEEK_SET: u64 = 0;

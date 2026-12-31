@@ -104,12 +104,13 @@ pub use process::{
 };
 pub use server::{Clock, post_server, start_server};
 pub use syscall::{
-    ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, NCONT, NDFLT, NOTE_CLOSED_PIPE,
-    NOTE_LEN, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG,
-    RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, SEEK_CUR, SEEK_END, SEEK_SET, alarm,
-    await_child, bind, brk, chdir, close, create, dup, errstr, exec, exits_alone, fd2path, fstat,
-    fwstat, mount, noted, notify, nsec, open, pipe, pread, pwrite, read, read_dir, remove, rfork,
-    rfork_thread, sbrk, seek, segattach, segdetach, sleep, stat, unmount, write, write_all, wstat,
+    ENV_VALUE_MAX, ERRSTR_LEN, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, NCONT, NDFLT,
+    NOTE_CLOSED_PIPE, NOTE_LEN, OCEXEC, OEXCL, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE,
+    RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, SEEK_CUR,
+    SEEK_END, SEEK_SET, alarm, await_child, bind, brk, chdir, close, create, dup, errstr, exec,
+    exits_alone, fd2path, fstat, fwstat, mount, noted, notify, nsec, open, pipe, pread, pwrite,
+    read, read_dir, remove, rfork, rfork_thread, sbrk, seek, segattach, segdetach, sleep, stat,
+    unmount, write, write_all, wstat,
 };
 
 unsafe extern "C" {

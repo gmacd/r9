@@ -122,6 +122,12 @@ pub fn check(screen: &Screen) {
         .map(|(_, kind)| kind.trim())
         .collect();
     expect(kinds == ["device", "device", "device", "ASCII text"], "file reads from a window");
+    let label = &files[3];
+    let is_kept = File::open(label, ORDWR).and_then(|file| file.write(b"")).is_ok();
+    expect(is_kept && read_file(label) == b"stripes\n", "a piece of no bytes was sent");
+    let script = format!("/boot/bin/echo -n >{label}");
+    capture("/boot/bin/rc", &["-c", &script], b"").expect_ok("");
+    expect(read_file(label) == b"\n", "echo -n took no label away");
     write_file(&wctl, b"delete");
     screen.expect_all(&[(70, 70, BACKGROUND), (122, 132, BLACK)]);
 

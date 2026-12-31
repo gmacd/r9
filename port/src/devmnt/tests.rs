@@ -122,8 +122,8 @@ const ROOT: Qid = Qid { path: 1000, version: 0, ty: QTDIR };
 pub(crate) const SEALED: u64 = 999;
 
 /// What the server says when it has no such file, longer than an error string.
-pub(crate) const NO_FILE: &str =
-    "there is no such file on this server, however long you look for it, \u{e9}";
+pub(crate) const NO_FILE: &str = "there is no such file on this server, however long you look for it, \
+     and nobody whom you may ask knows where else it can be found now, \u{e9}";
 
 /// What the server says when a file cannot be used.
 pub(crate) const REFUSED: &str = "out of memory";
@@ -1115,6 +1115,7 @@ fn a_reply_that_does_not_fit_fails_its_request() {
     let root = mount(&conn);
     let file = open(&root, "f600", ORDWR).expect("it opens");
     let closed = walk(&root, "f1").expect("it walks");
+    let other = walk(&root, "f3").expect("it walks");
     let cut = |reply: R<'_>, len: usize| {
         let bytes = encoded(0, &reply);
         move |tag: u16| {
@@ -1171,11 +1172,38 @@ fn a_reply_that_does_not_fit_fails_its_request() {
     fails(Box::new(whole(R::Open { qid: ROOT, iounit: 0 })), &mut |_| {
         dev::create(&root, b"new", OWRITE, 0).err()
     });
+    fails(Box::new(whole(R::Open { qid: ROOT, iounit: 0 })), &mut |_| {
+        Mount.open(Arc::clone(&other), OREAD).err()
+    });
     fails(Box::new(whole(R::Attach { qid: ROOT })), &mut |_| {
         Mount.open(Arc::clone(&closed), OREAD).err()
     });
     fails(Box::new(whole(R::Clunk)), &mut |_| attach(&conn, "").err());
-    drop((root, file, closed));
+    drop((root, file, closed, other));
+    assert_over(conn);
+}
+
+/// The file that a server says it opened is the Chan's from then on, with the fid that was walked
+/// to and the most bytes that the server takes for it, and the fid is given back once.
+#[test]
+fn an_open_may_give_another_file() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let made = Qid { path: 77, version: 3, ty: 0 };
+    answer_with(
+        &conn,
+        |request| matches!(request, T::Open { .. }),
+        move |tag| encoded(tag, &R::Open { qid: made, iounit: 100 }),
+    );
+    let walked = walk(&root, "f300").expect("it is there");
+    let name = walked.name().to_vec();
+    let file = dev::open(walked, OREAD).expect("it opens");
+    assert_eq!((file.qid(), file.name()), (made, &name[..]));
+    assert_eq!((limit(&file), limit(&root)), (Some(100), Some(max_data(MSIZE) as usize)));
+    server(&conn, |server| server.script = None);
+    assert_eq!(dev::read(&file, 0, &mut [0; 300]), Ok(100));
+    drop((file, root));
     assert_over(conn);
 }
 
@@ -2034,4 +2062,85 @@ fn a_dead_session_hangs_up() {
     run(A);
     assert!(dev::write(&theirs, 0, b"x").is_err());
     drop((ours, session));
+}
+
+/// Where the server opens another file, whichever allocation fails, each fid is clunked once.
+#[test]
+fn an_open_of_another_file_without_memory_leaves_no_fid() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let made = Qid { path: 77, version: 3, ty: 0 };
+    answer_with(
+        &conn,
+        |request| matches!(request, T::Open { .. }),
+        move |tag| encoded(tag, &R::Open { qid: made, iounit: 100 }),
+    );
+    let op = || open(&root, "f300", OREAD).map(|file| assert_eq!(file.qid(), made));
+    for failing in 0.. {
+        let opened = without_allocation(failing, op);
+        assert_eq!(server(&conn, |server| server.live()), 1);
+        if opened.is_ok() {
+            assert!(failing > 1, "hardly an allocation");
+            break;
+        }
+        assert_eq!(opened, Err(ERR_NOMEM), "with allocation {failing} failing");
+        assert_eq!(with_allocations(failing, op), Err(ERR_NOMEM));
+        assert_eq!(server(&conn, |server| server.live()), 1);
+    }
+    drop(root);
+    assert_over(conn);
+}
+
+/// The Chan has the version that the open gives too.
+#[test]
+fn an_open_may_give_another_version() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let walked = walk(&root, "f300").expect("it is there");
+    let made = Qid { version: walked.qid().version + 7, ..walked.qid() };
+    answer_with(
+        &conn,
+        |request| matches!(request, T::Open { .. }),
+        move |tag| encoded(tag, &R::Open { qid: made, iounit: 100 }),
+    );
+    let file = dev::open(walked, OWRITE | crate::syscall::OTRUNC).expect("it opens");
+    assert_eq!(file.qid(), made);
+    drop((file, root));
+    assert_over(conn);
+}
+
+/// An Rcreate of a directory for a file, or of a file for a directory, is a bad reply, and the fid is
+/// clunked once.
+#[test]
+fn a_create_makes_what_it_is_asked_for() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    for (mode, perm, ty) in [(OWRITE, 0o600, QTDIR), (OREAD, ninep::DMDIR | 0o700, 0)] {
+        let made = Qid { path: 77, version: 0, ty };
+        answer_with(
+            &conn,
+            |request| matches!(request, T::Create { .. }),
+            move |tag| encoded(tag, &R::Create { qid: made, iounit: 0 }),
+        );
+        assert_eq!(dev::create(&root, b"new", mode, perm).err(), Some(ERR_BADREPLY));
+        assert_eq!(server(&conn, |server| server.live()), 1);
+        server(&conn, |server| server.script = None);
+    }
+    drop(root);
+    assert_over(conn);
+}
+
+/// The Chan of a create with [`OEXCL`] has a mode without it, and the server is not told of it.
+#[test]
+fn an_exclusive_create_is_not_seen() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let file = dev::create(&root, b"new", OWRITE | OEXCL, 0o600).expect("it is made");
+    assert_eq!(file.mode(), Some(OWRITE));
+    drop((root, file));
+    assert_over(conn);
 }

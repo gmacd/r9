@@ -27,7 +27,7 @@ use crate::dev::{
     self, Dev, ERR_BADARG, ERR_EXISTS, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED, Name, Owner,
 };
 use crate::qlock::QLock;
-use crate::syscall::{ENV_VALUE_MAX, OEXEC, ORCLOSE, ORDWR, OTRUNC};
+use crate::syscall::{ENV_VALUE_MAX, OEXCL, OEXEC, ORCLOSE, ORDWR, OTRUNC};
 
 /// The most variables a group holds.
 pub const NENV: usize = 64;
@@ -241,7 +241,7 @@ impl Dev for Env {
     /// directory is refused.  The Chan comes first, since the variable, once
     /// made, is there for others to use and is not taken back.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
-        check_mode(mode)?;
+        check_mode(mode & !OEXCL)?;
         if perm & ninep::DMDIR != 0 {
             return Err(ERR_BADARG);
         }

@@ -739,3 +739,13 @@ fn the_groups_change_with_their_file() {
     client.ok(T::Attach { fid: 40, afid: NOFID, uname: "bob", aname: "" });
     assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), Ok(()));
 }
+
+/// Anybody who gets to a file may ask that it be brought to the disk.
+#[test]
+fn a_wstat_that_changes_nothing_needs_no_permission() {
+    let mut client = new_client();
+    put(&mut client, &["f"], "ann", "dev", 0);
+    for user in NONE..=ZED {
+        assert_eq!(try_at(&mut client, user, &["f"], wstat(KEEP)), Ok(()), "{user}");
+    }
+}

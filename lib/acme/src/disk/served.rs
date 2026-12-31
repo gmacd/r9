@@ -391,6 +391,24 @@ fn data_is_read_and_written_at_the_address() {
     assert_eq!(client.cat(&format!("{dir}/addr")).unwrap(), format!("{:>11} {:>11} ", 2, 2));
 }
 
+/// A write of nothing to the data takes away the text at the address, and one to the body or the tag
+/// changes nothing.
+#[test]
+fn a_write_of_nothing_deletes_at_the_address() {
+    for name in ["data", "xdata"] {
+        let (mut client, id) = Client::with_file("one two three\n");
+        client.echo("/two /", &format!("{}/addr", id.0)).unwrap();
+        for other in ["body", "tag"] {
+            let fid = client.open(&format!("{}/{other}", id.0), OWRITE).unwrap();
+            client.write(fid, "").unwrap();
+        }
+        assert_eq!(client.user.body(id), "one two three\n");
+        let fid = client.open(&format!("{}/{name}", id.0), OWRITE).unwrap();
+        client.write(fid, "").unwrap();
+        assert_eq!(client.user.body(id), "one three\n", "{name}");
+    }
+}
+
 /// The address moves with its text, and with a second window when the first is closed.
 #[test]
 fn the_address_stays_at_its_text() {
@@ -729,6 +747,106 @@ fn both_windows_of_a_text_have_its_events() {
     assert!(client.read(events[0]).unwrap().ends_with(" 0 1 y\n"));
     let request = T::Read { fid: events[1], offset: 0, count: 10 };
     assert_eq!(client.ask_as(700, &request), []);
+}
+
+/// What no file here can do is refused, and leaves the fids as they were.  A wstat that changes
+/// nothing can be done.
+#[test]
+fn what_the_files_cannot_do_is_refused() {
+    let (mut client, _) = Client::with_file("");
+    let refused = |client: &mut Client, request: &T, why: &str| {
+        assert_eq!(client.ask(request), Reply::Error(why.into()), "{request:?}");
+    };
+    let auth = T::Auth { afid: 90, uname: "none", aname: "" };
+    refused(&mut client, &auth, "authentication not required");
+    refused(&mut client, &T::Clunk { fid: 90 }, "unknown fid");
+    let create = T::Create { fid: 0, name: "new", perm: 0o644, mode: OREAD };
+    refused(&mut client, &create, "permission denied");
+    let wanted = Stat { name: "other", ..Stat::unchanged() };
+    refused(&mut client, &T::Wstat { fid: 0, stat: wanted }, "permission denied");
+    let nothing = |fid| T::Wstat { fid, stat: Stat::unchanged() };
+    assert_eq!(client.ask(&nothing(0)), Reply::Done);
+    refused(&mut client, &nothing(90), "unknown fid");
+    let index = client.open("index", OREAD).unwrap();
+    refused(&mut client, &T::Open { fid: index, mode: OREAD }, "fid already open");
+    fn walk<'a>(fid: u32, newfid: u32, names: &[&'a str]) -> T<'a> {
+        T::Walk { fid, newfid, names: Names::new(names).unwrap() }
+    }
+    let names = ["acme", "nothing"];
+    assert_eq!(client.ask(&walk(0, 91, &names)), Reply::Done);
+    refused(&mut client, &T::Stat { fid: 91 }, "unknown fid");
+    refused(&mut client, &walk(0, 91, &names[1..]), "file does not exist");
+    refused(&mut client, &walk(0, index, &names[..1]), "fid in use");
+    refused(&mut client, &walk(index, 91, &[]), "fid already open");
+    client.read(index).unwrap();
+}
+
+/// Only a version may have no tag, and it starts again: no fid is left and no read is answered.
+/// One that isn't known starts nothing.
+#[test]
+fn a_version_is_first_and_alone_without_a_tag() {
+    let (mut client, id) = Client::with_file("");
+    client.select(id, 0..0);
+    for request in [T::Stat { fid: 0 }, T::Flush { oldtag: 1 }, T::Clunk { fid: 0 }] {
+        let bad = Reply::Error("bad tag".into());
+        assert_eq!(client.ask_as(NOTAG, &request), [(NOTAG, bad)]);
+    }
+    let event = client.open(&format!("{}/event", id.0), OREAD).unwrap();
+    assert_eq!(client.ask_as(700, &T::Read { fid: event, offset: 0, count: 5 }), []);
+    let mut version = |msize, version| {
+        let mut message = [0; 64];
+        let len = T::Version { msize, version }.encode(NOTAG, &mut message).unwrap();
+        let (mut out, User { session, disk }) = (vec![], &mut client.user);
+        client.server.request(&message[..len], session, disk, &mut out).unwrap();
+        match R::decode(&out).unwrap() {
+            (NOTAG, R::Version { msize, version }) => Ok((msize, String::from(version))),
+            (NOTAG, R::Error { name }) => Err(String::from(name)),
+            reply => panic!("{reply:?}"),
+        }
+    };
+    assert!(matches!(version(8192, "9P1999"), Ok((_, version)) if version == "unknown"));
+    assert_eq!(client.attach(1, ""), Err("no version agreed".into()));
+    assert_eq!(client.ask(&T::Stat { fid: event }), Reply::Error("unknown fid".into()));
+    client.type_all("a");
+    assert_eq!(client.answer(), []);
+    let again = |client: &mut Client, msize| {
+        only(client.ask_as(NOTAG, &T::Version { msize, version: VERSION }), NOTAG)
+    };
+    assert_eq!(again(&mut client, 511), Reply::Error("message size too small".into()));
+    assert_eq!(client.attach(1, ""), Err("no version agreed".into()));
+    assert_eq!(again(&mut client, 512), Reply::Done);
+    client.attach(0, "").unwrap();
+    assert_eq!(client.cat(&format!("{}/body", id.0)).unwrap(), "a");
+}
+
+/// A directory is read from its start, or from where the last read ended.
+#[test]
+fn a_directory_is_read_on_only_from_where_it_was() {
+    let mut client = Client::new(User::new(&[]));
+    let dir = client.open("", OREAD).unwrap();
+    let mut read = |offset, count| client.ask(&T::Read { fid: dir, offset, count });
+    let Reply::Data(first) = read(0, 100) else { panic!("no directory") };
+    let len = first.len() as u64;
+    let bad = Reply::Error("bad offset in directory".into());
+    for offset in [1, len - 1, len + 1, u64::MAX] {
+        assert_eq!(read(offset, 100), bad);
+    }
+    let Reply::Data(second) = read(len, 100) else { panic!("no directory") };
+    assert!(!second.is_empty() && second != first);
+    assert_eq!(read(len, 100), bad);
+    assert_eq!(read(0, 100), Reply::Data(first));
+    assert_eq!(read(0, 10), Reply::Error("count too small for a directory entry".into()));
+}
+
+/// Each of several flushes of a request has its answer, as has one of a request that nobody made.
+#[test]
+fn every_flush_is_answered() {
+    let (mut client, id) = Client::with_file("");
+    let event = client.open(&format!("{}/event", id.0), OREAD).unwrap();
+    assert_eq!(client.ask_as(700, &T::Read { fid: event, offset: 0, count: 5 }), []);
+    for (tag, oldtag) in [(701, 700), (702, 700), (703, 703), (704, 999)] {
+        assert_eq!(client.ask_as(tag, &T::Flush { oldtag }), [(tag, Reply::Done)]);
+    }
 }
 
 /// A read waits for an event, whatever else is asked for meanwhile, and ends with a flush.

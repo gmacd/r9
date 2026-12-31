@@ -1072,6 +1072,7 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(root, "label").unwrap(), "two words\n");
     assert_eq!(client.get(root, "wctl").unwrap(), "10 -30 40 20 visible current\n");
     assert_eq!(client.get(root, "fbmem").unwrap(), "0\n");
+    assert_eq!(client.call(&T::Stat { fid: root }).unwrap(), b"/");
     client.put(root, "wctl", "hide").unwrap();
     assert_eq!(client.get(root, "wctl").unwrap(), "10 -30 40 20 hidden\n");
 
@@ -1097,7 +1098,7 @@ fn the_files_say_what_the_window_is() {
         let offset = data.len() as u64;
         assert!(client.call(&T::Read { fid: dir, offset, count: 8000 }).unwrap().is_empty());
     }
-    assert_eq!(client.call(&T::Stat { fid: root }).unwrap(), b"1");
+    assert_eq!(client.call(&T::Stat { fid: root }).unwrap(), b"/");
 }
 
 #[test]
@@ -1418,6 +1419,100 @@ fn a_new_version_starts_again() {
     let auth = T::Attach { fid: 1, afid: 2, uname: "test", aname: "" };
     assert_eq!(client.call(&auth).unwrap_err(), "authentication not required");
     client.attach("").unwrap();
+}
+
+/// What no file here can do is refused, and leaves the fids as they were.  A wstat that changes
+/// nothing can be done.
+#[test]
+fn what_the_files_cannot_do_is_refused() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    let auth = T::Auth { afid: 90, uname: "test", aname: "" };
+    assert_eq!(client.call(&auth).unwrap_err(), "authentication not required");
+    assert_eq!(client.call(&T::Clunk { fid: 90 }).unwrap_err(), "unknown fid");
+    let create = T::Create { fid: root, name: "new", perm: 0o644, mode: OREAD };
+    assert_eq!(client.call(&create).unwrap_err(), "permission denied");
+    let wanted = Stat { name: "other", ..Stat::unchanged() };
+    let wstat = T::Wstat { fid: root, stat: wanted };
+    assert_eq!(client.call(&wstat).unwrap_err(), "permission denied");
+    let nothing = |fid| T::Wstat { fid, stat: Stat::unchanged() };
+    assert_eq!(client.call(&nothing(root)), Ok(vec![]));
+    assert_eq!(client.call(&nothing(90)).unwrap_err(), "unknown fid");
+    client.get(root, "label").unwrap();
+    for spec in ["", "new"] {
+        assert_eq!(client.attach_as(root, spec).unwrap_err(), "fid in use");
+    }
+    let label = client.open(root, "label", OREAD).unwrap();
+    assert_eq!(client.call(&T::Open { fid: label, mode: OREAD }).unwrap_err(), "fid already open");
+    client.read(label).unwrap();
+}
+
+/// A read of nothing is answered at once, also where others wait.
+#[test]
+fn a_read_of_nothing_never_waits() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    for name in ["fb", "fbctl", "mouse", "kbd", "cons", "text", "snarf", "label", "wctl"] {
+        let fid = client.open(root, name, OREAD).unwrap();
+        if ["mouse", "kbd"].contains(&name) {
+            client.drain(fid);
+        }
+        let out = client.send(9, &T::Read { fid, offset: 0, count: 0 });
+        assert_eq!(replies(&out), [(9, R::Read { data: b"" })], "{name}");
+    }
+}
+
+/// Only a version may have no tag, and one that isn't known starts nothing.
+#[test]
+fn a_version_is_first_and_alone_without_a_tag() {
+    let mut client = Client::new();
+    let root = client.attach("").unwrap();
+    let requests = [T::Stat { fid: root }, T::Flush { oldtag: 1 }, T::Clunk { fid: root }];
+    for request in requests {
+        let out = client.send(NOTAG, &request);
+        assert_eq!(replies(&out), [(NOTAG, R::Error { name: "bad tag" })]);
+    }
+    client.call(&T::Stat { fid: root }).unwrap();
+    let out = client.send(NOTAG, &T::Version { msize: 1 << 20, version: "9P1999" });
+    let unknown = R::Version { msize: MSIZE as u32, version: "unknown" };
+    assert_eq!(replies(&out), [(NOTAG, unknown)]);
+    assert_eq!(client.attach("").unwrap_err(), "no version agreed");
+    assert_eq!(client.call(&T::Stat { fid: root }).unwrap_err(), "unknown fid");
+}
+
+/// A directory is read from its start, or from where the last read ended.
+#[test]
+fn a_directory_is_read_on_only_from_where_it_was() {
+    let mut client = Client::new();
+    client.attach("new").unwrap();
+    let all = client.attach("").unwrap();
+    let dir = client.open(all, "", OREAD).unwrap();
+    let mut read = |offset, count| client.call(&T::Read { fid: dir, offset, count });
+    let first = read(0, 100).unwrap();
+    let len = first.len() as u64;
+    assert!(len > 0);
+    for offset in [1, len - 1, len + 1, u64::MAX] {
+        assert_eq!(read(offset, 100).unwrap_err(), "bad offset in directory");
+    }
+    let second = read(len, 100).unwrap();
+    assert!(!second.is_empty() && second != first);
+    assert_eq!(read(len, 100).unwrap_err(), "bad offset in directory");
+    assert_eq!(read(0, 100).unwrap(), first);
+    assert_eq!(read(0, 10).unwrap_err(), "count too small for a directory entry");
+}
+
+/// Each of several flushes of a request has its answer, in their order, as has one of a request
+/// that nobody made.
+#[test]
+fn every_flush_is_answered() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    let mouse = client.open(root, "mouse", OREAD).unwrap();
+    client.drain(mouse);
+    assert_eq!(client.start_read(20, mouse), []);
+    for (tag, oldtag) in [(21, 20), (22, 20), (23, 23), (24, 999)] {
+        assert_eq!(replies(&client.send(tag, &T::Flush { oldtag })), [(tag, R::Flush)]);
+    }
 }
 
 #[test]
@@ -1753,5 +1848,37 @@ fn whatever_is_written_has_one_answer() {
         if client.frame() {
             client.say_shown();
         }
+    }
+}
+
+/// Only the root of a new window's tree is called `/`: its files, and the directories of windows in the
+/// tree of all, have their own names.
+#[test]
+fn only_a_root_is_called_slash() {
+    let mut client = Client::new();
+    let root = client.attach("new").unwrap();
+    let all = client.attach("").unwrap();
+    for (fid, (from, names)) in
+        (500..).zip([(root, &["label"][..]), (all, &["1"][..]), (all, &["1", "label"][..])])
+    {
+        client.walk_as(from, fid, names).unwrap();
+        let name = client.call(&T::Stat { fid }).unwrap();
+        assert_eq!(name, names[names.len() - 1].as_bytes());
+    }
+}
+
+/// A read of nothing is answered at once for the files of the window system's own processes too, and
+/// for those that wait for a press.
+#[test]
+fn a_read_of_nothing_never_waits_beside_the_windows() {
+    let mut client = Client::new();
+    let all = client.attach("").unwrap();
+    let mut fids = vec![FRAME];
+    for name in ["sweep", "pick", "drag", "hidden", "groups"] {
+        fids.push(client.open(all, name, OREAD).unwrap());
+    }
+    for fid in fids {
+        let out = client.send(9, &T::Read { fid, offset: 0, count: 0 });
+        assert_eq!(replies(&out), [(9, R::Read { data: b"" })], "{fid}");
     }
 }
