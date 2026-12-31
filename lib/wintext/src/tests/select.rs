@@ -272,7 +272,7 @@ fn what_is_sent_comes_before_the_line_that_is_typed() {
 fn what_is_sent_changes_nothing_of_the_line_that_is_typed() {
     let mut window = Window::new();
     let keys: String =
-        (1..' ' as u8).filter(|b| !b"\x03\x04\x08\n\r\x15".contains(b)).map(char::from).collect();
+        (1..b' ').filter(|b| !b"\x03\x04\x08\n\r\x15".contains(b)).map(char::from).collect();
     window.type_all(&keys);
     send(&mut window, "a\x01b").unwrap();
     assert_eq!(window.reads(), ["ab\n"]);

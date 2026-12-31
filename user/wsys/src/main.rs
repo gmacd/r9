@@ -152,7 +152,8 @@ fn mount_posted() -> Result<(), Error> {
 
 /// Start the processes, in a note group of their own, so that a ^C is not for them, and post
 /// the connection.  When this fails none stays: the server ends with the last use of
-/// `frame`.  The readers of input and the starter give up the screen, which they would keep for
+/// `frame`, and has this group hung up, so a failed post
+/// is told while that is open.  The readers of input and the starter give up the screen, which they would keep for
 /// as long as they wait.  The private files are taken out of the name space again, whose copy
 /// the starter gets, which runs `first`.
 fn start(pixels: Pixels, first: Option<&str>, tries: usize) -> Result<(), Error> {
@@ -177,7 +178,7 @@ fn start(pixels: Pixels, first: Option<&str>, tries: usize) -> Result<(), Error>
     {
         libr9::eprintln!("wsys: /dev/mousein: {err}");
     }
-    post(&ours)?;
+    post(&ours).unwrap_or_else(|err| libr9::fail(POSTED, err));
     match libr9::fork(DETACHED) {
         Ok(Forked::Child) => {
             let kept = keep_only(&[&[frames.fd()], &pixels.fds()[..]].concat());
@@ -305,23 +306,23 @@ fn keep_only(fds: &[u64]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Post `connection`, in place of one whose server was killed, or of what another user posted, which
-/// is said.  A file that could not be given the descriptor does not stay.
+/// Post `connection`, in place of one whose server was killed.  Where another user has posted something
+/// the kernel puts this in its place, which is said if it was there just before.  A file that could not be given the descriptor
+/// does not stay.
 fn post(connection: &File) -> Result<(), Error> {
     let number = format!("{}", connection.fd());
+    let mut other = None;
     match mount_posted() {
         Err(err) if err == HUNG_UP => libr9::path_remove(POSTED)?,
-        Err(err) if err == libr9::ERR_OTHERS_POST => {
-            let maker = libr9::path_stat(POSTED)?.uid;
-            libr9::path_remove(POSTED)?;
-            libr9::eprintln!("wsys: {POSTED} was made by {maker}: removed");
-        }
+        Err(err) if err == libr9::ERR_OTHERS_POST => other = libr9::path_stat(POSTED).ok(),
         _ => {}
     }
     let posted =
         File::create(POSTED, libr9::OWRITE, libr9::DMMOUNT | 0o600)?.write(number.as_bytes());
     if posted.is_err() {
         let _ = libr9::path_remove(POSTED);
+    } else if let Some(other) = other {
+        libr9::eprintln!("wsys: {POSTED} was made by {}: removed", other.uid);
     }
     posted
 }
@@ -374,7 +375,8 @@ impl Surface for Display {
     }
 }
 
-/// Makes segments with names of this process, which are taken from others who have made them.
+/// Makes segments with names no other process of the host's owner uses.  The kernel takes such a name from
+/// anybody else.
 struct Segments {
     pid: u64,
     last: u64,
@@ -395,12 +397,11 @@ impl Memory for Segments {
     fn make(&mut self, len: usize) -> Result<Segment, &'static str> {
         self.last += 1;
         let dir = format!("#g/wsys.{}.{}", self.pid, self.last);
-        make_segment(&dir, len)
-            .or_else(|err| {
-                libr9::path_remove(&dir).map_err(|_| err)?;
-                make_segment(&dir, len)
-            })
-            .map_err(|_| "can't make the segment of the window")
+        make_segment(&dir, len).map_err(|err| match err.as_str() {
+            "out of memory" => "no memory for the window",
+            "too many segments" => "too many segments for a window",
+            _ => "can't make the segment of the window",
+        })
     }
 }
 

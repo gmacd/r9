@@ -93,6 +93,8 @@ impl Pair {
         answer(&mut server, T::Version { msize: MSIZE as u32, version: VERSION }).unwrap();
         let attach = T::Attach { fid: ROOT_FID, afid: NOFID, uname: "glenda", aname: "" };
         answer(&mut server, attach).unwrap();
+        let stat = Stat { mode: DMDIR | 0o755, ..Stat::unchanged() };
+        answer(&mut server, T::Wstat { fid: ROOT_FID, stat }).unwrap();
         let mut pair = Pair {
             fs: new_fs(blocks),
             server,

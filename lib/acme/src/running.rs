@@ -65,7 +65,7 @@ impl Files for NoFiles {
     fn set_mode(&mut self, _: &str, _: u32) -> Result<(), Reason> {
         Err(NONE.into())
     }
-    fn replace(&mut self, _: &str, _: &str) -> Result<(), Reason> {
+    fn replace(&mut self, _: &str, _: &str, _: u32) -> Result<(), Reason> {
         Err(NONE.into())
     }
     fn remove(&mut self, _: &str) -> Result<(), Reason> {
@@ -317,7 +317,8 @@ fn output_never_replaces_what_was_not_read() {
     let change = |user: &mut User, range: core::ops::Range<usize>, new: &str| {
         user.session.editor.change(Body(user.window), range, new.as_bytes()).unwrap();
     };
-    let cases: [(&str, &dyn Fn(&mut User), &str); 5] = [
+    type Case<'a> = (&'a str, &'a dyn Fn(&mut User), &'a str);
+    let cases: [Case; 5] = [
         ("typed inside", &|user| change(user, 4..4, "2"), "x\nb\n2a\ny\n"),
         (
             "typed over and undone",

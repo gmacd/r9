@@ -950,13 +950,20 @@ mod tests {
         assert_eq!(fixture.line(), "127.0.0.1 f: sent 700 bytes");
     }
 
+    /// The server has both requests before the client answers.  One that it reads after the
+    /// transfer has ended is a new one, so two that are only sent early say nothing.
     #[test]
     fn a_repeated_request_does_not_start_a_second_transfer() {
         let fixture = Fixture::new("duplicate");
         fs::write(fixture.dir.path().join("f"), pattern(600)).unwrap();
         let mut client = fixture.client();
-        client.request(b"\0\x01f\0octet\0");
-        client.request(b"\0\x01f\0octet\0");
+        let address = client.socket.local_addr().unwrap();
+        let filter = Filter::new(network("127.0.0.9/8"), None).unwrap();
+        let root = fixture.dir.path().into();
+        let server = Server::bind(LOCALHOST, 0, filter, root, Arc::new(|_| {})).unwrap();
+        for _ in 0..2 {
+            server.handle(b"\0\x01f\0octet\0", address);
+        }
         assert_eq!(client.fetch(512), (pattern(600), 2));
         assert!(client.is_ignored());
     }

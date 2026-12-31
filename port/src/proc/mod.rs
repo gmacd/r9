@@ -230,9 +230,6 @@ impl fmt::Display for DeathReason {
     }
 }
 
-/// The length of a process's error string buffer.
-pub const ERRSTR_LEN: usize = 64;
-
 /// The last error a call set for a process: a short string in a fixed
 /// buffer, set by every failing call and copied out by the `errstr` call.
 #[derive(Clone, Copy)]
@@ -824,7 +821,11 @@ pub(crate) fn run_for_test(name: &str) -> Arc<FdGroup> {
 /// Have `call` be the one that the live process `pid` was stopped at.
 #[cfg(test)]
 pub(crate) fn set_call_for_test(pid: Pid, call: Call) {
-    info::with_live(pid, |proc| Ok(proc.stops.call = Some(call))).expect("it lives");
+    info::with_live(pid, |proc| {
+        proc.stops.call = Some(call);
+        Ok(())
+    })
+    .expect("it lives");
 }
 
 /// Give the running process `segments`.
@@ -977,7 +978,11 @@ pub(crate) fn stop_for_test(pid: Pid, is_new: bool) {
 #[cfg(test)]
 pub(crate) fn wait_for_test(pid: Pid) {
     let me = up().expect("a process");
-    info::with_live(pid, |proc| Ok(proc.stops.waiter = me)).expect("it lives");
+    info::with_live(pid, |proc| {
+        proc.stops.waiter = me;
+        Ok(())
+    })
+    .expect("it lives");
 }
 
 /// Take back a [`kill_for_test`], for a test that goes on as the same process.

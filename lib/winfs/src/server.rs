@@ -352,8 +352,8 @@ impl<M: Memory> Server<M> {
         });
     }
 
-    /// The reply to `request`, or none when it waits.  What a read gives is put in `data`,
-    /// and replies to others that waited go to `out`.
+    /// The reply to `request`, or none when it waits.  A read of nothing never does, and changes
+    /// nothing.  What a read gives is put in `data`, and replies to others that waited go to `out`.
     fn answer<'a>(
         &mut self,
         tag: u16,
@@ -371,10 +371,15 @@ impl<M: Memory> Server<M> {
             T::Flush { oldtag } => self.flush(oldtag, out),
             T::Walk { fid, newfid, ref names } => self.walk(fid, newfid, names.as_slice())?,
             T::Open { fid, mode } => self.open(fid, mode)?,
+            T::Wstat { fid, stat } if stat == Stat::unchanged() => {
+                self.fid(fid)?;
+                R::Wstat
+            }
             T::Create { .. } | T::Wstat { .. } => return Err(ERR_PERM),
             T::Read { fid, offset, count } => {
                 let count = count.min(max_data(self.msize as u32)) as usize;
                 match self.open_fid(fid, OWRITE)?.node {
+                    _ if count == 0 => return Ok(Some(R::Read { data })),
                     Node::Link(Link::Frame) if self.pace.is_some() => return Err(ERR_INUSE),
                     Node::Link(Link::Frame) => {
                         self.pace = Some(tag);
@@ -401,8 +406,11 @@ impl<M: Memory> Server<M> {
                 return Err(ERR_PERM);
             }
             T::Stat { fid } => {
-                let node = self.fid(fid)?.node;
-                self.stat(node, |stat| stat.encode_to(data))??;
+                let Fid { node, owned, .. } = self.fid(fid)?;
+                let is_root = node.is_dir() && owned.is_some();
+                self.stat(node, |stat| {
+                    stat.encode_to(if is_root { "/" } else { &stat.name }, data)
+                })??;
                 R::Stat { stat: Stat::decode(data)? }
             }
         };
@@ -838,7 +846,7 @@ impl<M: Memory> Server<M> {
         let mut record = Vec::new();
         while let Some(node) = self.child(dir.node, dir.index)? {
             record.clear();
-            self.stat(node, |stat| stat.encode_to(&mut record))??;
+            self.stat(node, |stat| stat.encode_to(&stat.name, &mut record))??;
             if data.len() + record.len() > count {
                 if data.is_empty() {
                     return Err(ERR_COUNT);
@@ -1161,8 +1169,8 @@ struct Record {
 }
 
 impl Record {
-    /// Add the record as it is on the wire to `data`.
-    fn encode_to(&self, data: &mut Vec<u8>) -> Result<(), &'static str> {
+    /// Add the record as it is on the wire, of a file called `name`, to `data`.
+    fn encode_to(&self, name: &str, data: &mut Vec<u8>) -> Result<(), &'static str> {
         let stat = Stat {
             ty: 0,
             dev: 0,
@@ -1171,7 +1179,7 @@ impl Record {
             atime: 0,
             mtime: 0,
             length: self.length,
-            name: &self.name,
+            name,
             uid: "wsys",
             gid: "wsys",
             muid: "wsys",

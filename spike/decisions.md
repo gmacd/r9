@@ -650,6 +650,19 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - The bit is Plan 9's for a mounted channel, and is in the file's record. `ls -l` doesn't show it.
 - The owner and the mode of a post, and one post for a Chan, are left for the rest of T4.
 
+## 88. The root of a new file system is 755
+
+2026-12-30, M20-T7. `diskfs -f` and `cargo xtask mkfs` made it 777, which said nothing while nothing was checked. With the checks on, everybody could make files in it, and remove or rename those of others.
+
+- It belongs to who makes the file system, as before. `ramfs` keeps 777, as it is for `/tmp`; T8 looks at that.
+- A file system that is there keeps its mode, and so do the directories that were made in it, which are 777 too. Who can write the root or `/adm` can put a list of their own at `/adm/users` and lead every group by it. So the user's card needs more than a `chmod` of its root when it is handed over (T9), and `diskfs` uses a list only if nobody but `adm` and the root's owner could change it now. It goes by the owners of the root, of `/adm` and of the list, by who changed the list last, and by the bits for the group and for others. The group's bit counts because the list itself says who is in the group. The disk can't show what was done before: with `-a` anybody can set any owner, in an open directory anybody can move files of others, and a `touch` accepts what is there. Three reviews found such ways. So the rule guards a disk that was sound, and doesn't make one sound: that is one step of the hand-over, with the disk not served (T9).
+- Who writes over a text of somebody else's is written to the disk before the text, at the cost of one more write when the writer changes.
+- `cargo xtask mkfs` leaves out the bits that let the group and others write, as they come from the umask of the machine that it runs on, and makes files for `r9`, as those of `none` are nobody's.
+
+## 89. In `/adm/users` only the name counts
+
+2026-12-30, M20-T7. A line begins with a number and a name. Files have the name on the disk, so the number says nothing, and one that differs from the name or is there twice isn't refused. Of two lines for one name the first counts.
+
 ## 90. Which programs replace a file whole, and which write in place
 
 2026-12-30, M15-T4.
@@ -657,14 +670,14 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - `cp`, `mv`, `ed` and `sort -o` have all of a file's new contents before the old one goes, so they write beside it. `>` in `rc`, `tee`, `sed`'s `w` and C's `fopen` give a stream to others, which may read it while it grows, and have no moment at which the file is done: they write in place, as in Plan 9. A script that wants a file whole writes another and uses `mv`.
 - A replaced file is a new one: its qid changes, it belongs to who wrote it, and who has the old one open keeps that. It needs room for both on the disk. Plan 9's `cp` and `ed` write in place.
 - What can't be replaced is written in place without a word: a device, a file that something is bound to (for `mv` in one directory that is an error), a directory that takes no new files. A full or broken disk is an error, and the old file stays.
-- The new file is `name.~PID.N`. One that a loss of power leaves is not removed by anything (S-90).
+- The new file is `name.~PID.N`. One that a loss of power leaves is removed by `diskfs -r` since S-90.
 
 ## 91. `diskfs -r` ends a replacement that was cut short
 
 2026-12-30, M15-T4. 9P has no rename over a file that is there, so there is a moment in which nothing has the name: the old file is `name.~old`, and the new one has its own name for now. Only a program that wrote the file again put that right, so another found no file. Now `-r`, which `init` uses at each start, gives `name.~old` its name back if nothing has it.
 
 - It is done at the start and not by whoever misses the file, as another program may be in the middle of a replacement then.
-- Nothing is removed. If the new file is in place, the old one stays as `name.~old` until the next replacement.
+- The old file is not removed. If the new file is in place, the old one stays as `name.~old` until the next replacement.
 - The check of the disk sees all names anyway, so a start without such a name costs nothing more, and one with it reads only the directories that have one.
 
 ## 92. The kernel has frame records only in functions that call others
@@ -706,12 +719,28 @@ Missed ticks count as one, and the next is always ahead of now. S-9 had them tak
 never lets its CPU go on. The changed lock alone cures the standstill that was seen, so only unit tests cover this part. If what follows the handler takes as long as is left of the
 period, the next tick comes at once, but how much is left varies, so that doesn't last. Nothing needs them all: sleeps, alarms and timeouts go by the counter, and only the time slice counts ticks, where a late one now counts once.
 
+## 100. The host's owner takes a name in `/srv` and `#g` from others
+
+2026-12-31, S-109. A user who made `/srv/wsys` again and again kept the window system from starting. Now a create by the host's owner takes the place of another user's file, in one hold of the table.
+
+- It is no new right, as the host's owner may remove any name there. But `echo 0 >/srv/x` and `ramfs -s x` of the owner's now replace a name of `ann`'s without a word. A name of the owner's own still gives `file already exists`. With `OEXCL` (M23-T2) the owner's create fails too, as it asks for that.
+- Who has the old file open or mounted keeps it, with its server. A program that mounted a false server by hand isn't told.
+- It isn't done where something is mounted on the name, nor where the create of a union would go to another device: then the file is opened, as before.
+- Names that only the owner can make would have done it too, but each program would need such a name.
+
 ## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before
 
 2026-12-30, S-91. The server kept one block of the bitmap and read all else again for each message: 540 reads of the card to save 2.7 KB over a file, of ten different blocks. The cache
 stands between the file system and the disk (`diskfs::Cache`), so nothing in the file system changed. A write goes to the disk at once and is kept only when it has succeeded. The tests run the same
 changes with the cache and without, and the disk gets the same writes in the same order, up to one that fails and after it. So what a loss of power can leave is the same too.
 
-1 MB holds the largest programs nearly whole. 16 blocks would do for the saves, and 256 also keep a program that is started again. When 256 would leave less than 512 KB of the machine's memory the server takes half, and so on down to none.
+1 MB holds the largest programs nearly whole. 16 blocks would do for the saves, and 256 also keep a program that is started again. When 256 would leave less than 512 KB of the machine's memory the server takes half, and so on down to 16 or none. The kernel ends the processes that are kept after a fault when memory runs out, and to look for room can bring that about; they are meant to give way.
 
 Not chosen: writes that are put off, as Plan 9's servers do, which lose what was said to be saved; and to read ahead, which is looked at again with the board's figures.
+
+## 121. What decision 152 means for a wrong clock and for a lone file
+
+2026-12-31, S-90 and S-91. Two things that the choices in 152 left open.
+
+- The time of the last access. The Pi has no clock of its own and starts in 1970, so a file's times often lie in the future. A last change that is later than the clock doesn't count as a change since the last access, as it would then count at each read. A last access that is more than a day off, before or after the clock, is written anew. So a file with times in the future has one write at the first read, and no more for a day.
+- Unfinished files. `diskfs -r` removes one only if there is a file of the name that it was to get. Else it may be the only whole copy, and stays. The user `none` can't take the mark off, so their files don't have it.

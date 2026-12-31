@@ -115,6 +115,13 @@ fn check_names(user: &File) {
             let server = libr9::open_post("/srv/shared");
             expect(server.is_err_and(|err| err == "posted by another user"), "it is trusted");
         });
+        let make_segment = || File::create("#g/users", OREAD, libr9::DMDIR | 0o700).map(drop);
+        let is_replaced = post("/srv/users", 0o600).is_ok() && make_segment().is_ok();
+        expect(is_replaced, "a name is kept from the host's owner");
+        as_user(maker, &|| {
+            let names = [post("/srv/users", 0o600), make_segment(), open("/srv/users")];
+            expect(names.into_iter().all(|made| made.is_err()), "a name is taken from the owner");
+        });
         for path in ["/srv/users", "/srv/shared", "#g/users"] {
             expect(libr9::path_remove(path).is_ok(), "the host's owner can't remove a name");
         }

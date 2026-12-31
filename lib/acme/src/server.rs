@@ -373,6 +373,10 @@ impl Server {
                 self.walk(fid, newfid, names.as_slice(), session)?
             }
             T::Open { fid, mode } => self.open(fid, mode, session)?,
+            T::Wstat { fid, stat } if stat == Stat::unchanged() => {
+                self.fid(fid)?;
+                R::Wstat
+            }
             T::Create { .. } | T::Wstat { .. } => return Err(ERR_PERM.into()),
             T::Read { fid, offset, count } => {
                 let count = count.min(max_data(self.msize as u32)) as usize;

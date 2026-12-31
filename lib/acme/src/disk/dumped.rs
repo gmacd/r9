@@ -615,7 +615,7 @@ impl Files for Racing<'_> {
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason> {
         self.step().set_mode(path, mode)
     }
-    fn replace(&mut self, _: &str, _: &str) -> Result<(), Reason> {
+    fn replace(&mut self, _: &str, _: &str, _: u32) -> Result<(), Reason> {
         panic!("a rescue replaces nothing")
     }
     fn remove(&mut self, path: &str) -> Result<(), Reason> {

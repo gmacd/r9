@@ -14,8 +14,11 @@ fn all(text: &Text) -> Vec<u8> {
     text.slices(0..text.len()).concat()
 }
 
+/// Changes one by one, each a range and what takes its place.
+type Changes = Vec<(Range<usize>, Vec<u8>)>;
+
 /// Changes at random places of `text`, in order.
-fn random_batch(random: &mut Random, text: &[u8]) -> (Batch, Vec<(Range<usize>, Vec<u8>)>) {
+fn random_batch(random: &mut Random, text: &[u8]) -> (Batch, Changes) {
     let places = starts(text);
     let far = [2, 5, 60][random.below(3)];
     let (mut batch, mut list) = (Batch::default(), vec![]);

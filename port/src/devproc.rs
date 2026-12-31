@@ -438,9 +438,10 @@ fn descriptor_text(fd: usize, chan: &Chan) -> Text<DESCRIPTOR_MAX> {
     let Place { dev, instance, qid } = chan.place();
     let letter = dev::DEVICES[dev].letter as char;
     let (path, version, ty, offset) = (qid.path, qid.version, qid.ty, chan.offset());
+    let iounit = crate::devmnt::limit(chan).map_or(IOUNIT, |limit| limit.min(IOUNIT));
     Text::format(format_args!(
         "{fd:>3} {access:<2} {letter} {instance:>4} ({path:016x} {version} {ty:02x}) \
-         {IOUNIT:>5} {offset:>8} "
+         {iounit:>5} {offset:>8} "
     ))
 }
 

@@ -4,7 +4,7 @@ diskfs \- serve the file system on a disk
 .SH SYNOPSIS
 .B diskfs
 [
-.B -r
+.B -ar
 ] [
 .BI -s " name"
 ]
@@ -14,6 +14,10 @@ diskfs \- serve the file system on a disk
 |
 .B -F
 .I file
+.PP
+.B diskfs -g
+.IR user ,...
+.I new file
 .SH DESCRIPTION
 .I Diskfs
 serves the file system in the file, which is a partition such as
@@ -31,6 +35,10 @@ and ends, while a process goes on serving.
 Post it with this name, and not with the last two parts of the file's path, such as
 .BR sd0fs .
 .TP
+.B -a
+Refuse nothing for a lack of permission, and let the owner of a file be set, to put a file system in
+order.
+.TP
 .B -r
 Repair the file system first, and print what was wrong.
 Without it, one that needs that isn't served.
@@ -41,6 +49,80 @@ Make an empty file system of the size of the file, if it has none.
 .B -F
 Make one also if it has.
 All files are lost.
+.TP
+.BI -g " user\fR,...\fP new"
+Give all files of these users and groups to the user
+.IR new ,
+print how many they were, and serve nothing.
+Copy the disk before.
+A disk whose files are
+.BR none 's
+needs that, as nobody owns those.
+.PP
+Who may do what with a file is said by its owner, its group and its mode, as
+.IR chmod (1)
+shows them.
+The groups are in
+.B /adm/users
+of the same disk, with a line for each:
+.PP
+.EX
+number:name:leader:member,member
+.EE
+.PP
+Each user is in the group of their own name without a line.
+The leader may be left out: then each member is one.
+A line that begins with
+.B #
+says nothing.
+A space after a comma would be part of the name.
+A change of the file counts from the next mount on.
+.PP
+The list isn't used, which is said at the console, if it is no text, has more than 64 KB, is on
+a damaged part of the disk, or if somebody else than
+.B adm
+and the owner of the root could change or remove it now.
+So the root,
+.B /adm
+and the list must be writable by their owners only, not by a group either.
+.B /adm
+and the list must belong to one of the two, who must also be the last who changed the list, and
+nothing may be
+.BR none 's.
+Then nobody leads a group.
+Without a list each user leads the group of their own name, but nobody leads one where the root or
+.B /adm
+is open to others, who could have removed it.
+.PP
+That can't show what was done before.
+Others may have put any owner on a file while the disk was served with
+.BR -a ,
+and may have moved files while a directory was open to them.
+A
+.I touch
+or an edit by
+.B adm
+accepts all that is in the list.
+So read the list before that, or make it new from a text that you trust.
+.PP
+Who leads the group of the root, of
+.B /adm
+or of the list can open it to others, and so has every group.
+Keep no old lists in
+.BR /adm .
+Replace the list whole, by
+.I cp
+or
+.IR ed ,
+and mount once after that, as a list that is half written counts too.
+.I Mv
+from another directory brings the mode of the file along.
+If the disk can't be read there as
+.I diskfs
+starts, it serves nothing; later the groups stay as they were.
+Only with
+.B -a
+can anybody give a file to another user.
 .PP
 The blocks that were used last are kept in memory, up to 1 MB of them, or fewer when there is
 less room.
@@ -55,6 +137,17 @@ It also gives a file that is called
 its name back if nothing has that, as
 .IR cp (1)
 says.
+Then it removes what is left of a new file that did not get its name, if there is a file of that
+name.
+If there is none, it keeps the new file and takes the mark off.
+Such a file has both the mark for temporary ones, as
+.L "chmod +t"
+sets it, and a name of the form
+.IR name.~N.N .
+Don't give a file of your own both.
+.PP
+The time at which a file was read last is written only if the one that is there is older than the
+last change of the file, or a day off.
 A disk that is locked can be read.
 .SH EXAMPLES
 .EX
@@ -67,5 +160,7 @@ mount -c /srv/sd1fs /tmp/other
 .IR prep (8),
 .IR init (8)
 .SH BUGS
-Don't serve or make a file system in a common file that is served already: nothing stops that, and
+Don't serve or make a file system in a common file that is served already, and don't use
+.B -g
+on it: nothing stops that, and
 it destroys files.

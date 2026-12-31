@@ -123,6 +123,7 @@ ns: ok
 diskfs: format ok
 diskfs: serve ok
 diskfs: commands ok
+diskfs: users ok
 diskfs: repair ok
 rc: ok
 scripts: run ok

@@ -683,6 +683,7 @@ fn is_asleep() -> bool {
 }
 
 type Hook = Option<(usize, Box<dyn FnOnce()>)>;
+type LateHook = Option<(usize, usize, Box<dyn FnOnce()>)>;
 
 std::thread_local! {
     /// What to do when [`A`] sleeps, after it has slept so many times.
@@ -690,8 +691,7 @@ std::thread_local! {
 
     /// What to do once [`A`] has slept so many times and interrupts then came back on so
     /// often.
-    static AFTER_SWITCH: Cell<Option<(usize, usize, Box<dyn FnOnce()>)>> =
-        const { Cell::new(None) };
+    static AFTER_SWITCH: Cell<LateHook> = const { Cell::new(None) };
 
     /// The process that runs, which is [`A`] but for a while.
     static WHO: Cell<Pid> = const { Cell::new(A) };

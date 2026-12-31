@@ -414,6 +414,11 @@ impl Chan {
         })
     }
 
+    /// Whether this is a file, and no directory, that a mounted server has.
+    pub(crate) fn is_served(&self) -> bool {
+        self.dev() == crate::dev::MOUNT && !self.qid().is_dir()
+    }
+
     /// The lock the reads at the Chan's own offset take turns on.
     #[cfg(test)]
     pub(crate) fn turns(&self) -> &QLock<()> {
@@ -1174,7 +1179,7 @@ pub(crate) mod tests {
                         *sink.borrow_mut() = read(&shared);
                     })
                 }));
-                let payload = unwound.err().expect("the second reader is unwound");
+                let payload = unwound.expect_err("the second reader is unwound");
                 assert!(payload.is::<SwitchedOut>(), "the second reader panicked");
                 crate::arch::splx(crate::arch::IntrStatus::Enabled);
                 crate::mach::mach().current.store(a, Ordering::Relaxed);

@@ -72,13 +72,15 @@ fn set(client: &mut Disks, path: &[&str], stat: Stat<'_>) {
 /// Everybody attached to a disk whose root is `ann`'s, 755, with the group `dev`.
 fn new_client() -> Disks {
     let mut client = Client::new(Disk::formatted(BLOCKS).mount());
-    client.server.set_groups(Groups::new(GROUPS).unwrap());
     for (fid, uname) in (0..).zip(USERS).skip(1) {
         client.ok(T::Attach { fid, afid: NOFID, uname, aname: "" });
     }
     let stat = Stat { uid: "ann", gid: "dev", mode: DMDIR | 0o755, ..KEEP };
     client.ok(T::Wstat { fid: NONE, stat });
     client.server.set_checks(true);
+    client.ok(T::Attach { fid: SETUP, afid: NOFID, uname: "ann", aname: "" });
+    client.ok(T::Clunk { fid: SETUP });
+    client.server.set_groups(Groups::new(GROUPS).unwrap());
     client
 }
 
@@ -108,7 +110,7 @@ fn open(mode: u8) -> impl Fn(u32) -> T<'static> {
 }
 
 fn wstat(stat: Stat<'static>) -> impl Fn(u32) -> T<'static> {
-    move |fid| T::Wstat { fid, stat: stat.clone() }
+    move |fid| T::Wstat { fid, stat }
 }
 
 fn denied<U>() -> Result<U, String> {
@@ -492,7 +494,7 @@ fn a_wstat_needs_the_right_to_each_change() {
             set(&mut client, &["f"], Stat { length: 4, ..KEEP });
             let before = look(&mut client, &["f"]);
             client.walk(user, TRY, &["f"]);
-            let result = ask(&mut client, T::Wstat { fid: TRY, stat: stat.clone() });
+            let result = ask(&mut client, T::Wstat { fid: TRY, stat });
             assert_eq!(result.is_ok(), granted.contains(&user), "{stat:?} {user}: {result:?}");
             if result.is_err() || granted.len() == USERS.len() {
                 assert_eq!(look(&mut client, &["f"]), before, "{stat:?} {user}");
@@ -541,7 +543,7 @@ fn a_leader_gives_a_file_only_from_and_to_a_group_they_lead() {
     let to_dev = Stat { gid: "dev", ..KEEP };
     for user in [CAT, BOB, DAN] {
         put(&mut client, &["f"], "ann", "all", 0o660);
-        assert_eq!(try_at(&mut client, user, &["f"], wstat(to_dev.clone())), denied());
+        assert_eq!(try_at(&mut client, user, &["f"], wstat(to_dev)), denied());
         let mode = wstat(Stat { mode: 0o600, ..KEEP });
         let want = if user == CAT { denied() } else { Ok(()) };
         assert_eq!(try_at(&mut client, user, &["f"], mode), want);
@@ -716,4 +718,34 @@ fn who_changed_a_file_last_goes_with_its_time() {
     assert_eq!(muid(&mut client, &["d"]), "ann");
     assert_eq!(try_at(&mut client, BOB, &["d", "o"], |fid| T::Remove { fid }), Ok(()));
     assert_eq!(muid(&mut client, &["d"]), "bob");
+}
+
+/// Who mounts after `/adm/users` has changed goes by what it says then.
+#[test]
+fn the_groups_change_with_their_file() {
+    let mut client = new_client();
+    put(&mut client, &["f"], "ann", "new", 0o060);
+    put(&mut client, &["adm"], "adm", "adm", DMDIR | 0o755);
+    put(&mut client, &["adm", "users"], "adm", "adm", 0o644);
+    assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), denied());
+    unchecked(&mut client, |client| {
+        client.walk(NONE, SETUP, &["adm", "users"]);
+        client.ok(T::Open { fid: SETUP, mode: OWRITE });
+        client.write(SETUP, 0, b"7:new::cat\n");
+        client.ok(T::Clunk { fid: SETUP });
+    });
+    set(&mut client, &["adm", "users"], Stat { muid: "adm", ..KEEP });
+    assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), denied());
+    client.ok(T::Attach { fid: 40, afid: NOFID, uname: "bob", aname: "" });
+    assert_eq!(try_at(&mut client, CAT, &["f"], open(OREAD)), Ok(()));
+}
+
+/// Anybody who gets to a file may ask that it be brought to the disk.
+#[test]
+fn a_wstat_that_changes_nothing_needs_no_permission() {
+    let mut client = new_client();
+    put(&mut client, &["f"], "ann", "dev", 0);
+    for user in NONE..=ZED {
+        assert_eq!(try_at(&mut client, user, &["f"], wstat(KEEP)), Ok(()), "{user}");
+    }
 }

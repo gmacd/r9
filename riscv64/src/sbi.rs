@@ -51,6 +51,7 @@ pub fn _consgetb() -> u8 {
     sbi_call_legacy(SBI_CONSOLE_GETCHAR, 0, 0, 0).try_into().unwrap()
 }
 
+#[cfg(not(test))]
 pub fn shutdown() -> ! {
     sbi_rt::system_reset(sbi_rt::Shutdown, sbi_rt::NoReason);
     loop {

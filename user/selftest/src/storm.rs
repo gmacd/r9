@@ -10,7 +10,7 @@
 use core::arch::naked_asm;
 
 use super::broken::LIMIT;
-use super::harness::{expect, write_file};
+use super::harness::{expect, read_file, write_file};
 use super::notes::wait_status;
 use super::threads::{RFORK, SMALL, call, end, end_all_now, start};
 use super::*;
@@ -278,6 +278,7 @@ pub fn check(rounds: Option<&str>) {
     let at = segments::attach(STORM, libr9::ORDWR);
     let at = at.unwrap_or_else(|| libr9::exits("selftest: no segment"));
     BOARD.store(at as u64, Ordering::Relaxed);
+    let kept_before = read_file(LIMIT);
     write_file(LIMIT, b"1");
 
     let mut seed = 1u64;
@@ -325,6 +326,7 @@ pub fn check(rounds: Option<&str>) {
         joins += board.joins.load(Ordering::Relaxed);
     }
     write_file(LIMIT, b"0");
+    write_file(LIMIT, &kept_before);
     expect(libr9::segdetach(at), "a detach failed");
     segments::shut(segment);
     disks.into_iter().flatten().for_each(segments::shut);

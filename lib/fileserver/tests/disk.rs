@@ -59,6 +59,12 @@ fn a_file_belongs_to_the_user_of_the_attach_and_the_group_of_its_directory() {
     }
     client.refused(attach(12, "one more"), ERR_MANYUSERS);
     client.ok(attach(12, "rob"));
+    client.ok(T::Clunk { fid: 20 });
+    client.ok(attach(20, "one more"));
+    client.refused(attach(13, "and one more"), ERR_MANYUSERS);
+    client.walk(20, 4, &[]);
+    client.ok(T::Create { fid: 4, name: "g", perm: 0o666, mode: OWRITE });
+    assert_eq!(owners(&mut client, 4)[0], "one more", "who came in place of another");
     client.start(8192);
     client.ok(attach(12, "one more"));
 }

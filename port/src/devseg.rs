@@ -22,11 +22,11 @@ use alloc::sync::Arc;
 
 use crate::chan::{Chan, Node, QTDIR, Qid};
 use crate::dev::{
-    self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name, Owner, Text,
+    self, Dev, ERR_BADARG, ERR_BADSPEC, ERR_NOENT, ERR_UNSUPPORTED, Name, Owner, Text,
 };
 use crate::lock::IrqLock;
 use crate::shared::Shared;
-use crate::syscall::{ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
+use crate::syscall::{OEXCL, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The most segments with a name.
 pub const NSEG: usize = 64;
@@ -83,6 +83,16 @@ struct Named {
     /// Who may do what with its files, as whoever made it said.
     perm: u32,
     memory: Option<Arc<Shared>>,
+}
+
+impl dev::Made for Named {
+    fn name(&self) -> &Name {
+        &self.name
+    }
+
+    fn owner(&self) -> Owner {
+        self.owner
+    }
 }
 
 /// The segments that have a name.  What is removed drops after the hold, since
@@ -203,8 +213,13 @@ impl Dev for Segments {
         Ok(chan)
     }
 
+    fn is_made(&self, qid: Qid) -> bool {
+        qid.is_dir() && qid != root_qid()
+    }
+
     /// Make a segment, a directory in the root.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
+        let (mode, is_exclusive) = (mode & !OEXCL, mode & OEXCL != 0);
         if dir.qid() != root_qid() || mode & !ORCLOSE != OREAD || perm & ninep::DMDIR == 0 {
             return Err(ERR_BADARG);
         }
@@ -218,14 +233,9 @@ impl Dev for Segments {
         };
         let chan = dir.child(Node::from(qid_of(number, File::Dir)), name)?;
         let places = crate::proc::places(NSEG, KEPT);
-        SEGMENTS.with(|segments| {
-            if segments.iter().flatten().any(|other| other.name.as_str() == named.name.as_str()) {
-                return Err(ERR_EXISTS);
-            }
-            let slot = segments[..places].iter_mut().find(|slot| slot.is_none());
-            *slot.ok_or(ERR_FULL)? = Some(named);
-            Ok(())
-        })?;
+        let replaced = SEGMENTS
+            .with(|segments| dev::put_made(segments, places, named, ERR_FULL, is_exclusive))?;
+        drop(replaced);
         Ok(chan)
     }
 
@@ -310,7 +320,7 @@ mod tests {
     use super::*;
     use crate::arch::{test_aspace_number, test_loaded_aspace};
     use crate::dev::ERR_PERM;
-    use crate::dev::{ERR_BADADDR, ERR_BADUSE, ERR_NOMEM};
+    use crate::dev::{ERR_BADADDR, ERR_BADUSE, ERR_EXISTS, ERR_NOMEM};
     use crate::proc::{
         ERR_ATTACHED, MAX_ATTACHED, attach, current_aspace, detach, lock_for_test, reset_for_test,
         rfork, run_for_test, set_segments_for_test, with_layout,
@@ -385,7 +395,7 @@ mod tests {
         make("one", OREAD).expect("it is made");
         assert_eq!(make("one", OREAD).err(), Some(ERR_EXISTS));
         assert_eq!(open("one/data", ORDWR).err(), Some(ERR_NOSIZE));
-        assert_eq!(dev::read(&*open("one/ctl", OREAD).unwrap(), 0, &mut [0; 9]), Err(ERR_NOSIZE));
+        assert_eq!(dev::read(&open("one/ctl", OREAD).unwrap(), 0, &mut [0; 9]), Err(ERR_NOSIZE));
         for message in
             ["", "size", "size 0", "size -1", "size 1 2", "va 1", "size 99999999999999999999"]
         {
@@ -398,10 +408,10 @@ mod tests {
         assert_eq!(control("one", "size 1"), Err(ERR_SIZED));
         assert_eq!(shared_pages(), 2);
         let mut line = [0; 32];
-        assert_eq!(dev::read(&*open("one/ctl", OREAD).unwrap(), 0, &mut line), Ok(10));
+        assert_eq!(dev::read(&open("one/ctl", OREAD).unwrap(), 0, &mut line), Ok(10));
         assert_eq!(&line[..10], b"size 8192\n");
         let mut record = [0; 256];
-        let n = dev::stat(&*walk("one/data").unwrap(), &mut record).expect("a record");
+        let n = dev::stat(&walk("one/data").unwrap(), &mut record).expect("a record");
         assert_eq!(ninep::Stat::decode(&record[..n]).expect("it decodes").length, 8192);
         assert_eq!(open("one/data", OWRITE).err(), Some(ERR_BADARG));
         assert_eq!(open("one/data", OEXEC).err(), Some(ERR_PERM));

@@ -44,37 +44,22 @@ A cache of blocks between the file system and the card, the least recently used 
 
 This alone should reach both aims. A block is changed in the cache only once its write has succeeded; after one that failed it is dropped, and read from the card again.
 
-**When there is little memory**, the server takes half as much, then half of that, down to none, and always leaves 512 KB. The spare is needed: a server that took the last pages died when it wrote to one that it shared with its parent. On virt with 256 MB and all but a chosen number of pages taken, the disk was served at each of the 20 sizes tried from 572 free pages up, and not at 570. Before the cache it was served from 572 up too.
+**When there is little memory**, the server takes the largest of 256, 128, 64, 32 and 16 blocks that leaves 512 KB, and none if even 16 don't. The spare is needed: a server that took the last pages died when it wrote to one that it shared with its parent. It is looked for and not kept, so another program can take it in between. On virt with 256 MB the disk is served from about 575 free pages up; at 570 to 574 it varies from start to start, as before the cache.
+
+To see whether there is room the server takes the memory and gives it back, since the kernel doesn't tell how much is free. If there isn't, nobody has any for a moment, and another program that needs some just then is refused it or ends. It looks from the least up, so that this happens at most once before the check and once after. It makes this rarer and doesn't end it: only the kernel could say what is free (S-121).
 
 **A program that writes to the partition past `diskfs`** would leave the cache wrong. For a disk it can't: `devsd` refuses to open a partition for writing while another program has it, or one that overlaps it, open for that. So `prep` can't change a partition in use, and `diskfs -f` and `cp` to it fail with "file in use". The cache makes nothing worse there. `cargo xtask mkfs` runs on the host, with the machine off. Two cases are left:
 
 - A file that isn't a partition, given to `diskfs` to serve, has no such guard. To write to it meanwhile was wrong before too, as a block of the bitmap is kept and a change could be half made. It is now wrong for reads as well. The manual says so.
 - A card that is changed for another while it is served. The new card has not been set up and should answer no request, so reads of what isn't in the cache and all writes should fail, as before. Files that are in the cache can still be read. This follows from the driver, which never sets a card up again; it has not been tried on the board.
 
-## Step 2: a rename that takes the place of a file (S-92, S-90)
+## Step 2: a rename that takes the place of a file: not made
 
-9P has none, and no server of Plan 9 has one: a rename to a name that exists is an error. It must stay one, as programs rely on it. So it needs a way to ask for it:
-
-| | How it is asked for | For | Against |
-|---|---|---|---|
-| **A, proposed** | a wstat with the name `/speed` | no file can have such a name, so every other server refuses it and changes nothing; the program then does as today | our own addition to 9P |
-| B | every rename replaces | nothing new in the protocol | against the manual; a program that counts on the error loses a file |
-| C | a file `ctl` in the server | plain | two files to name in a text, and a file in each tree that isn't the user's |
-
-`diskfs` and `ramfs` both get it, and `path_replace` asks for it first.
-
-**On the disk**, each a write of its own, in this order: the slot of the new file's other name is cleared; the slot of the old file gets the new one's inode; the old file is freed as in a remove; the directory's inode. A slot is in one sector, so the name leads to the old file or the new one at every moment, and is never missing.
-
-- A cut after the first write leaves a new file without a name, and after the second an old one. `-r` knows and removes such files already, so no new kind of damage comes.
-- `name.~old` is no longer made on `diskfs`. `-r` goes on putting back those that are there from before, and other servers still need it.
-- Two programs that replace one file no longer get in each other's way: the last one stays.
-- About 12 writes in place of 18, and far fewer messages.
-
-**What is left of S-90** is `name.~PID.N` after a cut while the new file is written. Proposed: the new file is made with 9P's mark for temporary files, `DMTMP`, which `diskfs` keeps already. The replacement takes the mark away, for one more write, between the first and the second one above. `-r` then removes files that have the mark and a name of the form `~PID.N`, both, so no file that a user made goes. The other way is to leave S-90 as it is.
+Graham's choice, 2026-12-31 (decision 150): nothing is added to 9P, so S-92 stays as it is. S-90 is mended without it, by the mark for temporary files.
 
 ## Step 3: the time of the last access
 
-Proposed: `diskfs` writes it only if the one that is there is older than the last change or than a day. That saves a write for most program starts and two for each save. The other ways are never to write it, or to leave it.
+Graham's choice, 2026-12-31 (decision 152): `diskfs` writes it only if the one that is there is older than the last change, or than a day. A change that is later than the clock doesn't count. The Pi has no clock of its own, so it starts in 1970 and each file of the image was changed later; the time was written at each read then. A program started again now writes nothing but the shell's history, and a save over an old file takes 18 writes and not 20.
 
 ## Not proposed now
 
@@ -121,7 +106,7 @@ At 25 MHz the bus itself ends at 12.3 MB/s. So 16 KB gets most of what larger re
 
 ## How it is checked
 
-- The host tests of `lib/diskfs` cut the power between any two writes and in one. They run without the cache. In its place a test makes the same changes with it and without, up to a write that fails, and repairs what that leaves; the disk gets the same writes in the same order, so the cuts are the same. Step 2 adds the replacement: old or new, whole, under its name, after each cut.
+- The host tests of `lib/diskfs` cut the power between any two writes and in one. They run without the cache. In its place a test makes the same changes with it and without, up to a write that fails; the disk gets the same writes in the same order, so the cuts are the same. It also repairs what that leaves, but few of its rounds leave more than one thing to repair. Step 2 adds the replacement: old or new, whole, under its name, after each cut.
 - `spike/power-check.sh`, with more cuts than usual. It gets a program that looks for the file all the time, and never may miss it.
 - The counts above again, with the same script, which goes into the tree as `spike/reads-check.sh`. It counts and measures no time, so a busy host doesn't matter.
 - On the board `cardspeed` and `powertest`, when a card is in.

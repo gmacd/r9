@@ -27,7 +27,7 @@ use crate::dev::{
     self, Dev, ERR_BADARG, ERR_EXISTS, ERR_NOENT, ERR_NOMEM, ERR_UNSUPPORTED, Name, Owner,
 };
 use crate::qlock::QLock;
-use crate::syscall::{ENV_VALUE_MAX, OEXEC, ORCLOSE, ORDWR, OTRUNC};
+use crate::syscall::{ENV_VALUE_MAX, OEXCL, OEXEC, ORCLOSE, ORDWR, OTRUNC};
 
 /// The most variables a group holds.
 pub const NENV: usize = 64;
@@ -241,7 +241,7 @@ impl Dev for Env {
     /// directory is refused.  The Chan comes first, since the variable, once
     /// made, is there for others to use and is not taken back.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
-        check_mode(mode)?;
+        check_mode(mode & !OEXCL)?;
         if perm & ninep::DMDIR != 0 {
             return Err(ERR_BADARG);
         }
@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn a_truncating_open_empties_the_value() {
         let _guard = setup();
-        dev::write(&*make("v", OWRITE).expect("it is made"), 0, b"old").expect("it writes");
+        dev::write(&make("v", OWRITE).expect("it is made"), 0, b"old").expect("it writes");
         assert_eq!(open("v", OEXEC | OTRUNC).err(), Some(ERR_PERM));
         assert_eq!(open("v", 128 | OTRUNC).err(), Some(ERR_BADARG));
         open("v", OWRITE).expect("it opens");
@@ -628,7 +628,7 @@ mod tests {
                         sink.set(Some(shared.make(new_path(), b"v")))
                     })
                 }));
-                let payload = unwound.err().expect("the second is unwound");
+                let payload = unwound.expect_err("the second is unwound");
                 assert!(payload.is::<SwitchedOut>(), "the second panicked");
                 crate::arch::splx(crate::arch::IntrStatus::Enabled);
                 run(a);

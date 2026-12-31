@@ -16,6 +16,8 @@
 //! bytes that aren't the kernel's, and end it with them.  Only a Chan that could be mounted
 //! is posted there, or one that others share, as a console, would be lost to them.
 //!
+//! A create by the host's owner takes the place of a file of the same name that another user made.
+//!
 //! A Chan is posted once.  Else a second name for it could be taken away and made again for
 //! another server, while the name space of those who mounted the first says that name.
 //!
@@ -38,7 +40,7 @@ use crate::dev::{
     self, Dev, ERR_BADARG, ERR_BADFD, ERR_EXISTS, ERR_NOENT, ERR_UNSUPPORTED, Name, Owner,
 };
 use crate::lock::IrqLock;
-use crate::syscall::{ORCLOSE, OTRUNC, OWRITE};
+use crate::syscall::{OEXCL, ORCLOSE, OTRUNC, OWRITE};
 
 /// The most files the device holds.
 pub const NSRV: usize = 32;
@@ -86,6 +88,16 @@ impl Post {
     /// The file's qid.
     fn qid(&self) -> Qid {
         Qid { path: self.path, version: 0, ty: 0 }
+    }
+}
+
+impl dev::Made for Post {
+    fn name(&self) -> &Name {
+        &self.name
+    }
+
+    fn owner(&self) -> Owner {
+        self.owner
     }
 }
 
@@ -184,10 +196,15 @@ impl Dev for Srv {
         Ok(held)
     }
 
+    fn is_made(&self, qid: Qid) -> bool {
+        qid != root_qid()
+    }
+
     /// Make a file that holds nothing, open to write.  [`DMMOUNT`](ninep::DMMOUNT) in the permissions
     /// has it be for mounts only, and a directory is refused.  The Chan comes first,
     /// since the file, once made, is there for others to use.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
+        let (mode, is_exclusive) = (mode & !OEXCL, mode & OEXCL != 0);
         if mode & !(OTRUNC | ORCLOSE) != OWRITE || perm & ninep::DMDIR != 0 {
             return Err(ERR_BADARG);
         }
@@ -203,14 +220,9 @@ impl Dev for Srv {
         };
         let chan = dir.child(Node::from(post.qid()), name)?;
         let places = crate::proc::places(NSRV, KEPT);
-        POSTS.with(|posts| {
-            if posts.iter().flatten().any(|other| other.name.as_str() == post.name.as_str()) {
-                return Err(ERR_EXISTS);
-            }
-            let slot = posts[..places].iter_mut().find(|slot| slot.is_none());
-            *slot.ok_or(ERR_FULL)? = Some(post);
-            Ok(())
-        })?;
+        let replaced =
+            POSTS.with(|posts| dev::put_made(posts, places, post, ERR_FULL, is_exclusive))?;
+        drop(replaced);
         Ok(chan)
     }
 
@@ -375,6 +387,24 @@ mod tests {
         assert_eq!((closes(), masked_closes()), (before + 1, masked));
     }
 
+    /// What the host's owner replaces is closed after the hold, once.
+    #[test]
+    fn a_replaced_post_closes_after_the_hold() {
+        let (_guard, group) = setup();
+        alloc_file(&group, OREAD);
+        dev::write(&make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
+        group.close(0).expect("it closes");
+        let user = crate::proc::User::new(b"ann").expect("a name");
+        POSTS.with(|posts| {
+            let post = posts.iter_mut().flatten().next().expect("it is there");
+            post.owner = Owner::Maker(crate::proc::Maker::for_test(user));
+        });
+        let (before, masked) = (closes(), masked_closes());
+        make("x", OWRITE).expect("it takes the place");
+        assert_eq!((closes(), masked_closes()), (before + 1, masked));
+        assert_eq!(listing(), ["x"]);
+    }
+
     /// A remove that has the last reference closes the Chan, and with interrupts
     /// on, though it takes it out of the table with them masked.
     #[test]
@@ -382,7 +412,7 @@ mod tests {
         let (_guard, group) = setup();
         let (before, masked) = (closes(), masked_closes());
         alloc_file(&group, OREAD);
-        dev::write(&*make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
+        dev::write(&make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
         group.close(0).expect("it closes");
         assert_eq!(closes(), before);
         remove("x").expect("it goes");
@@ -657,7 +687,7 @@ mod tests {
         for (after, mode) in (0..).flat_map(|after| [(after, OREAD), (after, OWRITE)]) {
             let (before, masked) = (closes(), masked_closes());
             alloc_file(&group, OREAD);
-            dev::write(&*make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
+            dev::write(&make("x", OWRITE).expect("it is made"), 0, b"0").expect("it posts");
             group.close(0).expect("it closes");
             let gone = walk("x").expect("it is there");
             let other = move || dev::remove(gone).expect("it goes");

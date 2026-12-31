@@ -98,7 +98,7 @@ use crate::dev::{
 use crate::lock::IrqLock;
 use crate::qlock::QLock;
 use crate::sleep::{Rendez, Wait};
-use crate::syscall::{IOUNIT, ORCLOSE, OTRUNC, bounce_buffer};
+use crate::syscall::{IOUNIT, OEXCL, ORCLOSE, OTRUNC, bounce_buffer};
 
 /// The error string for a request on a connection that has closed or failed.
 pub const ERR_HUNGUP: &str = "mount connection closed";
@@ -155,9 +155,6 @@ pub const MSIZE: u32 = IOUNIT as u32;
 
 /// The smallest limit on messages the kernel accepts from a server.
 pub const MSIZE_MIN: u32 = 256;
-
-/// The user every mount attaches as, until there are users.
-pub const UNAME: &str = "none";
 
 /// The bytes of a message ahead of its body: size, type and tag.
 const HEADER: usize = 7;
@@ -951,7 +948,8 @@ const ROOT_NAME: &[u8] = b"#M";
 /// other end of `conn` serves, with an instance of its own.  Mounts of one
 /// connection share its session.  From the first on, or from a post that is only for mounts, the
 /// connection is the kernel's: no process reads or writes it.  An `aname` that doesn't fit into the Chan's name is
-/// refused before the server is asked.
+/// refused before the server is asked.  The server is told the user of the running process, for whom
+/// all that is done by way of this mount counts, whichever process does it.
 pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     let len = ROOT_NAME.len() + aname.len();
     let mut name = [0; NAME_LEN];
@@ -959,7 +957,8 @@ pub fn attach(conn: &Arc<Chan>, aname: &str) -> crate::Result<Arc<Chan>> {
     start.copy_from_slice(ROOT_NAME);
     end.copy_from_slice(aname.as_bytes());
     let root = Session::on(conn)?.new_file()?;
-    let request = T::Attach { fid: root.file.fid, afid: NOFID, uname: UNAME, aname };
+    let user = crate::proc::user();
+    let request = T::Attach { fid: root.file.fid, afid: NOFID, uname: user.as_str(), aname };
     let qid = root.make(&request, |reply| match reply {
         R::Attach { qid } => Some(qid),
         _ => None,
@@ -973,6 +972,12 @@ pub fn origin(chan: &Chan) -> Option<(Arc<Chan>, &[u8])> {
     let aname = chan.name().strip_prefix(ROOT_NAME)?;
     let mounted = Mounted::of(chan).ok()?;
     Some((Arc::clone(&mounted.session.conn), aname))
+}
+
+/// The most bytes that one read or write of the mounted file `chan` moves, or `None` for a file
+/// of another device.
+pub fn limit(chan: &Chan) -> Option<usize> {
+    Mounted::of(chan).ok().map(|mounted| mounted.limit())
 }
 
 impl Mounted {
@@ -1161,28 +1166,35 @@ impl Dev for Mount {
         Ok(0)
     }
 
-    /// The Chan is the same one: the qid of the reply is not looked at.
+    /// The Chan is the same one, unless the server gives another qid for the file it opened than the
+    /// walk did, as one that makes something at each open does, and one that raises the version of a
+    /// file it empties.  The new Chan has that qid and the fid.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         let mounted = Mounted::of(&chan)?;
         let mode = open_mode(mode, chan.qid().is_dir())?;
         let request = T::Open { fid: mounted.file.fid, mode };
-        let iounit = mounted.session.request(&request, 0, |reply| match reply {
-            R::Open { iounit, .. } => Some(iounit),
+        let is_dir = chan.qid().is_dir();
+        let (qid, iounit) = mounted.session.request(&request, 0, |reply| match reply {
+            R::Open { qid, iounit } if qid.is_dir() == is_dir => Some((qid, iounit)),
             _ => None,
         })?;
         mounted.file.iounit.store(iounit, Ordering::Relaxed);
-        Ok(chan)
+        if is_dir || qid == chan.qid() || !chan.set_gone() {
+            return Ok(chan);
+        }
+        chan.sibling(Node { qid, private: Private::Mount(mounted) }, chan.name())
     }
 
     /// The fid of the new file is a second one of the directory's, which the
     /// server makes the new file's.
     fn create(&self, dir: &Chan, name: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
         let text = core::str::from_utf8(name).map_err(|_| ERR_BADPATH)?;
-        let mode = open_mode(mode, perm & ninep::DMDIR != 0)?;
+        let is_dir = perm & ninep::DMDIR != 0;
+        let mode = open_mode(mode & !OEXCL, is_dir)?;
         let (new, _) = Mounted::of(dir)?.walk(&[])?;
         let request = T::Create { fid: new.file.fid, name: text, perm, mode };
         let created = new.session.request(&request, 0, |reply| match reply {
-            R::Create { qid, iounit } => Some((qid, iounit)),
+            R::Create { qid, iounit } if qid.is_dir() == is_dir => Some((qid, iounit)),
             _ => None,
         });
         let (qid, iounit) = created.inspect_err(|_| new.clunk())?;

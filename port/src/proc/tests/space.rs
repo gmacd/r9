@@ -215,7 +215,8 @@ fn a_change_keeps_others_out() {
         assert_eq!(pop_ready(), newest);
         end_for_test(newest.expect("a child"));
     };
-    let cases: [(&str, &dyn Fn(), &dyn Fn()); 5] = [
+    type Case<'a> = (&'a str, &'a dyn Fn(), &'a dyn Fn());
+    let cases: [Case; 5] = [
         ("attach", &attach, &detach),
         ("detach", &detach, &attach),
         ("grow", &brk(BSS + 3 * PAGE), &brk(BSS)),

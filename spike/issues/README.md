@@ -86,7 +86,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-84 | A server's owner names and errors reach the terminal unchecked | done |
 | S-85 | Four bytes from any program end a file server | done |
 | S-86 | A `mount` that is killed at the wrong moment ends the server | open |
-| S-90 | What a cut replacement of a file leaves beside it | open |
+| S-90 | What a cut replacement of a file leaves beside it | closed |
 | S-91 | Saving over a file takes three times as long as a new one | a cache is made, the board's figures are to come |
 | S-92 | While a file is replaced, there is a moment without it | open |
 | S-93 | On a busy host a script of a few commands takes half a minute, or r9 stands still | done, but for the board |
@@ -103,4 +103,9 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-105 | A disk that fails to read can leave a wstat half done | open |
 | S-106 | An open `/proc/n/mem` doesn't keep the memory of its moment | done |
 | S-107 | A `mount` of a server that doesn't answer needs two `^C`, and stays asleep | open |
+| S-108 | A file that is replaced loses its group | open |
+| S-109 | Another user who makes names in a loop still keeps windows away | done, but for two small points |
 | S-120 | A write to the SD controller's clock register could be lost while the card's clock is slow | open, never seen |
+| S-121 | A program can't ask how much memory is free | open |
+| S-122 | `acme` said nothing of a save whose name may not be on the disk | closed |
+| S-123 | A test of the TFTP server failed when its thread was late | closed |
