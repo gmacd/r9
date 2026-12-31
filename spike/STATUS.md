@@ -15,12 +15,12 @@ Updated: 2026-12-30
 | M15, the SD card image | all code is merged. Writing (T3), loss of power (T4) and speed (T5) were tried on the board on 2026-12-30; the speed is below what is wanted (S-91) |
 | M16, Bluetooth | an outline. It needs the board from its first step |
 | M17, debugging | done; what it came to is at the end of `milestones/M17.md` |
-| M18, shared memory | in work. Merged: T1 to T4; T4 isn't done before the board has shown its flushes. T5 is in `spike/integrate12`, `db` with threads is reviewed for the round after |
+| M18, shared memory | in work. Merged: T1 to T5. T4 isn't done before the board has shown its flushes. `db` with threads is reviewed, for `spike/integrate13` |
 | M19, everyday tools | in work. Merged: T1 to T4, T6 and T7, so `awk`, `man` and the shell's history, and long argument lists (S-101) and a faster heap for programs (S-81). `tar`, `dircp` and `time` with user and system times too. `bc`, `fmt`, `file` and `ns` are reviewed and come next |
 | M20, users | in work. Merged: T1 to T7; nothing is refused yet in practice. T8 and T9 are for `spike/integrate14`. Graham reads `reference/what-users-may-not.md` before the round that turns the checks on (T9, T10) |
-| M21, the plumber | begins now with T1 to T3 (`reference/plumber.md`) |
+| M21, the plumber | in work: T1 to T4 on `spike/m21-t1`, in review |
 | M22, networking | a review and Graham's decisions; after M17 to M21 |
-| M23, all of 9P | in work. The table is `reference/9p.md`; T2, the gaps that need no decision, is in `spike/integrate12` |
+| M23, all of 9P | in work. The table is `reference/9p.md`; merged: T2, the gaps that need no decision |
 | M24, drivers as programs | planned on 2026-12-31 (`milestones/M24.md`), low priority, after M20 |
 | M25, the page allocator | measured and compared in QEMU (`spike/m25-t2`); the board's figures come before Graham's choice |
 
