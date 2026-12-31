@@ -764,10 +764,10 @@ impl<D: Device> Fs<D> {
     /// other is refused, and then nothing changes.  A file that has been removed has no
     /// name to change.  A new length or mtime makes the user of `by` the muid, unless `wanted` has one.
     ///
-    /// The name and the mode are in two blocks.  When [`DMTMP`] changes with the name, and the length
-    /// doesn't, the name is written first, unless it is one that [`settle`](Fs::settle) looks for:
-    /// so a file that was only half renamed is never one to be removed.  When the second write
-    /// fails, this is an error although the file has the new name.
+    /// The name and the mode are in two blocks.  When [`DMTMP`] changes with the name, the name is
+    /// written first, unless it is one that [`unfinished`] knows: so a file that was only half
+    /// renamed is never one that [`settle`](Fs::settle) removes.  When the second write fails, this
+    /// is an error although the file has the new name.
     pub fn wstat(&mut self, id: Id, wanted: &Stat<'_>, by: By<'_>) -> Result<(), &'static str> {
         self.check_writable()?;
         const KEEP: Stat<'static> = Stat::unchanged();
@@ -818,7 +818,7 @@ impl<D: Device> Fs<D> {
         inode.version = inode.version.wrapping_add(1);
         let len = if wanted.length == KEEP.length { inode.length } else { wanted.length };
         let is_mark_changed = is_marked != (inode.mode & DMTMP != 0);
-        let is_name_first = is_mark_changed && len == inode.length && !is_unfinished(wanted.name);
+        let is_name_first = is_mark_changed && unfinished(wanted.name).is_none();
         if is_name_first && let Some((slot, above)) = &mut renamed {
             self.store_slot(above, *slot, &Entry::new(ino, wanted.name)?.encode())?;
         }
@@ -837,7 +837,8 @@ impl<D: Device> Fs<D> {
     /// done.  Each file that is called something with [`ASIDE`] at the end gets its name back, if
     /// nothing else has that: the old one had been put aside, and the new one was not in its place.
     /// Where there is a file of the name, the one put aside stays.  A new file that did not get its
-    /// name is removed: that is one with [`DMTMP`] and a name as [`is_unfinished`] says.
+    /// name is removed after that: one with [`DMTMP`] and a name as [`unfinished`] says, if there
+    /// is a file of the name that it was to get.  Else it may be the only whole copy, and stays.
     ///
     /// `aside` is what [`check`] or [`repair`] found.  Only those directories are read, or, when
     /// they are too many, all inodes.
@@ -882,14 +883,6 @@ impl<D: Device> Fs<D> {
         let dir = self.read_used(ino)?;
         for at in 0..blocks_in(dir.length) * SLOTS {
             let Some(entry) = self.read_entry(&dir, at)? else { continue };
-            if is_unfinished(entry.name()) {
-                let file = self.read_used(entry.ino)?;
-                if !file.is_dir() && file.mode & DMTMP != 0 {
-                    self.remove(file.id(entry.ino), by)?;
-                    report(Settled::Removed(entry.name()));
-                }
-                continue;
-            }
             let name = entry.name().strip_suffix(ASIDE).filter(|name| check_name(name).is_ok());
             let Some(name) = name else { continue };
             let file = self.read_used(entry.ino)?;
@@ -899,6 +892,16 @@ impl<D: Device> Fs<D> {
             let wanted = Stat { name, muid: file.muid.as_str(), ..Stat::unchanged() };
             self.wstat(file.id(entry.ino), &wanted, by)?;
             report(Settled::Back(name));
+        }
+        for at in 0..blocks_in(dir.length) * SLOTS {
+            let Some(entry) = self.read_entry(&dir, at)? else { continue };
+            let Some(whose) = unfinished(entry.name()) else { continue };
+            let file = self.read_used(entry.ino)?;
+            let is_marked = !file.is_dir() && file.mode & DMTMP != 0;
+            if is_marked && self.find(&dir, Want::Name(whose))?.entry.is_some() {
+                self.remove(file.id(entry.ino), by)?;
+                report(Settled::Removed(entry.name()));
+            }
         }
         Ok(())
     }

@@ -96,12 +96,17 @@ It also gives a file that is called
 .I name.~old
 its name back if nothing has that, as
 .IR cp (1)
-says, and removes what is left of a new file that did not get its name: a file with both the
-mark for temporary ones, as
+says.
+Then it removes what is left of a new file that did not get its name, if there is a file of that
+name.
+Such a file has both the mark for temporary ones, as
 .L "chmod +t"
 sets it, and a name of the form
 .IR name.~N.N .
 Don't give a file of your own both.
+.PP
+The time at which a file was read last is written only if the one that is there is older than the
+last change of the file, or a day off.
 A disk that is locked can be read.
 .SH EXAMPLES
 .EX

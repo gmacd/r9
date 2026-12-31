@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use ninep::{Qid, Stat};
+use ninep::{QTTMP, Qid, Stat};
 
 use crate::{Error, grow};
 
@@ -39,7 +39,7 @@ impl OwnedStat {
 
     /// Whether both are of one file, whatever names it was reached by.
     pub fn is_same_file(&self, other: &OwnedStat) -> bool {
-        let id = |stat: &OwnedStat| (stat.ty, stat.dev, stat.qid.path, stat.qid.ty);
+        let id = |stat: &OwnedStat| (stat.ty, stat.dev, stat.qid.path, stat.qid.ty & !QTTMP);
         id(self) == id(other)
     }
 

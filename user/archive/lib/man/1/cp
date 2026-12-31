@@ -44,7 +44,8 @@ One's own files shouldn't be called so.
 The new file, with the mark for temporary ones, until it is whole and gets the name.
 After a loss of power
 .B diskfs -r
-removes it.
+removes it if there is a file called
+.IR name .
 .SH SEE ALSO
 .IR cat (1),
 .IR rm (1)

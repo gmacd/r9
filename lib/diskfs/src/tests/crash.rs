@@ -606,13 +606,14 @@ fn a_name_whose_mark_stays_is_an_error() {
     with_stat(&mut fs, id, |stat| assert_eq!(stat.mode, DMTMP | 0o644));
 }
 
-/// Only a file with both, the mark and the form of the name, is removed.
+/// Only a file with both, the mark and the form of the name, is removed, and only if there is a
+/// file of the name that it was to get.
 #[test]
 fn settling_removes_only_what_has_the_mark_and_the_name() {
     let mut fs = new_fs(100);
     let names = [
-        "a.~1.2",
         "a.~1.2.~30.4",
+        "a.~1.2",
         "a.~.2",
         "a.~1.",
         "a.~1",
@@ -628,14 +629,56 @@ fn settling_removes_only_what_has_the_mark_and_the_name() {
     for name in names {
         fs.create(ROOT, name, DMTMP | 0o644, BY).unwrap();
     }
-    fs.create(ROOT, "b.~1.2", 0o644, BY).unwrap();
+    for name in ["a", "a.~1.2", "a.~1.2.~30.4", "b.~1.2", "b", "c"] {
+        if fs.walk(ROOT, name).is_err() {
+            fs.create(ROOT, name, 0o644, BY).unwrap();
+        }
+    }
+    fs.create(ROOT, "gone.~1.2", DMTMP | 0o644, BY).unwrap();
+    fs.create(ROOT, "d", 0o644, BY).unwrap();
     fs.create(ROOT, "d.~1.2", DMDIR | DMTMP | 0o755, BY).unwrap();
     let mut gone = Vec::new();
     let aside = check_disk(&mut fs.dev).1.aside;
     fs.settle(&aside, BY, |settled| gone.push(format!("{settled:?}"))).unwrap();
-    assert_eq!(gone, ["Removed(\"a.~1.2\")", "Removed(\"a.~1.2.~30.4\")"]);
-    assert_eq!(all_files(&mut fs).len(), names.len() - 2 + 2);
+    assert_eq!(gone, ["Removed(\"a.~1.2.~30.4\")", "Removed(\"a.~1.2\")"]);
+    assert_eq!(all_files(&mut fs).len(), names.len() - 2 + 7);
     assert_clean(&mut fs);
+}
+
+/// Unless a file is one to be removed before or after a wstat, no cut in that has it removed, with
+/// every mix of names, marks and lengths, and there are the files whose names it could want.
+#[test]
+fn a_cut_in_a_wstat_never_leaves_a_file_to_be_removed() {
+    let names = ["f", "g", "f.~1.2", "g.~3.4", "f.~old"];
+    let is_doomed = |name, mark| unfinished(name).is_some() && mark != 0;
+    let pairs = names.iter().flat_map(|from| names.iter().map(move |to| (*from, *to)));
+    let marks = [(0, 0), (0, DMTMP), (DMTMP, 0), (DMTMP, DMTMP)];
+    for ((from, to), (before, after)) in pairs.flat_map(|pair| marks.map(|marks| (pair, marks))) {
+        if is_doomed(from, before) || is_doomed(to, after) {
+            continue;
+        }
+        for length in [u64::MAX, 0, 3, 9000] {
+            let mut fs = new_fs(100);
+            let others = ["f", "g"].iter().filter(|name| **name != from && **name != to);
+            let count = 1 + others.map(|name| add(&mut fs, name, b"other")).count();
+            let id = fs.create(ROOT, from, before | 0o644, BY).unwrap();
+            fs.write(id, 0, b"the text", BY).unwrap();
+            let mut disk = fs.dev.clone();
+            fs.dev.log = Some(Vec::new());
+            let wanted = Stat { name: to, mode: after | 0o600, length, ..Stat::unchanged() };
+            fs.wstat(id, &wanted, BY).unwrap();
+            for write in in_steps(&disk, fs.dev.log.take().unwrap()) {
+                disk.set(&write);
+                let mut cut = disk.clone();
+                repair_disk(&mut cut).unwrap();
+                let aside = check_disk(&mut cut).1.aside;
+                let mut cut = Fs::mount(cut).unwrap();
+                cut.settle(&aside, BY, |_| {}).unwrap();
+                let left = all_files(&mut cut).len();
+                assert_eq!(left, count, "{from} {before:x} to {to} {after:x}, {length}");
+            }
+        }
+    }
 }
 
 /// Only a file that nothing has taken the place of is given its name back.

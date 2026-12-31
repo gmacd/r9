@@ -159,7 +159,7 @@ use core::ops::Range;
 use command::{ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error as Reason, OwnedStat};
 use edittext::Patterns;
 use input::{Key, Pointer};
-use ninep::DMTMP;
+use ninep::{DMTMP, Stat};
 
 use crate::body::BodyId;
 use crate::commands::{Commands, Job};
@@ -276,8 +276,8 @@ pub trait Files {
     fn write_by(&mut self, path: &str, mode: u32, give: &mut Give) -> Result<(), Reason>;
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason>;
     /// Put the file `new` in the place of `path`, both in one directory, and give it `mode` with the
-    /// name.  It is [`ERR_BOUND`] or [`ERR_ELSEWHERE`], and nothing is changed, when their paths
-    /// don't lead there.
+    /// name, unless that is the one of [`Stat::unchanged`].  It is [`ERR_BOUND`] or
+    /// [`ERR_ELSEWHERE`], and nothing is changed, when their paths don't lead there.
     fn replace(&mut self, path: &str, new: &str, mode: u32) -> Result<(), Reason>;
     fn remove(&mut self, path: &str) -> Result<(), Reason>;
 }
@@ -998,9 +998,12 @@ impl Session {
                 .map(|()| Saved::InPlace(why)),
             Err(unsaved) => Err(unsaved),
         };
-        if let Err(Unsaved::Aside(_, new)) = &result {
-            let _ = unmark(new, files);
-        }
+        let result = match result {
+            Err(Unsaved::Aside(why, new)) if unmark(&new, files).is_err() => {
+                Err(Unsaved::Aside(why, format!("{new}, until the machine starts again")))
+            }
+            result => result,
+        };
         if let Ok(new) = &new
             && !matches!(result, Err(Unsaved::Aside(..) | Unsaved::Damaged(_, Some(_))))
         {
@@ -1059,6 +1062,7 @@ impl Session {
         {
             self.check_known(id, path, &now)?;
         }
+        let mode = if mark == 0 { Stat::unchanged().mode } else { mode };
         let Err(why) = files.replace(path, new, mode) else { return Ok(()) };
         match (stat(path, files), old) {
             (Ok(Some(now)), _) if now.is_same_file(&made) => Ok(()),

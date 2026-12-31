@@ -7,7 +7,7 @@ use core::{ptr, slice, str};
 use crate::file::{ASIDE, check_beside, check_place, split};
 use crate::{
     DMTMP, ERR_BOUND, ERR_ELSEWHERE, Error, File, OREAD, OWRITE, Stat, finish_replace, own_pid,
-    path_remove, path_replace_with, path_stat, path_wstat,
+    own_user, path_remove, path_replace_with, path_stat, path_wstat,
 };
 
 /// The error for a file that isn't a plain one of a mounted server.
@@ -112,7 +112,8 @@ impl NewFile {
         UNFINISHED_LEN.store(new.len(), Ordering::SeqCst);
         UNFINISHED.store(new.as_ptr().cast_mut(), Ordering::SeqCst);
         let mode = old.mode & !DMTMP;
-        let file = File::create(&new, OWRITE, DMTMP | mode & 0o777)
+        let mark = if may_unmark() { DMTMP } else { 0 };
+        let file = File::create(&new, OWRITE, mark | mode & 0o777)
             .or_else(|_| File::create(&new, OWRITE, mode & 0o777))
             .inspect_err(|_| forget())?;
         let mut started = NewFile {
@@ -153,8 +154,9 @@ impl NewFile {
         self.file().write(bytes)
     }
 
-    /// Give the file the permissions `mode`.
+    /// Give the file the permissions `mode`, without the mark for temporary files.
     pub fn set_mode(&mut self, mode: u32) -> Result<(), Error> {
+        let mode = mode & !DMTMP;
         self.mode = mode;
         let mode = if self.is_marked { mode | DMTMP } else { mode };
         self.file().wstat(&Stat { mode, ..Stat::unchanged() })
@@ -167,9 +169,9 @@ impl NewFile {
     }
 
     /// Put the file, which is whole now, in its place.  When that fails the old one has its name,
-    /// or both are there under other names, as [`path_replace`] says.  Where it is refused with
-    /// [`ERR_ELSEWHERE`] the old one is written in place, and the new one goes only once that is
-    /// done.
+    /// or both are there under other names, until `diskfs -r` gives the old one its name back, as
+    /// [`path_replace`] says.  Where it is refused with [`ERR_ELSEWHERE`] the old one is written in
+    /// place, and the new one goes only once that is done.
     pub fn finish(mut self) -> Result<(), Error> {
         self.file.take().map_or(Ok(()), File::close)?;
         let Some(new) = &self.beside else { return Ok(()) };
@@ -205,7 +207,10 @@ fn replace_with(path: &str, new: &str, mode: u32) -> Result<(), Error> {
     IS_RENAMING.store(true, Ordering::SeqCst);
     let replaced = if new.strip_suffix(ASIDE) == Some(path) && path_stat(path).is_ok() {
         free_path(path).and_then(|other| {
-            path_wstat(new, &Stat { name: split(&other).1, ..Stat::unchanged() })?;
+            let had = path_stat(new)?.mode;
+            let unmarked = if had & DMTMP == 0 { Stat::unchanged().mode } else { had & !DMTMP };
+            let wanted = Stat { name: split(&other).1, mode: unmarked, ..Stat::unchanged() };
+            path_wstat(new, &wanted)?;
             path_replace_with(path, &other, mode).inspect_err(|_| {
                 let _ = path_wstat(&other, &Stat { name: split(new).1, ..Stat::unchanged() });
             })
@@ -239,6 +244,12 @@ impl Drop for NewFile {
             forget();
         }
     }
+}
+
+/// Whether this program may take the mark off a file that it has made.  The user `none` owns nothing,
+/// so they can't change a mode.
+pub fn may_unmark() -> bool {
+    own_user().is_ok_and(|user| user != "none")
 }
 
 /// Have [`remove_unfinished`] do nothing.

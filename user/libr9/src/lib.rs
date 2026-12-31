@@ -95,7 +95,7 @@ pub use file::{
     path_unmount, path_wstat,
 };
 pub use input::{Input, each_input};
-pub use newfile::{NewFile, remove_unfinished, replace_file};
+pub use newfile::{NewFile, may_unmark, remove_unfinished, replace_file};
 pub use ninep::{DMAPPEND, DMDIR, DMMOUNT, DMTMP, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use note::on_note;
 pub use output::Output;

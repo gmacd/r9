@@ -260,10 +260,9 @@ pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
 
 /// Do as [`path_replace`] does, and give the file `mode` with its name.  With
 /// [`DMTMP`](crate::DMTMP) on the new file and not in `mode`, and a name `path.~PID.N`, `diskfs -r`
-/// removes what a loss of power leaves of it.  That must not be the only whole copy, so the mark
-/// has to go before `path` is written in place.
+/// removes what a loss of power leaves of it beside `path`.  That must not be the only whole copy,
+/// so the mark has to go before `path` is written in place.
 pub fn path_replace_with(path: &str, new: &str, mode: u32) -> Result<(), Error> {
-    let set_place = || path_wstat(new, &Stat { name: split(path).1, mode, ..Stat::unchanged() });
     let (dir, name) = split(path);
     let aside = format!("{path}{ASIDE}");
     if split(new).0 != dir {
@@ -274,7 +273,7 @@ pub fn path_replace_with(path: &str, new: &str, mode: u32) -> Result<(), Error> 
     }
     finish_replace(path)?;
     match path_stat(path) {
-        Err(err) if err.is_not_found() => return set_place(),
+        Err(err) if err.is_not_found() => return set_place(new, name, mode),
         Err(err) => return Err(err),
         Ok(stat) if stat.is_dir() => return Err("is a directory".into()),
         Ok(old) => check_place(path, &old)?,
@@ -282,7 +281,7 @@ pub fn path_replace_with(path: &str, new: &str, mode: u32) -> Result<(), Error> 
     check_beside(new, name)?;
     let elsewhere = |err| if err == ERR_EXISTS { ERR_ELSEWHERE.into() } else { err };
     set_name(path, &format!("{name}{ASIDE}")).map_err(elsewhere)?;
-    if let Err(err) = set_place() {
+    if let Err(err) = set_place(new, name, mode) {
         let is_back = set_name(&aside, name).is_ok();
         return Err(if is_back { elsewhere(err) } else { err });
     }
@@ -336,6 +335,17 @@ pub(crate) fn check_beside(new: &str, name: &str) -> Result<(), Error> {
     }
     file.wstat(&Stat { name: split(new).1, ..Stat::unchanged() })?;
     Err(ERR_ELSEWHERE.into())
+}
+
+/// Give the file at `new` the name `name` and `mode`.  If only the mode can't be set once it has the
+/// name, it is in its place, and that is no error.
+fn set_place(new: &str, name: &str, mode: u32) -> Result<(), Error> {
+    let made = path_stat(new)?;
+    path_wstat(new, &Stat { name, mode, ..Stat::unchanged() }).or_else(|err| {
+        let path = format!("{}/{name}", split(new).0);
+        let is_placed = path_stat(&path).is_ok_and(|placed| placed.is_same_file(&made));
+        if is_placed { Ok(()) } else { Err(err) }
+    })
 }
 
 fn set_name(path: &str, name: &str) -> Result<(), Error> {
