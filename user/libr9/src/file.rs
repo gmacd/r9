@@ -245,6 +245,15 @@ pub(crate) const ASIDE: &str = ".~old";
 /// that is only bound there, and with [`ERR_ELSEWHERE`] when `new` is in another directory of those
 /// that are bound to one place, or a directory has the name for the time in between.
 pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
+    path_replace_with(path, new, Stat::unchanged().mode)
+}
+
+/// Do as [`path_replace`] does, and give the file `mode` with its name.  With
+/// [`DMTMP`](crate::DMTMP) on the new file and not in `mode`, and a name `path.~PID.N`, `diskfs -r`
+/// removes what a loss of power leaves of it.  That must not be the only whole copy, so the mark
+/// has to go before `path` is written in place.
+pub fn path_replace_with(path: &str, new: &str, mode: u32) -> Result<(), Error> {
+    let set_place = || path_wstat(new, &Stat { name: split(path).1, mode, ..Stat::unchanged() });
     let (dir, name) = split(path);
     let aside = format!("{path}{ASIDE}");
     if split(new).0 != dir {
@@ -255,7 +264,7 @@ pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
     }
     finish_replace(path)?;
     match path_stat(path) {
-        Err(err) if err.is_not_found() => return set_name(new, name),
+        Err(err) if err.is_not_found() => return set_place(),
         Err(err) => return Err(err),
         Ok(stat) if stat.is_dir() => return Err("is a directory".into()),
         Ok(old) => check_place(path, &old)?,
@@ -263,7 +272,7 @@ pub fn path_replace(path: &str, new: &str) -> Result<(), Error> {
     check_beside(new, name)?;
     let elsewhere = |err| if err == ERR_EXISTS { ERR_ELSEWHERE.into() } else { err };
     set_name(path, &format!("{name}{ASIDE}")).map_err(elsewhere)?;
-    if let Err(err) = set_name(new, name) {
+    if let Err(err) = set_place() {
         let is_back = set_name(&aside, name).is_ok();
         return Err(if is_back { elsewhere(err) } else { err });
     }

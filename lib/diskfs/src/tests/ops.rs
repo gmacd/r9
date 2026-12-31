@@ -405,8 +405,28 @@ fn a_change_makes_a_new_version_and_sets_the_times() {
     fs.set_atime(id, 300).unwrap();
     changed(&mut fs, false);
     with_stat(&mut fs, id, |stat| assert_eq!((stat.atime, stat.mtime), (300, 200)));
+    let day = 24 * 60 * 60;
+    let steps = [
+        (301, 300),
+        (299 + day, 300),
+        (300 + day, 300 + day),
+        (301, 300 + day),
+        (300, 300),
+        (10, 300),
+    ];
+    for (time, expected) in steps {
+        fs.dev.log = Some(Vec::new());
+        fs.set_atime(id, time).unwrap();
+        let is_written = !fs.dev.log.take().unwrap().is_empty();
+        assert_eq!(is_written, time == expected, "{time}");
+        with_stat(&mut fs, id, |stat| assert_eq!(stat.atime, expected));
+    }
     fs.set_len(id, 0, By { time: 400, ..BY }).unwrap();
     changed(&mut fs, true);
+    for (time, expected) in [(399, 300), (400, 400), (401, 400)] {
+        fs.set_atime(id, time).unwrap();
+        with_stat(&mut fs, id, |stat| assert_eq!(stat.atime, expected, "{time}"));
+    }
     with_stat(&mut fs, id, |stat| assert_eq!((stat.mtime, stat.muid), (400, "glenda")));
     fs.wstat(id, &Stat { mode: 0o600, ..wanted() }, BY).unwrap();
     changed(&mut fs, true);

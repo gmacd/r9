@@ -669,14 +669,14 @@ All shells share the file. Nothing shortens it: 100 commands a day are about 1 M
 - `cp`, `mv`, `ed` and `sort -o` have all of a file's new contents before the old one goes, so they write beside it. `>` in `rc`, `tee`, `sed`'s `w` and C's `fopen` give a stream to others, which may read it while it grows, and have no moment at which the file is done: they write in place, as in Plan 9. A script that wants a file whole writes another and uses `mv`.
 - A replaced file is a new one: its qid changes, it belongs to who wrote it, and who has the old one open keeps that. It needs room for both on the disk. Plan 9's `cp` and `ed` write in place.
 - What can't be replaced is written in place without a word: a device, a file that something is bound to (for `mv` in one directory that is an error), a directory that takes no new files. A full or broken disk is an error, and the old file stays.
-- The new file is `name.~PID.N`. One that a loss of power leaves is not removed by anything (S-90).
+- The new file is `name.~PID.N`. One that a loss of power leaves is removed by `diskfs -r` since S-90.
 
 ## 91. `diskfs -r` ends a replacement that was cut short
 
 2026-12-30, M15-T4. 9P has no rename over a file that is there, so there is a moment in which nothing has the name: the old file is `name.~old`, and the new one has its own name for now. Only a program that wrote the file again put that right, so another found no file. Now `-r`, which `init` uses at each start, gives `name.~old` its name back if nothing has it.
 
 - It is done at the start and not by whoever misses the file, as another program may be in the middle of a replacement then.
-- Nothing is removed. If the new file is in place, the old one stays as `name.~old` until the next replacement.
+- The old file is not removed. If the new file is in place, the old one stays as `name.~old` until the next replacement.
 - The check of the disk sees all names anyway, so a start without such a name costs nothing more, and one with it reads only the directories that have one.
 
 ## 92. The kernel has frame records only in functions that call others

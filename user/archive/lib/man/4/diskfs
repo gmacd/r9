@@ -96,7 +96,12 @@ It also gives a file that is called
 .I name.~old
 its name back if nothing has that, as
 .IR cp (1)
-says.
+says, and removes what is left of a new file that did not get its name: a file with both the
+mark for temporary ones, as
+.L "chmod +t"
+sets it, and a name of the form
+.IR name.~N.N .
+Don't give a file of your own both.
 A disk that is locked can be read.
 .SH EXAMPLES
 .EX

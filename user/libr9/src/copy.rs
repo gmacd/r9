@@ -126,7 +126,7 @@ impl<'a> Copying<'a> {
     /// Copy the bytes, give a target that was there the source's mode too with
     /// `preserve`, and put it in its place.  After a fault a target that was there is as it was,
     /// unless it can only be written in place, and a new one has what was written before it.
-    pub fn finish(self, preserve: bool) -> Result<(), Fault<'a>> {
+    pub fn finish(mut self, preserve: bool) -> Result<(), Fault<'a>> {
         let mut block = [0; BLOCK];
         loop {
             match self.input.read(&mut block).map_err(|err| (self.source, err))? {
