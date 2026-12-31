@@ -791,3 +791,15 @@ fn a_mount_is_in_the_name_space() {
         assert_eq!(unmount_call(page, b"/mnt"), 0);
     });
 }
+
+/// A read of nothing doesn't wait until another reader of the same Chan has its bytes.
+#[test]
+fn an_empty_read_takes_no_turn() {
+    in_a_process(|page, _conn| {
+        assert_eq!(mount_call(page, 0, b"/bin", MREPL, b""), 0);
+        let file = path_call(page, OPEN, b"/bin/f300", [OREAD, 0]);
+        let chan = crate::proc::current_fds().expect("a group").get(file).expect("a file");
+        let read = || dispatch(PREAD, [file, 0, 0, u64::MAX, 0, 0], 0);
+        assert_eq!(chan.turns().with_interruptible(|_| Ok(read())), Ok(0));
+    });
+}

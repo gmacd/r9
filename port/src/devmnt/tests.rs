@@ -2110,3 +2110,37 @@ fn an_open_may_give_another_version() {
     drop((file, root));
     assert_over(conn);
 }
+
+/// An Rcreate of a directory for a file, or of a file for a directory, is a bad reply, and the fid is
+/// clunked once.
+#[test]
+fn a_create_makes_what_it_is_asked_for() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    for (mode, perm, ty) in [(OWRITE, 0o600, QTDIR), (OREAD, ninep::DMDIR | 0o700, 0)] {
+        let made = Qid { path: 77, version: 0, ty };
+        answer_with(
+            &conn,
+            |request| matches!(request, T::Create { .. }),
+            move |tag| encoded(tag, &R::Create { qid: made, iounit: 0 }),
+        );
+        assert_eq!(dev::create(&root, b"new", mode, perm).err(), Some(ERR_BADREPLY));
+        assert_eq!(server(&conn, |server| server.live()), 1);
+        server(&conn, |server| server.script = None);
+    }
+    drop(root);
+    assert_over(conn);
+}
+
+/// The Chan of a create with [`OEXCL`] has a mode without it, and the server is not told of it.
+#[test]
+fn an_exclusive_create_is_not_seen() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let file = dev::create(&root, b"new", OWRITE | OEXCL, 0o600).expect("it is made");
+    assert_eq!(file.mode(), Some(OWRITE));
+    drop((root, file));
+    assert_over(conn);
+}
