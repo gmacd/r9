@@ -3,7 +3,7 @@
 use super::*;
 use crate::namespace::{self, Nspace};
 use crate::proc::{become_user, lock_for_test, regroup, reset_for_test, run_for_test};
-use crate::syscall::{OEXEC, RFENVG, RFFDG, RFNAMEG};
+use crate::syscall::{MAFTER, MCREATE, MREPL, OEXEC, RFENVG, RFFDG, RFNAMEG};
 
 /// What each file of the kernel lets the host's owner do, and everybody else: 4 to read, 2 to
 /// write and 1 to execute.
@@ -208,6 +208,40 @@ fn the_owner_takes_a_name_from_others() {
     namespace::create(&ns, b"#g/anns/ctl", OWRITE, 0).expect("it opens");
     drop(theirs);
     for path in ["/srv/post", "#g/segment", "#g/anns"] {
+        assert_eq!(namespace::remove(&ns, path.as_bytes()), Ok(()), "{path}");
+    }
+    reset_for_test();
+}
+
+/// A create by the host's owner takes no name where the new file would be elsewhere in a union, or where
+/// something is mounted on the name.  It says that the file exists then.
+#[test]
+fn the_owner_takes_a_name_only_in_its_place() {
+    let _lock = lock_for_test();
+    reset_for_test();
+    drop(run_for_test("owner"));
+    let owner = crate::proc::up().expect("it runs");
+    let ns = namespace::boot().expect("there is memory");
+    let anns = run_as("ann");
+    let make = |ns, path: &str| namespace::create(ns, path.as_bytes(), OWRITE, 0o666);
+    let find = |path: &str, cross| namespace::lookup(&ns, path.as_bytes(), cross).expect("there");
+    let theirs = make(&anns, "/srv/union").expect("it is made");
+    make(&anns, "/srv/bound").expect("it is made");
+    crate::mach::mach().current.store(owner, Ordering::Relaxed);
+
+    let place = find("/bin", false);
+    ns.bind(&find("#s", true), &place, MREPL).expect("it binds");
+    assert_eq!(make(&ns, "/bin/union").err(), Some(ERR_EXISTS), "no member takes files");
+    ns.bind(&find("#e", true), &place, MAFTER | MCREATE).expect("it binds");
+    assert_eq!(make(&ns, "/bin/union").err(), Some(ERR_EXISTS), "it would be a variable");
+    assert_eq!(find("/bin/union", true).qid(), theirs.qid());
+
+    make(&ns, "/srv/place").expect("it is made");
+    let place = find("/srv/place", false);
+    ns.bind(&find("/srv/bound", true), &place, MREPL).expect("it binds");
+    assert_eq!(make(&ns, "/srv/place").err(), Some(ERR_EXISTS));
+    ns.unmount(None, &find("/srv/place", false)).expect("it can be undone");
+    for path in ["/srv/union", "/srv/bound", "/srv/place"] {
         assert_eq!(namespace::remove(&ns, path.as_bytes()), Ok(()), "{path}");
     }
     reset_for_test();

@@ -152,7 +152,9 @@ fn start(file: &str, is_repair: bool, has_checks: bool, name: Option<&str>) -> R
             format!("{dir}{last}")
         }
     };
-    if libr9::path_stat(&format!("/srv/{name}")).is_ok() {
+    if let Ok(posted) = libr9::path_stat(&format!("/srv/{name}"))
+        && !(libr9::is_host_owner()? && posted.uid != libr9::own_user()?)
+    {
         return Err(ERR_POSTED.into());
     }
     let is_repair = is_repair && is_writable;
