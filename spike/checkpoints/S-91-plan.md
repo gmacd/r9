@@ -44,7 +44,9 @@ A cache of blocks between the file system and the card, the least recently used 
 
 This alone should reach both aims. A block is changed in the cache only once its write has succeeded; after one that failed it is dropped, and read from the card again.
 
-**When there is little memory**, the server takes half as much, then half of that, down to none, and always leaves 512 KB. The spare is needed: a server that took the last pages died when it wrote to one that it shared with its parent. On virt with 256 MB and all but a chosen number of pages taken, the disk was served at each of the 20 sizes tried from 572 free pages up, and not at 570. Before the cache it was served from 572 up too.
+**When there is little memory**, the server takes the largest of 256, 128, 64, 32 and 16 blocks that leaves 512 KB, and none if even 16 don't. The spare is needed: a server that took the last pages died when it wrote to one that it shared with its parent. It is looked for and not kept, so another program can take it in between. On virt with 256 MB the disk is served from about 575 free pages up; at 570 to 574 it varies from start to start, as before the cache.
+
+To see whether there is room the server takes the memory and gives it back, since the kernel doesn't tell how much is free. If there isn't, nobody has any for a moment, and another program that needs some just then is refused it or ends. It looks from the least up, so that this happens at most once before the check and once after. It makes this rarer and doesn't end it: only the kernel could say what is free (S-121).
 
 **A program that writes to the partition past `diskfs`** would leave the cache wrong. For a disk it can't: `devsd` refuses to open a partition for writing while another program has it, or one that overlaps it, open for that. So `prep` can't change a partition in use, and `diskfs -f` and `cp` to it fail with "file in use". The cache makes nothing worse there. `cargo xtask mkfs` runs on the host, with the machine off. Two cases are left:
 
@@ -121,7 +123,7 @@ At 25 MHz the bus itself ends at 12.3 MB/s. So 16 KB gets most of what larger re
 
 ## How it is checked
 
-- The host tests of `lib/diskfs` cut the power between any two writes and in one. They run without the cache. In its place a test makes the same changes with it and without, up to a write that fails, and repairs what that leaves; the disk gets the same writes in the same order, so the cuts are the same. Step 2 adds the replacement: old or new, whole, under its name, after each cut.
+- The host tests of `lib/diskfs` cut the power between any two writes and in one. They run without the cache. In its place a test makes the same changes with it and without, up to a write that fails; the disk gets the same writes in the same order, so the cuts are the same. It also repairs what that leaves, but few of its rounds leave more than one thing to repair. Step 2 adds the replacement: old or new, whole, under its name, after each cut.
 - `spike/power-check.sh`, with more cuts than usual. It gets a program that looks for the file all the time, and never may miss it.
 - The counts above again, with the same script, which goes into the tree as `spike/reads-check.sh`. It counts and measures no time, so a busy host doesn't matter.
 - On the board `cardspeed` and `powertest`, when a card is in.
