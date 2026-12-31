@@ -853,8 +853,8 @@ fn a_dead_connection_sends_no_note() {
     assert!(!crate::proc::has_note_for_test(me));
 }
 
-/// A write that fails because nobody reads the pipe sends the writer one note, and one
-/// that the pipe has taken some of before its other end closed sends none.
+/// A write that fails because nobody reads the pipe sends the writer one note, also when it has
+/// waited for room, and nothing of it is in the pipe though there was room for a part.
 #[test]
 fn a_closed_pipe_notes_the_writer() {
     let _lock = crate::proc::lock_for_test();
@@ -883,9 +883,6 @@ fn a_closed_pipe_notes_the_writer() {
         assert!(!is_asleep(me), "it sleeps on");
         set_running(me);
     });
-    assert_eq!(write(16), 8);
-    assert!(!crate::proc::has_note_for_test(me));
-
     failed_with(write(16), crate::devpipe::ERR_CLOSED);
     let mut frame = program_in(&mut page);
     go_back(&mut frame);

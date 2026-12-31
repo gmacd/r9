@@ -17,7 +17,8 @@
 //! that is interrupted, while it waits for its turn, for data, or before it takes data
 //! that is there, takes nothing: the data stays for the next.  What a read has taken
 //! goes with the process when a kill comes after.  A write that has room does not sleep
-//! and is not interrupted.
+//! and is not interrupted.  One of up to [`IOUNIT`] bytes waits for room for all of them, so it is
+//! in the pipe whole or not at all, also when its process is killed.
 //!
 //! The pipes are a fixed table of [`NPIPES`], so making one allocates no
 //! ring and running out is an error, [`dev::ERR_NOMEM`].  The rings are a
@@ -321,17 +322,18 @@ impl Dev for Pipes {
         End::of(chan).receive(buf, Wait::Interruptible, crate::proc::check_interrupted)
     }
 
-    /// Write all of `buf`, sleeping while the ring is full and the other
-    /// end is open.  When the other end is closed the write fails with
+    /// Write all of `buf`, sleeping while the ring has no room and the other
+    /// end is open.  No more than [`IOUNIT`] bytes go in all at once, and more of them in parts.  When the other end is closed the write fails with
     /// [`ERR_CLOSED`], or returns the count that went in before the close, and
     /// likewise when the sleep is interrupted.  A process whose write fails for the
     /// other end's close is also sent a note.
     fn write(&self, chan: &Chan, _offset: u64, buf: &[u8]) -> crate::Result<usize> {
         let end = End::of(chan);
+        let least = if buf.len() <= IOUNIT { buf.len() } else { 1 };
         let written = end.pipe().queues[end.end].writers.with_interruptible(|_| {
             let mut written = 0;
             while written < buf.len() {
-                match end.put_when_room(&buf[written..], 1, Wait::Interruptible) {
+                match end.put_when_room(&buf[written..], least, Wait::Interruptible) {
                     Ok(n) => written += n,
                     Err(_) if written > 0 => break,
                     Err(err) => return Err(err),
@@ -854,8 +856,8 @@ mod tests {
         });
     }
 
-    /// A write to a full pipe that is interrupted at any point fails when nothing went
-    /// in, and otherwise gives the count that did.
+    /// A write to a full pipe that is interrupted at any point has nothing in it, however much room
+    /// there is, unless it is one that goes in by parts.  That gives the count that went in.
     #[test]
     fn an_interrupted_write_says_what_went_in() {
         let _guard = setup();
@@ -865,8 +867,18 @@ mod tests {
                 write(&a, &std::vec![b'f'; IOUNIT - room]).expect("the fill");
                 let (wrote, cut) = preempt_after(after, kill_a, || write(&a, b"more"));
                 run(A);
-                assert_eq!(wrote, if room == 0 { Err(dev::ERR_INTERRUPTED) } else { Ok(room) });
+                assert_eq!(wrote, Err(dev::ERR_INTERRUPTED));
                 assert!(is_idle(&a));
+                assert_eq!(length(&b), (IOUNIT - room) as u64);
+                cut
+            });
+            at_every_cut(|after| {
+                let (a, b) = super::make().expect("a free slot");
+                write(&a, &std::vec![b'f'; IOUNIT - room]).expect("the fill");
+                let long = [b'm'; IOUNIT + 1];
+                let (wrote, cut) = preempt_after(after, kill_a, || write(&a, &long));
+                run(A);
+                assert_eq!(wrote, if room == 0 { Err(dev::ERR_INTERRUPTED) } else { Ok(room) });
                 assert_eq!(length(&b), IOUNIT as u64);
                 cut
             });
