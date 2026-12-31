@@ -1,0 +1,87 @@
+# login, none, the name space file, passwd, chgrp
+
+For M20-T9. Read on 2026-12-31 and paraphrased; no code is taken from them:
+
+- Plan 9: `sys/src/cmd/auth/login.c`, `none.c`, `newns.c`, `passwd.c`, `sys/src/cmd/chgrp.c`, `sys/src/libauth/newns.c`, `sys/man/6/namespace`, `lib/namespace`.
+- 9front: the same files but `passwd.c` and `chgrp.c`, by their differences.
+
+What r9 decides for itself is marked **r9**. The reasons are in `users.md` 7.6.
+
+## A new name space
+
+- The file is opened before the old name space is gone, as it may not be found afterwards. Then the process gets an environment of its own and an empty name space, `user` and `home` are set, and the lines of the file are done in turn.
+- If no line went to a directory with a full path, the process goes to where it was by name, or to `/`.
+- A line that fails is passed over without a word, unless a debugging flag is on. So one file serves machines that lack some of the servers.
+- 9front marks the files that it opens to be closed at an exec, and closes a server's file when the mount fails.
+
+## The file
+
+A line is a command with arguments, with blanks and tabs between them. Empty lines, and those whose first character is `#`, do nothing. `$name` in an argument is the variable, up to a `/`, a `.`, a `!`, a quote or another `$`. Of a list the first element counts, and a variable that isn't there is empty. The manual says that there are no quotes; the code takes `rc`'s.
+
+| line | does |
+|---|---|
+| `bind [-abcC] new old` | as `bind(1)` |
+| `mount [-abcC] server old [spec]` | as `mount(1)` |
+| `unmount [new] old` | as `unmount(1)` |
+| `cd dir` | go there |
+| `clear` | make the name space empty |
+| `. file` | do the lines of that file, which must be in the new name space |
+| `import` | mount a directory of another machine; not in 9front |
+| `chdev` | 9front's: take devices away from the name space |
+
+**r9**
+- `bind`, `mount`, `unmount`, `cd`, `clear` and `.` are there. `-C`, `import` and `chdev` aren't: there is no cache, no network and no such device. A line that isn't known is an error that is said, with the file and the number of the line: it is a mistake, and no missing server.
+- A line that fails is passed over, and `-d` says why. But what `none` and `login` are for must not hang on a line that failed: see below.
+- `.` goes at most four files deep.
+- A server is only used if `open_post` trusts it.
+
+## none
+
+`none [-n file] [command [arg ...]]`: Plan 9's gives the process its own environment and name space, writes `none` to its user, makes the new name space, and runs the command: as it is named, and then from `/bin` unless the name begins with `/`, `./` or `../`. Without a command it is `rc`, which 9front starts with `-i`. That the user can't be changed, or the name space can't be made, ends it with an error.
+
+**r9**
+- The environment is empty but for `user`, `home`, `path` and `service`: the owner's variables can have what isn't for others. Plan 9 keeps them.
+- All descriptors but 0 to 2 are closed. Those can be files of the owner's, as whoever types the command chose them.
+- The process gets a note group of its own. The command keeps the console, and with it can read what is typed there: the page says so.
+- The order: open the file; new descriptors, environment and note group; an empty name space; close the rest; become `none`; do the lines, so that each mount is `none`'s; run the command.
+- If any step up to `none` fails, or the process can still see a mount of the owner's, nothing is run.
+
+## login
+
+`login name`: Plan 9's gives itself an environment and a name space, asks for the password with the console raw, and has the authentication server check it. A Delete typed there ends it, and a backspace takes a character back. If the password is right it changes the user, starts an agent for the user's keys, makes the new name space, and an environment with `service`, `user`, `home`, `cputype`, `objtype`, and the system's name and time zone if they are set. It goes to `/usr/name`, or else to `/`, and becomes `rc -li`. There is no option to skip the password. 9front wipes the password from memory once it was used.
+
+**r9**
+- The password is checked against `/adm/keys` by the program itself, which must run as the host's owner. Others get an error at once, before they are asked.
+- It asks for the name if none is given.
+- An unknown name, and one without a password, cost as much time as a wrong password and give the same answer. Then it waits two seconds and asks again. `^C` and Delete begin again.
+- The password is wiped, and is never in an argument, a variable or a message.
+- `none`, `adm` and names that aren't in `/adm/users` can't log in.
+- After that all is as for `none`, with the name in its place, the descriptors 0 to 2 opened anew from `/dev/cons`, and `rc -l` in the home.
+- It starts the shell as a child and waits. After its end all processes that aren't the host's owner's are ended, and their names in `/srv` and `#g` are removed.
+
+## passwd
+
+Plan 9's asks for the old password, then twice for the new one, and has the authentication server set it. A new one that is typed differently the second time is asked for again.
+
+**r9** `passwd [name]` is for the host's owner alone, who sets anybody's (`users.md` 7.6). It asks twice, for 8 to 128 bytes, and replaces `/adm/keys` whole, with mode 600. `passwd -d name` takes the password away, and then nobody can log in under that name.
+
+## newuser
+
+Plan 9 has the file server's console make a user, and a script that fills the home at the first login. **r9** `newuser name` is for the host's owner: it adds a line to `/adm/users`, makes `/usr/name` with mode 755 and `/usr/name/tmp` with 700, both the user's, and says that `passwd` comes next. A name that is there is an error.
+
+## chgrp
+
+`chgrp group file ...` sets the group of each file, and goes on after one that fails. With `-u` or `-o` it sets the owner instead. **r9** The same.
+
+## /lib/namespace
+
+Plan 9's begins with the root and the kernel's devices, then the servers under `/n` and `/mnt`, `/bin` out of two directories, the network, the user's own `tmp` on `/tmp`, and the home as the current directory. At the end it reads files for the site and the machine.
+
+**r9** The kernel gives an empty name space its devices, so the file starts with the boot archive. In its place in the boot archive it can't be changed on the disk.
+
+## Open, before the code
+
+- What an empty name space has in r9 after `RFCNAMEG`, and whether `/env` and `/srv` are in it.
+- Until `init` posts the disk (T10) a new name space has no disk: `none` then has the programs of the boot archive, and `/tmp` in memory.
+- `users.md` says that `init` ends the processes at the end of a login, and here `login` does it. One of them.
+- The time of one password on the Pi 4 and Pi 5, before `COST` is final.
