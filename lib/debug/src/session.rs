@@ -575,10 +575,11 @@ impl<'a, P: Process> Session<'a, P> {
             return self.tell_place(reason, has_several, out);
         }
         self.tell_pid(has_several, out)?;
-        Ok(match reason {
-            "" => writeln!(out, "it runs")?,
-            _ => writeln!(out, "asleep in a call, and stops when that is done")?,
-        })
+        let what = match reason {
+            "" => "it runs",
+            _ => "asleep in a call, and stops when that is done",
+        };
+        Ok(writeln!(out, "{what}")?)
     }
 
     fn tell_pid(&mut self, has_several: bool, out: &mut dyn Write) -> Done<(), P> {
