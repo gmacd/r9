@@ -13,14 +13,24 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 include!("../../../lib/syscalls.rs");
 
-/// End the process with `msg` as the reason its parent collects, and lose any
-/// output that is still buffered: programs call [`exits`](crate::exits).  The
+/// End the program, all processes that share its memory, with `msg` as the reason that the parents
+/// collect, and lose any output that is still buffered: programs call [`exits`](crate::exits).
+pub(crate) fn exits(msg: &str) -> ! {
+    end_with(EXITSALL, msg)
+}
+
+/// End this process, and none of those that share its memory, with `msg` as the reason that its
+/// parent collects.  Output that is buffered stays there for the others.
+pub fn exits_alone(msg: &str) -> ! {
+    end_with(EXITS, msg)
+}
+
+/// Make the call `number`, one of the two that end a process.  The
 /// kernel reads the message from this process's memory, its address in x0
 /// and its byte length in x1, at most 64 bytes of it, so a longer message
 /// is truncated.  A length of zero is an empty message, which is success.
-/// This never returns: the kernel ends the process that made the call.
-pub(crate) fn exits(msg: &str) -> ! {
-    // SAFETY: the call is the kernel's convention: the `exits` number in
+fn end_with(number: u64, msg: &str) -> ! {
+    // SAFETY: the call is the kernel's convention: the number in
     // x8, the message's address in x0 and its length in x1, and an
     // `svc #0`.  The kernel ends the process, so the call does not
     // return; the loop is only for the machine that brings it back
@@ -28,7 +38,7 @@ pub(crate) fn exits(msg: &str) -> ! {
     unsafe {
         asm!(
             "svc #0",
-            inlateout("x8") EXITS => _,
+            inlateout("x8") number => _,
             in("x0") msg.as_ptr(),
             in("x1") msg.len(),
             options(nostack)

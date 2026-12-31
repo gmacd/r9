@@ -96,6 +96,7 @@ use crate::lock::IrqLock;
 use crate::mach::{MAX_CPUS, NO_PROCESS, mach};
 use crate::segment::{Kind, Segments};
 use crate::sleep::Wait;
+use space::Membership;
 
 mod attach;
 mod broken;
@@ -122,7 +123,9 @@ pub use exec::{
     ARGS_MAX, Arguments, ERR_CHANGED, ERR_CUT_SHORT, ERR_MANYARGS, Image, Loaded, PAIR_LEN,
     load_image, load_program, replace_image,
 };
-pub use exit::{Ended, check_interrupted, kill, user_died, user_faulted, wait, wait_ended};
+pub use exit::{
+    Ended, check_interrupted, kill, user_died, user_exited, user_faulted, wait, wait_ended,
+};
 pub use fork::{Thread, kproc, regroup, rfork, rfork_thread, uproc_loaded};
 pub(crate) use info::cut;
 pub use info::{ARGS_LEN, Args, ERR_GONE, Info, ProgramFile, args, info, pids};
@@ -393,8 +396,8 @@ pub(crate) struct Proc {
     /// kernel addresses translate through the one shared kernel table on
     /// every machine, so only a process that runs a user program has one.
     space: Option<Arc<Space>>,
-    /// Whether it is a member of that space no more, as it is ending.
-    has_left: bool,
+    /// What it may still do there.
+    membership: Membership,
     /// Where its own [stack](stacks) is, if it has joined the space of another or is the child of
     /// one that has.
     thread_stack: Option<usize>,
@@ -467,7 +470,7 @@ impl Proc {
             stack: None,
             has_registers: false,
             space: None,
-            has_left: false,
+            membership: Membership::Full,
             thread_stack: None,
             file: None,
             fdg: None,
@@ -517,7 +520,7 @@ impl Proc {
         self.parent = 0;
         self.reason = DeathReason::new();
         self.has_registers = false;
-        self.has_left = false;
+        self.membership = Membership::Full;
         self.thread_stack = None;
         self.broken_number = 0;
         self.stops = stop::Stops::NONE;
@@ -953,7 +956,7 @@ pub(crate) fn end_for_test(pid: Pid) {
 pub(crate) fn kill_for_test(pid: Pid) {
     with_table(|table| {
         let idx = table.slot_of(pid).expect("the process lives");
-        exit::mark_to_die(table, idx);
+        exit::mark_to_die(table, idx, DeathReason::from_bytes(b"killed"));
     })
 }
 

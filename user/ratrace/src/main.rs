@@ -242,7 +242,7 @@ fn follow(
         match reason.as_str() {
             "syscall" => {
                 let text = read::<CALL_MAX>(&traced.call)?;
-                if name_of(&text) == Some("exits") {
+                if matches!(name_of(&text), Some("exits" | "exitsall")) {
                     print(out, &text)?;
                 } else {
                     *entry = Some(text);
