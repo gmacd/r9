@@ -139,7 +139,7 @@ fn check(name: &str, password: &[u8]) -> Result<bool, (String, Error)> {
     let home = libr9::home_of(name);
     let is_theirs = |stat: libr9::OwnedStat| stat.is_dir() && stat.uid == name;
     if !libr9::path_stat(&home).is_ok_and(is_theirs) && !is_owner(name)? {
-        return Err((home, "isn't there: newuser makes it".into()));
+        return Err((home, "isn't a directory of that user's that can be seen: newuser(1)".into()));
     }
     Ok(true)
 }

@@ -316,18 +316,24 @@ fn check_login() {
         let said = format!("{asked}login: /n/disk/adm/keys: {error}\n");
         capture(LOGIN, &["ann"], b"").expect_error("", &said, error);
     });
-    set_keys(0o600);
     let rename = |from: &str, name| {
         mount(&["-a", IMAGE], "tmpimage");
         let is_done = libr9::path_wstat(from, &Stat { name, ..Stat::unchanged() });
         is_done.unwrap_or_else(|err| libr9::fail(from, err));
         unmount();
     };
+    rename("/mnt/adm/keys", "keys.~old");
+    with_disk(|| {
+        let error = "others can have changed or read it: see diskfs(4)";
+        let said = format!("passwd: /n/disk/adm/keys: {error}\n");
+        capture("/boot/bin/passwd", &["-d", "r9"], b"").expect_error("", &said, error);
+    });
+    set_keys(0o600);
     rename("/mnt/usr/ann", "other");
     write_file(CONSOLE[0].0, b"tr0ub4dor\n");
     with_disk(|| {
         bind_console();
-        let error = "isn't there: newuser makes it";
+        let error = "isn't a directory of that user's that can be seen: newuser(1)";
         let said = format!("{asked}login: /n/disk/usr/ann: {error}\n");
         capture(LOGIN, &["ann"], b"").expect_error("", &said, error);
     });
@@ -428,6 +434,28 @@ fn check_new_user(owner: &str) {
         capture(NEWUSER, &["bob"], b"").expect_error("", refused, error);
         is_right();
         remove_all(&["/n/disk/usr/bob"]);
+        let nobody =
+            match libr9::fork(libr9::RFPROC | libr9::RFNAMEG | libr9::RFFDG | libr9::RFENVG) {
+                Ok(libr9::Forked::Child) => {
+                    write_file("/dev/user", b"none");
+                    loop {
+                        libr9::sleep(1000);
+                    }
+                }
+                Ok(libr9::Forked::Parent(pid)) => pid,
+                Err(err) => libr9::fail("fork", err),
+            };
+        let is_none =
+            |pid| libr9::process(pid).is_ok_and(|one| one.is_some_and(|one| one.owner == "none"));
+        while !is_none(nobody) && !libr9::has_ended(nobody) {
+            libr9::sleep(1);
+        }
+        let error = "has a process that must end first: it can be that user's";
+        let refused = format!("newuser: none: {error}\n");
+        capture(NEWUSER, &["bob"], b"").expect_error("", &refused, error);
+        write_file(&format!("/proc/{nobody}/ctl"), b"kill");
+        expect(libr9::wait_for(nobody).is_ok(), "nobody was there");
+        is_right();
     });
     let write_list = |list: &[u8]| {
         mount(&["-a", IMAGE], "tmpimage");

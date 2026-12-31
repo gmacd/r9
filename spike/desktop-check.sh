@@ -11,7 +11,7 @@
 # border moves its window, each entry of the menu on the right button does its part and leaves no
 # process, an edge, a corner and two clicks on the title give a window another size, in which its
 # text is wrapped anew and the programs that draw go on, a shell in a window does what is typed there, which it shows, ^C ends the
-# shell's command and not the shell, what is typed before a ^C and not read is dropped, the
+# shell's command and not the shell, also in a shell of `none`, what is typed before a ^C and not read is dropped, the
 # label of the window is the name of the program that the shell waits for and then its own again
 # or the one that the program set, a command that is selected in one window runs in another, by
 # Paste and Enter and by Send, a second click near the lower edge of the screen sends nothing, a line
@@ -650,6 +650,21 @@ enter_for_file "to cat" /tmp/kept to
 again=ctrl-c
 interrupt /dev/cons "cat of the console"
 enter_for_file "echo alive >/tmp/alive" /tmp/alive alive
+
+# In a shell of another user ^C ends one command after the other, and the owner's shell stays out of it until
+# that one is left: else both would read what is typed.
+watch_for "shell of none" "ps | grep '^none.* rc'"
+enter "none" has_said "shell of none came"
+for number_typed in 4711 4712 4713; do
+    watch_for "sleep $number_typed" "ps | grep '^none.* sleep'"
+    enter "sleep $number_typed" has_said "sleep $number_typed came"
+    interrupt $number_typed "the sleep $number_typed of none"
+done
+echo "while(ps | grep '^none.* rc' >/dev/null) sleep 1; echo none^' is left'" >&4
+again=
+enter "exit" has_said "none is left"
+again=ctrl-c
+enter_for_file "echo back >/tmp/back" /tmp/back back
 
 expect_label $number shell
 watch_for "cat without end" "grep zero /proc/*/args"

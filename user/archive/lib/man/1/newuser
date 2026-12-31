@@ -20,7 +20,10 @@ The user can log in once
 .IR passwd (1)
 has set a password.
 .PP
-The user must have no process, and nobody but the user and the owner of the machine may be in a group of
+The user must have no process, and if there is no home yet
+.B none
+must have none either, as such a process can have been the user's and still have their rights.
+Also, nobody but the user and the owner of the machine may be in a group of
 that name.
 If the command or the machine stops in the middle, the same command does what is missing.
 If the disk can't be served after a loss of power,

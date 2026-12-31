@@ -63,6 +63,7 @@ A line is a command with arguments, with blanks and tabs between them. Empty lin
 - `none`, `adm` and names that aren't in `/adm/users` can't log in.
 - After that all is as for `none`, with the name in its place, and `rc -l` in the home, `/n/disk/usr/name`. The descriptors 0 to 2 stay those of the caller, who is `init` or the owner at a prompt: opened anew they would be the machine's console, also in a window. The password is wiped before the shell's process is made.
 - It starts the shell as a child and waits, and passes interrupts and hangups on. Its status is the shell's with the name before it, so that a user's `halt` isn't one of the owner's.
+- Interrupts of the console come to the waiting `login` or `none` alone, if the host's owner runs it at a console: it takes a note group of its own and names itself to `consctl`, the window's or the machine's. The shell inside can't do so for a window, as its `consctl` is the machine's. Were the caller's group to get them too, a shell that waits would come back after the second one and read what is typed for the other user, and could run it as the owner. At the end the caller gets the console back. It gets an interrupt too if that ended the command, so that a script ends as before, and a hangup always.
 - `init` ends the processes that aren't the host's owner's and removes their names in `/srv` and `#g`, before it runs `login` again (T10). `login` doesn't: at a prompt it would end what the owner runs as `none` elsewhere.
 
 ## passwd
@@ -75,7 +76,7 @@ Plan 9's asks for the old password, then twice for the new one, and has the auth
 - The keys that correct are those of the console: Backspace and Delete take a character back, `^U` all. `^C` ends it, and so does `^D` before anything else. `login` has the same keys.
 - The user must be in `/adm/users`, which is looked at before it asks and again as `adm`.
 - The salt is made of the clock at each key, the machine's time, the process number, the name and the list as it was, and never of the password. r9 has no source of chance yet. A salt must differ from others and needn't be secret (decision 104).
-- A list that isn't there counts as an empty one, but one that a cut left aside gets its name back first, or all other passwords would be lost.
+- A list that isn't there counts as an empty one, but one that a cut left aside gets its name back first, or all other passwords would be lost. Only then the lists are checked, as somebody can have put such a file there while the disk was served with `-a`.
 - Of two that run at once the last one counts, and what the other did can be lost. Only the host's owner runs it.
 
 ## newuser
@@ -88,7 +89,8 @@ It takes the name space of `/boot/lib/namespace` first, so that it looks at the 
 
 - a list that others can have changed;
 - a name whose group has anybody but the user and the host's owner, as they could write in `/usr` for a moment, and rename the homes there;
-- a user who has a process, for the same reason. A process that has become `none` keeps their mount and isn't seen, so `login` lets nobody in who has no home, but for the owner of the disk: then a user can't have left one before their home is made;
+- a user who has a process, for the same reason. A process that has become `none` keeps their mount and isn't seen, so `login` lets nobody in who has no home, but for the owner of the disk;
+- any process of `none`, if there is no home: the user can have had one that was removed since, and have left a process then;
 - a home or a `tmp` that is there and is somebody else's;
 - a `/usr` whose group the host's owner isn't in, as they couldn't give it back.
 

@@ -63,13 +63,18 @@ extern "C" fn main() {
     if !groups.has_only(name, &[name, &owner]) {
         libr9::fail(name, "is a group of others already".into());
     }
-    let has_process = libr9::processes().map(|all| all.iter().any(|one| one.owner == name));
-    if has_process.unwrap_or_else(|err| libr9::fail("/proc", err)) {
-        libr9::fail(name, "has a process that must end first".into());
-    }
     let home = libr9::home_of(name);
     let tmp = format!("{home}/tmp");
     let has_home = is_theirs(&home, name);
+    let processes = libr9::processes().unwrap_or_else(|err| libr9::fail("/proc", err));
+    let has_process =
+        |user: &str| processes.iter().any(|one| one.owner == user && !one.is_broken());
+    if has_process(name) {
+        libr9::fail(name, "has a process that must end first".into());
+    }
+    if !has_home && has_process("none") {
+        libr9::fail("none", "has a process that must end first: it can be that user's".into());
+    }
     let has_all = has_home && is_theirs(&tmp, name);
     let before = libr9::path_stat(HOMES).unwrap_or_else(|err| libr9::fail(HOMES, err));
     let is_cut = before.gid == name || groups.has_member(name, &owner);
