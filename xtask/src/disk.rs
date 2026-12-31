@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     ops::Range,
-    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -313,30 +313,52 @@ pub fn fsck(image: &Path, is_repair: bool, out: &mut impl Write) -> Result<Strin
     Ok(named(&format!("{holds}, {repairable} repaired")))
 }
 
+/// The flag with which Linux opens a block device only if nothing has mounted or claimed it or a part of
+/// it.
+const O_EXCL: i32 = 0o200;
+
 /// Give all of the file system in `image`, which nothing may serve, to `user`, as `diskfs -O` does, or
-/// only say to `out` what that would do unless `is_done`.  It is repaired first.
+/// only say to `out` what that would do unless `is_done`.  It is repaired first.  A card that is in use
+/// on this machine is refused, but not an image that another program has open.
 pub fn give(image: &Path, user: &str, is_done: bool, out: &mut impl Write) -> Result<()> {
     let named = |err: &str| format!("{}: {err}", image.display());
+    let is_device = fs::metadata(image).is_ok_and(|data| data.file_type().is_block_device());
+    let flags = if is_device && cfg!(target_os = "linux") { O_EXCL } else { 0 };
     let file = OpenOptions::new()
         .read(true)
         .write(is_done)
+        .custom_flags(flags)
         .open(image)
         .map_err(|err| named(&err.to_string()))?;
+    let bytes = (&file).seek(SeekFrom::End(0))?;
     let mut disk = Image::new(file)?;
+    let start = named("");
+    let mib = u64::from(disk.count) * BLOCK as u64 >> 20;
+    writeln!(out, "{start}{bytes} bytes in all, and {mib} MiB of them for the files of r9")?;
     disk.is_ordered = is_done;
     let mut scratch = vec![0; diskfs::scratch_len(&mut disk).map_err(named)?];
+    let mut written = Ok(());
+    let report = |finding: Finding| {
+        if written.is_ok() {
+            written = writeln!(out, "{start}{finding}");
+        }
+    };
     let look = if is_done { diskfs::repair } else { diskfs::check };
-    let found = look(&mut disk, &mut scratch, |_| ()).map_err(named)?;
+    let found = look(&mut disk, &mut scratch, report).map_err(named)?;
+    written?;
     if found.damage > 0 {
         return Err(named(diskfs::ERR_DAMAGED).into());
+    }
+    if found.repairable > 0 {
+        let what = match is_done {
+            true => "repaired",
+            false => "to repair first, which may change the numbers",
+        };
+        writeln!(out, "{start}{} {what}", found.repairable)?;
     }
     let mut fs = Fs::mount(disk).map_err(named)?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as u32;
     let does = if is_done { fs.hand_over(user, time) } else { fs.plan_hand_over(user) };
-    let start = named("");
-    if found.repairable > 0 {
-        writeln!(out, "{start}{} to repair first", found.repairable)?;
-    }
     write!(out, "{}", does.map_err(named)?.describe(&start, user, is_done))?;
     if !is_done {
         writeln!(out, "{start}nothing is changed: copy the disk, then --write does it")?;
@@ -560,15 +582,18 @@ mod tests {
         };
         let before = fs::read(image).unwrap();
         let plan = say(false).unwrap();
-        assert!(plan.starts_with("would give 1 files and directories to ann\n"), "{plan}");
+        let (size, plan) = plan.split_once('\n').unwrap();
+        assert!(size.starts_with("1048576 bytes in all"), "{size}");
+        assert!(plan.starts_with("would give 1 of 1 files and directories to ann\n"), "{plan}");
         assert!(plan.ends_with("nothing is changed: copy the disk, then --write does it\n"));
         assert!(fs::read(image).unwrap() == before);
         let done = say(true).unwrap();
-        assert_eq!(done.lines().count(), 3);
-        for (done, plan) in done.lines().zip(plan.lines()) {
+        assert_eq!(done.lines().count(), 4);
+        for (done, plan) in done.lines().skip(1).zip(plan.lines()) {
             assert_eq!(done.split_once(' ').unwrap().1, plan.splitn(3, ' ').nth(2).unwrap());
         }
         assert!(check(image, false).0.unwrap().ends_with("nothing wrong"));
+        assert!(say(false).unwrap().contains("\nwould give 0 of 1 files"));
         let mut fs = Fs::mount(Image::new(File::open(image).unwrap()).unwrap()).unwrap();
         let adm = fs.walk(ROOT, "adm").unwrap();
         let owner = fs.walk(adm, "owner").unwrap();

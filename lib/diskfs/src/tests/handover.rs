@@ -2,6 +2,7 @@
 
 use super::crash::in_steps;
 use super::*;
+use crate::layout::DIRECT;
 use ninep::DMTMP;
 
 const USER: &str = "r9";
@@ -108,7 +109,7 @@ fn a_disk_is_given_whole() {
     fs.dev.log = Some(Vec::new());
     let plan = fs.plan_hand_over(USER).unwrap();
     assert_eq!(fs.dev.log.take(), Some(vec![]));
-    assert_eq!(plan, HandOver { files: files.len() + 1, open: 6, old: None });
+    assert_eq!(plan, HandOver { files: files.len() + 1, others: 6, open: 6, old: None });
     let modes = |fs: &mut Fs<Disk>| {
         let mut mode = |path: &String| {
             let id = find(fs, path);
@@ -121,6 +122,8 @@ fn a_disk_is_given_whole() {
     assert_given(&mut fs, &files);
     let closed: Vec<_> = before.iter().map(|mode| mode.map(|mode| mode & !0o022)).collect();
     assert_eq!(modes(&mut fs), closed);
+    let after = fs.plan_hand_over(USER).unwrap();
+    assert_eq!(after, HandOver { files: files.len() + 1, others: 0, open: 0, old: None });
 }
 
 /// No `/adm` from before counts, whatever its owners and modes say.  It is kept for the user alone,
@@ -169,7 +172,7 @@ fn a_disk_that_is_refused_stays_as_it_is() {
     let mut fs = old_disk();
     let file = add(&mut fs, "fill", b"");
     let mut at = 0;
-    while fs.free_blocks() > 7 {
+    while fs.free_blocks() > 2 {
         fs.write(file, at, &[1; BLOCK], BY).unwrap();
         at += BLOCK as u64;
     }
@@ -177,7 +180,7 @@ fn a_disk_that_is_refused_stays_as_it_is() {
     assert_eq!(fs.plan_hand_over(USER), Err(ERR_NO_ROOM));
     assert_eq!(hand(&mut fs), Err(ERR_NO_ROOM));
     assert!(fs.dev.is_like(&before));
-    fs.set_len(file, at - 2 * BLOCK as u64, BY).unwrap();
+    fs.set_len(file, at - 4 * BLOCK as u64, BY).unwrap();
     let files = all_files(&mut fs);
     hand(&mut fs).unwrap();
     assert_given(&mut fs, &files);
@@ -241,6 +244,100 @@ fn a_cut_in_a_hand_over_does_no_harm() {
         }
         assert!(disk.is_like(&fs.dev));
     }
+}
+
+/// A disk that is nearly full is refused before anything is written, or else can always be ended,
+/// also for another user, and also when the root has to grow by a block of pointers.
+#[test]
+fn a_cut_on_a_full_disk_can_be_ended() {
+    let mut fs = new_fs(400);
+    for at in 0..DIRECT * 8 {
+        fs.create(ROOT, &format!("n{at}"), 0o666, BY).unwrap();
+    }
+    let fill = find(&mut fs, "/n0");
+    let mut at = 0;
+    while fs.free_blocks() > 12 {
+        fs.write(fill, at, &[1; BLOCK], BY).unwrap();
+        at += BLOCK as u64;
+    }
+    let mut refused = 0;
+    while fs.free_blocks() > 0 {
+        let mut now = Fs::mount(fs.dev.clone()).unwrap();
+        let before = all_files(&mut now);
+        now.dev.log = Some(Vec::new());
+        let result = hand(&mut now);
+        let writes = now.dev.log.take().unwrap();
+        if result.is_err() {
+            assert_eq!((result, writes), (Err(ERR_NO_ROOM), vec![]));
+            refused += 1;
+        } else {
+            let mut disk = fs.dev.clone();
+            for write in &writes {
+                disk.set(write);
+                assert_given(&mut done(disk.clone()), &before);
+                let mut other = disk.clone();
+                repair_disk(&mut other).unwrap();
+                let mut other = Fs::mount(other).unwrap();
+                assert_eq!(other.hand_over("ann", TIME).map(|does| does.old), Ok(None));
+                assert!(others(&all_files(&mut other)) == before);
+            }
+        }
+        fs.write(fill, at, &[1; BLOCK], BY).unwrap();
+        at += BLOCK as u64;
+    }
+    assert!((1..9).contains(&refused));
+}
+
+/// Two entries of one name, as only a change of the disk's own bytes makes, are refused before anything
+/// is written: the second would take the place of the first.
+#[test]
+fn two_directories_of_one_name_are_refused() {
+    for (first, second) in [("adm", "adm"), ("adm.new", "adm.new"), ("adm.old", "adm.old")] {
+        let mut fs = old_disk();
+        forge(&mut fs);
+        let adm = find(&mut fs, "/adm");
+        fs.wstat(adm, &Stat { name: "odd", ..Stat::unchanged() }, BY).unwrap();
+        for name in [first, "xxx"] {
+            let id = fs.create(ROOT, name, DMDIR | 0o755, BY).unwrap();
+            set(&mut fs, id, "adm", DMDIR | 0o755);
+        }
+        let mut disk = fs.dev.clone();
+        for at in 0..disk.count {
+            let block = disk.block(at);
+            for slot in 0..BLOCK / SECTOR {
+                let place = slot * SECTOR;
+                if block[place..place + 16].windows(4).any(|part| part == b"\x03xxx") {
+                    let from = (place..).find(|&at| block[at..].starts_with(b"\x03xxx")).unwrap();
+                    disk.change(at, |block| {
+                        block[from] = second.len() as u8;
+                        block[from + 1..][..second.len()].copy_from_slice(second.as_bytes());
+                    });
+                }
+            }
+        }
+        let mut fs = Fs::mount(disk.clone()).unwrap();
+        assert_eq!(list(&mut fs, ROOT, 4096).iter().filter(|(name, _)| name == first).count(), 2);
+        assert_eq!(fs.plan_hand_over(USER), Err(ERR_TWO_NAMES));
+        assert_eq!(hand(&mut fs), Err(ERR_TWO_NAMES));
+        assert!(fs.dev.is_like(&disk));
+    }
+}
+
+/// What an old `/adm` has that can't be read is put aside with it.  A flush that fails is an error.
+#[test]
+fn an_old_text_that_cannot_be_read_is_put_aside() {
+    let mut fs = old_disk();
+    forge(&mut fs);
+    let before = fs.dev.clone();
+    let users = |at: &u32| before.block(*at).starts_with(EVES);
+    let block = (0..before.count).find(users).unwrap();
+    fs.dev.failing.insert(block);
+    assert_eq!(hand(&mut fs).unwrap().old.as_deref(), Some("adm.old"));
+    assert_eq!(fs.plan_hand_over(USER).map(|plan| (plan.others, plan.open)), Ok((0, 0)));
+
+    let mut fs = Fs::mount(before).unwrap();
+    fs.dev.is_flush_failing = true;
+    assert_eq!(hand(&mut fs), Err(disk::ERR_DISK));
 }
 
 /// A write that fails is an error, and what it leaves can be done again.  So is a block that can't be

@@ -6,15 +6,7 @@ For the user to read before the round that turns the checks on (M20-T9 and T10).
 
 What does change for you:
 
-- Your files on the card must be given from `none` to `r9` once, by hand, after a copy of the card. Until that is done you can't write them.
-- **The step for your card.** Your files are `none`'s today, and the directories are open to everybody. One command gives the whole card to you. You type it yourself, once, on the PC, with the card in its reader and after a copy of it, as r9 uses the card whenever it runs from it. `/dev/sdX` stands for the card:
-  - `cargo xtask give r9 /dev/sdX` changes nothing. It says how many files would become yours, how many of those others can write now, and under which name an `/adm` that is there would be kept.
-  - `cargo xtask give --write r9 /dev/sdX` does it. All files become yours, whoever they say they belong to, as anybody could set that. Nobody else can write any of them afterwards, so a file or directory that was open on purpose has to be opened again with `chmod`.
-  - `/adm` is made new. It has the users, the groups and the passwords, and belongs to `adm`: whoever could write there could give themselves any group, and so your files. It says that you own the machine and need no password. An `/adm` that is there is kept as `/adm.old`, which only you can read.
-  - It works on an image too, so you can try it on the copy first. In r9 `diskfs -o` and `diskfs -O` do the same to a disk that isn't in use.
-  - It ends with a look at each file, and is an error if one is still another's or open to others.
-  - If the power goes in the middle, type the same command again. Until it has ended the card has no `/adm`, and so doesn't pass for done.
-  - Done again on a card that is done, it does all of it again: passwords and groups that you have set since are then in `/adm.old` or `/adm.old1`, and no longer count.
+- Your files on the card must be given from `none` to `r9` once, by hand. Until that is done you can't write them. The steps are at the end of this page.
 - A file whose mode says that you may not write it can't be written. Today the mode is only shown. You can change the mode of your own files, with `chmod`.
 - Files that belong to somebody else, `adm`'s for example, are only as open to you as their mode says. For a repair you start `diskfs -a`, which checks nothing.
 - Nobody can give a file to another user, not even you, but with `diskfs -a`. To a group you are in, you can.
@@ -36,3 +28,24 @@ What does change for you:
 - can still use up memory, processes and the time of the machine.
 
 **What isn't protected at all:** whoever has the card in their hand reads it, as nothing on it is encrypted.
+
+## The step for your card
+
+Your files are `none`'s today, and the directories are open to everybody. One command gives the whole card to you. You type it on the PC, as r9 uses the card whenever it runs from it. Do it right before the first start of the r9 that checks permissions, and start no older r9 on the card afterwards: that checks nothing, so anybody could change the owners again.
+
+1. Halt r9, put the card into the PC, and find its name, as `checkpoints/S-69.md` says: it must be the card of 16039018496 bytes. Below it is `/dev/sdX`.
+2. Copy it, with the `dd` that is there.
+3. `cargo build -p xtask`, and then `sudo target/debug/xtask give r9 /dev/sdX`. The `sudo` is needed because a card belongs to root. This changes nothing. It prints the size, which must be that of step 1, how many files would become yours, how many others can write now, and under which name an `/adm` that is there would be kept.
+4. `sudo target/debug/xtask give --write r9 /dev/sdX` does it.
+5. Take the card out, put it in again, and type the command of step 3 once more. It must say that it would give 0 files and close 0, and name no old `/adm`. Then all is on the card.
+
+What it does:
+
+- It repairs the file system first, if a stop in the middle of a change left it so.
+- All files become yours, whoever they say they belong to, as anybody could set that. It doesn't judge what is in them: a script that somebody put into `/bin` before is yours too.
+- Nobody else can write any of them afterwards. A file or directory that was open on purpose has to be opened again with `chmod`.
+- `/adm` is made new. It has the users, the groups and the passwords, and belongs to `adm`: whoever could write there could give themselves any group, and so your files. It says that you own the machine and need no password. An `/adm` that is there is kept as `/adm.old`, which only you can read.
+- If the power goes in the middle, or it ends with an error, type the same command again. If the card is too full, it says so before it changes anything.
+- Done again later it does all of it again: passwords and groups that you have set since are then in `/adm.old` or `/adm.old1`, and no longer count.
+
+It refuses a card that is mounted on the PC. It can't see that QEMU has an image open, so don't use it on one that runs. On the copy you can try it first, without `sudo`. In r9 `diskfs -o` and `diskfs -O` do the same to a disk that isn't in use.

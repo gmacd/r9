@@ -183,7 +183,7 @@ fn check_users() {
     let say = |gave: &str, closed: &str, made: &str, end: &str| {
         let start = format!("diskfs: {IMAGE}:");
         format!(
-            "{start} {gave} 7 files and directories to r9\n\
+            "{start} {gave} 7 of 7 files and directories to r9\n\
              {start} {closed} 2 of them that others could write\n\
              {start} {made} /adm new, with r9 as the owner of the machine, \
              and the old one is called /adm.old\n{end}"
@@ -195,6 +195,11 @@ fn check_users() {
         capture(DISKFS, &["-o", "r9", IMAGE], b"").expect_ok(&would);
     }
     capture(DISKFS, &["-O", "r9", IMAGE], b"").expect_ok(&say("gave", "closed", "made", ""));
+    capture(DISKFS, &["-o", "r9", IMAGE], b"").expect_ok(&format!(
+        "diskfs: {IMAGE}: would give 0 of 7 files and directories to r9\n\
+         diskfs: {IMAGE}: would close 0 of them that others could write\n\
+         diskfs: {IMAGE}: would make /adm new, with r9 as the owner of the machine\n{end}"
+    ));
     as_ann("-s", || {
         for name in ["own", "shared", "open", "new", "adm/users", "adm/owner", "adm/keys"] {
             expect(write(&format!("/mnt/{name}"), b"ann").is_err(), "a file that was given");

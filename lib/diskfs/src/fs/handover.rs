@@ -5,9 +5,9 @@
 //! themselves any group, so an `/adm` that is there is put aside under another name and a new one is
 //! made, of a text that is only here.
 //!
-//! The new `/adm` gets its name last, in one write.  So a disk with which this was cut short has none,
-//! and doesn't pass for one that was done.  It can be done again then, and what the first time left of
-//! its own is removed.
+//! The new `/adm` gets its name last, in one write.  So once the old one is aside, a disk with which
+//! this was cut short has none, and it can be done again: what the first time left of its own is
+//! removed.  An `/adm` that is there proves nothing by itself, as it may be an old one.
 
 use alloc::{format, string::String};
 
@@ -22,8 +22,13 @@ const OLD: &str = "adm.old";
 /// The names that are tried.
 const NAMES_MAX: u32 = 1000;
 
-/// The blocks that the new files may take, with those by which the root and its pointers may grow.
-const BLOCKS_WANTED: u32 = 8;
+/// The blocks that the new files take, and those by which the root grows with its pointers if it has no
+/// place for a name.  What is left of the second after a cut isn't wanted again.
+const BLOCKS_WANTED: u32 = 3;
+const ROOT_BLOCKS_WANTED: u32 = 3;
+
+/// The file that names the machine's owner.
+const TEXT_OWNER: &str = "owner";
 
 /// The directory and what is in it.
 const FILES_WANTED: u32 = 1 + TEXTS as u32;
@@ -33,7 +38,15 @@ const TEXTS: usize = 3;
 pub const ERR_NOT_OWNER: &str = "the disk can't be given to a user of that name";
 
 /// The error for a disk without room for `/adm`.
-pub const ERR_NO_ROOM: &str = "too full: the new /adm takes up to 8 blocks and 4 files";
+pub const ERR_NO_ROOM: &str = "too full: the new /adm takes up to 6 blocks and 4 files, so \
+    remove something";
+
+/// The error for a root in which two files have one name, of those that this step uses.
+pub const ERR_TWO_NAMES: &str = "two files in the root have one name that begins with adm: serve the \
+    disk with -a and remove one";
+
+/// The error for a disk on which all names for the old `/adm` are taken.
+pub const ERR_NAMES: &str = "all names from adm.old to adm.old999 are taken: remove one";
 
 /// The error for a disk that isn't as it was written.
 pub const ERR_NOT_GIVEN: &str = "a file is still another user's, or open to others";
@@ -41,8 +54,10 @@ pub const ERR_NOT_GIVEN: &str = "a file is still another user's, or open to othe
 /// What [`Fs::hand_over`] does.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HandOver {
-    /// The files and directories that become the user's.
+    /// The files and directories of the disk, without those that this step writes.
     pub files: usize,
+    /// How many of them are somebody else's until then, or were changed last by somebody else.
+    pub others: usize,
     /// How many of them others could write, by their modes.
     pub open: usize,
     /// The new name of the `/adm` that was there, unless there was nothing of anybody's in it.
@@ -58,9 +73,9 @@ impl HandOver {
         };
         let old = self.old.as_ref();
         let old = old.map_or(String::new(), |old| format!(", and the old one is called /{old}"));
-        let HandOver { files, open, .. } = self;
+        let HandOver { files, others, open, .. } = self;
         format!(
-            "{start}{gave} {files} files and directories to {user}\n\
+            "{start}{gave} {others} of {files} files and directories to {user}\n\
              {start}{closed} {open} of them that others could write\n\
              {start}{made} /adm new, with {user} as the owner of the machine{old}\n"
         )
@@ -80,6 +95,8 @@ struct Found {
     old: String,
     /// The inodes of the files that this wrote before.
     own: Vec<u32>,
+    /// Whether the root has a place for one more name.
+    has_place: bool,
 }
 
 impl<D: Device> Fs<D> {
@@ -118,7 +135,10 @@ impl<D: Device> Fs<D> {
         let own = self.make_adm(user, &found.unfinished, by)?;
         self.check_given(user, &own)?;
         self.rename(own[0], GROUPS[0], by)?;
-        Ok(plan)
+        let is_whole = self.look_up(GROUPS[0])? == Some(own[0])
+            && self.find_own(own[0], user, &mut Vec::new())?
+            && matches!(self.find_groups()?, (Some(_), true));
+        if is_whole { Ok(plan) } else { Err(ERR_NOT_GIVEN) }
     }
 
     fn plan(&mut self, user: &str) -> Result<(Found, HandOver), &'static str> {
@@ -128,19 +148,23 @@ impl<D: Device> Fs<D> {
         let found = self.find_adm(user)?;
         let mut plan = HandOver::default();
         let (mut free, mut blocks) = (0, self.free);
-        for ino in ROOT_INO..self.layout.inodes {
-            let inode = self.read_inode(ino)?;
+        self.each_inode(|ino, inode| {
             if !inode.is_used {
                 free += 1;
             } else if found.own.contains(&ino) {
                 free += 1;
                 blocks += blocks_in(inode.length);
             } else {
+                let is_users = |name: &Owner| name.as_str() == user;
                 plan.files += 1;
+                plan.others +=
+                    usize::from(![inode.uid, inode.gid, inode.muid].iter().all(is_users));
                 plan.open += usize::from(inode.mode & OTHERS_WRITE != 0);
             }
-        }
-        if free < FILES_WANTED || blocks < BLOCKS_WANTED {
+            Ok(())
+        })?;
+        let wanted = BLOCKS_WANTED + if found.has_place { 0 } else { ROOT_BLOCKS_WANTED };
+        if free < FILES_WANTED || blocks < wanted {
             return Err(ERR_NO_ROOM);
         }
         plan.old = found.adm.filter(|&(_, is_own)| !is_own).map(|_| found.old.clone());
@@ -148,17 +172,17 @@ impl<D: Device> Fs<D> {
     }
 
     fn find_adm(&mut self, user: &str) -> Result<Found, &'static str> {
-        let texts = texts(user);
+        let has_place = self.look_at_root()?;
         let mut own = Vec::new();
         let adm = match self.look_up(GROUPS[0])? {
-            Some(id) => Some((id, self.find_own(id, &texts, &mut own)?)),
+            Some(id) => Some((id, self.find_own(id, user, &mut own)?)),
             None => None,
         };
         let (mut begun, mut unfinished) = (None, None);
         for name in names(UNFINISHED) {
             begun = self.look_up(&name)?;
             let is_free = match begun {
-                Some(id) => self.find_own(id, &texts, &mut own)?,
+                Some(id) => self.find_own(id, user, &mut own)?,
                 None => true,
             };
             if is_free {
@@ -173,8 +197,28 @@ impl<D: Device> Fs<D> {
                 break;
             }
         }
-        let (unfinished, old) = (unfinished.ok_or(ERR_EXISTS)?, old.ok_or(ERR_EXISTS)?);
-        Ok(Found { adm, begun, unfinished, old, own })
+        let (unfinished, old) = (unfinished.ok_or(ERR_NAMES)?, old.ok_or(ERR_NAMES)?);
+        Ok(Found { adm, begun, unfinished, old, own, has_place })
+    }
+
+    /// Fail if two entries of the root have one name that begins as [`GROUPS`] does, which no change of
+    /// a file makes, and give whether there is a place for one more name.
+    fn look_at_root(&mut self) -> Result<bool, &'static str> {
+        let root = self.read_inode(ROOT_INO)?;
+        let mut has_place = false;
+        for at in 0..blocks_in(root.length) * SLOTS {
+            let Some(entry) = self.read_entry(&root, at)? else {
+                has_place = true;
+                continue;
+            };
+            let name = entry.name();
+            if name.starts_with(GROUPS[0])
+                && self.find(&root, Want::Name(name))?.entry.is_none_or(|(first, _)| first != at)
+            {
+                return Err(ERR_TWO_NAMES);
+            }
+        }
+        Ok(has_place)
     }
 
     /// The file `name` of the root, if there is one.
@@ -185,18 +229,21 @@ impl<D: Device> Fs<D> {
         }
     }
 
-    /// Whether `dir` is a directory with nothing but files of `texts`, or the beginnings of those.  Then
-    /// its inode and theirs are added to `own`.
-    fn find_own(
-        &mut self,
-        dir: Id,
-        texts: &[Text; TEXTS],
-        own: &mut Vec<u32>,
-    ) -> Result<bool, &'static str> {
+    /// Whether `dir` is a directory with nothing but what this writes, for `user` or whoever its file of
+    /// the machine's owner names, or the beginnings of that.  Then its inode and those of its files are
+    /// added to `own`.  What can't be read isn't.
+    fn find_own(&mut self, dir: Id, user: &str, own: &mut Vec<u32>) -> Result<bool, &'static str> {
         let (ino, inode) = self.inode(dir)?;
         if !inode.is_dir() {
             return Ok(false);
         }
+        let mut data = [0; 128];
+        let named = match self.walk(dir, TEXT_OWNER) {
+            Ok(id) => self.read(id, 0, &mut data).unwrap_or(0),
+            Err(_) => 0,
+        };
+        let named = core::str::from_utf8(&data[..named]).ok().and_then(|text| text.split_once(' '));
+        let texts = texts(named.map_or(user, |(name, _)| name));
         let mut found = Vec::new();
         found.push(ino);
         for at in 0..blocks_in(inode.length) * SLOTS {
@@ -209,8 +256,8 @@ impl<D: Device> Fs<D> {
             if file.length > text.len() as u64 || len > data.len() {
                 return Ok(false);
             }
-            let count = self.read(file.id(entry.ino), 0, &mut data[..len])?;
-            if count != len || !text.as_bytes().starts_with(&data[..len]) {
+            let count = self.read(file.id(entry.ino), 0, &mut data[..len]);
+            if count != Ok(len) || !text.as_bytes().starts_with(&data[..len]) {
                 return Ok(false);
             }
             found.push(entry.ino);
@@ -278,13 +325,26 @@ impl<D: Device> Fs<D> {
 
     /// Fail unless each file is the user's, or `adm`'s if it is one of `own`, and closed to others.
     fn check_given(&mut self, user: &str, own: &[Id]) -> Result<(), &'static str> {
-        for ino in ROOT_INO..self.layout.inodes {
-            let inode = self.read_inode(ino)?;
+        self.each_inode(|ino, inode| {
             let whose = if own.contains(&inode.id(ino)) { KEEPER } else { user };
             let is_right = inode.mode & OTHERS_WRITE == 0
                 && [inode.uid, inode.gid, inode.muid].iter().all(|name| name.as_str() == whose);
-            if inode.is_used && !is_right {
-                return Err(ERR_NOT_GIVEN);
+            if inode.is_used && !is_right { Err(ERR_NOT_GIVEN) } else { Ok(()) }
+        })
+    }
+
+    /// Do `f` with each inode and its number, by one read for each block of them.
+    fn each_inode(
+        &mut self,
+        mut f: impl FnMut(u32, &Inode) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let mut block = [0; BLOCK];
+        for first in (0..self.layout.inodes).step_by(BLOCK / INODE_LEN) {
+            self.dev.read(self.layout.inode_place(first).0, &mut block)?;
+            for (ino, bytes) in (first..).zip(block.as_chunks::<INODE_LEN>().0) {
+                if (ROOT_INO..self.layout.inodes).contains(&ino) {
+                    f(ino, &Inode::decode(bytes, &self.layout)?)?;
+                }
             }
         }
         Ok(())
@@ -299,7 +359,7 @@ fn names(name: &str) -> impl Iterator<Item = String> {
 /// The files of the new `/adm` of a machine that is `user`'s.
 fn texts(user: &str) -> [Text; TEXTS] {
     [
-        ("owner", format!("{user} nologin\n"), 0o644),
+        (TEXT_OWNER, format!("{user} nologin\n"), 0o644),
         (GROUPS[1], format!("1:{KEEPER}:{KEEPER}:\n2:{user}:{user}:\n"), 0o644),
         ("keys", String::new(), 0o600),
     ]

@@ -164,7 +164,7 @@ fn hand_over(file: &str, user: &str, is_done: bool) -> Result<(), Error> {
         if is_done { fs.hand_over(user, Clock::open().now())? } else { fs.plan_hand_over(user)? };
     let start = format!("diskfs: {file}: ");
     if needs_repair {
-        libr9::println!("{start}would repair the file system first");
+        libr9::println!("{start}would repair the file system first, which may change the numbers");
     }
     libr9::print!("{}", does.describe(&start, user, is_done));
     if !is_done {

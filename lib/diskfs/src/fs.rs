@@ -7,7 +7,7 @@ use ninep::{DMAPPEND, DMDIR, DMTMP, Qid, Stat};
 
 mod handover;
 
-pub use handover::{ERR_NO_ROOM, ERR_NOT_GIVEN, ERR_NOT_OWNER, HandOver};
+pub use handover::{ERR_NAMES, ERR_NO_ROOM, ERR_NOT_GIVEN, ERR_NOT_OWNER, ERR_TWO_NAMES, HandOver};
 
 use crate::file::Bitmap;
 use crate::layout::*;

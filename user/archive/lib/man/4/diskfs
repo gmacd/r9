@@ -81,9 +81,13 @@ and of the user, no passwords, and the user as the owner of the machine, who nee
 One that is there gets a new name, which is printed, and only the user can read it.
 The disk is repaired first, and isn't served meanwhile or after.
 Copy it before.
-If the power goes in the middle there is no
-.BR /adm ,
-and the same command does the rest.
+If the power goes in the middle, the same command does the rest.
+When all is done
+.B -o
+says that 0 files would be given and closed.
+An
+.B /adm
+that is there says nothing by itself, as it may be an old one.
 Done again later it does all of it again, so
 .B /adm
 has no passwords then.
