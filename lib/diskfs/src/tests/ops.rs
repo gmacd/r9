@@ -1,7 +1,7 @@
 //! Each operation and each limit.
 
 use super::*;
-use crate::fs::{ERR_OPEN_GROUPS, GROUPS_MAX};
+use crate::fs::{ERR_OLD_GROUPS, ERR_OPEN_GROUPS, GROUPS_MAX};
 use crate::layout::{BITS, DIRECT, FANOUT, FILE_BLOCKS, Inode, SLOTS, SUPER};
 use crate::tests::disk::ERR_DISK;
 use fileserver::Groups;
@@ -780,29 +780,78 @@ fn list_ann(fs: &mut Fs<Disk>, dir: Id, name: &str) -> Id {
     id
 }
 
-/// A list that everybody could have written, or put there, gives no groups until that is mended, and
-/// each is said once.
+std::thread_local! {
+    /// What was said of the list of groups.
+    static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A list that somebody else than `adm` and the root's owner could have written, or put there, gives
+/// no groups and no leaders until that is mended, and is said once.
 #[test]
-fn groups_that_everybody_can_change_do_not_count() {
-    std::thread_local!(static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) });
+fn groups_that_others_can_change_do_not_count() {
     let mut fs = new_fs(400);
     fs.set_report(|text| SAID.with_borrow_mut(|said| said.push(text.to_string())));
-    let has = |groups: Option<Groups>| groups.map(|groups| groups.has_member("dev", "ann"));
     let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
     let users = list_ann(&mut fs, adm, "users");
-    assert_eq!(fs.new_groups().map(has), Ok(Some(true)));
-    for (id, open, closed) in [
-        (ROOT, DMDIR | 0o777, DMDIR | 0o755),
-        (adm, DMDIR | 0o757, DMDIR | 0o755),
-        (users, 0o646, 0o664),
-    ] {
-        fs.wstat(id, &Stat { mode: open, ..wanted() }, BY).unwrap();
-        assert_eq!(fs.new_groups().map(has), Ok(Some(false)));
-        assert_eq!(fs.new_groups().map(has), Ok(None));
-        fs.wstat(id, &Stat { mode: closed, ..wanted() }, BY).unwrap();
-        assert_eq!(fs.new_groups().map(has), Ok(Some(true)));
+    let mode = |mode| Stat { mode, ..wanted() };
+    let uid = |uid| Stat { uid, ..wanted() };
+    let muid = |muid| Stat { muid, ..wanted() };
+    let all = |uid| Stat { uid, muid: uid, ..wanted() };
+    let good = [(ROOT, all("glenda")), (adm, all("adm")), (users, all("adm"))];
+    for (id, stat) in good {
+        fs.wstat(id, &stat, BY).unwrap();
     }
-    assert_eq!(SAID.take(), [ERR_OPEN_GROUPS; 3]);
+    let has = |groups: Option<Groups>| {
+        groups.map(|groups| (groups.has_member("dev", "ann"), groups.has_leader("eve", "eve")))
+    };
+    assert_eq!(fs.new_groups().map(has), Ok(Some((true, true))));
+    for (id, bad, back) in [
+        (ROOT, mode(DMDIR | 0o757), mode(DMDIR | 0o755)),
+        (ROOT, mode(DMDIR | 0o775), mode(DMDIR | 0o755)),
+        (adm, mode(DMDIR | 0o757), mode(DMDIR | 0o755)),
+        (adm, mode(DMDIR | 0o775), mode(DMDIR | 0o755)),
+        (users, mode(0o646), mode(0o644)),
+        (users, mode(0o664), mode(0o644)),
+        (ROOT, uid("none"), uid("glenda")),
+        (adm, uid("eve"), uid("glenda")),
+        (adm, uid("none"), uid("adm")),
+        (users, uid("eve"), uid("glenda")),
+        (users, uid("none"), uid("adm")),
+        (users, muid("eve"), muid("glenda")),
+        (users, muid("none"), muid("adm")),
+    ] {
+        fs.wstat(id, &bad, BY).unwrap();
+        assert_eq!(fs.new_groups().map(has), Ok(Some((false, false))), "{bad:?}");
+        assert_eq!(fs.new_groups().map(has), Ok(None));
+        assert_eq!(SAID.take(), [ERR_OPEN_GROUPS]);
+        fs.wstat(id, &back, BY).unwrap();
+        assert_eq!(fs.new_groups().map(has), Ok(Some((true, true))), "{back:?}");
+    }
+}
+
+/// When the disk fails to read, the groups stay as they were, which is said once, and the next look
+/// that can reads them.
+#[test]
+fn groups_that_cannot_be_read_stay() {
+    let mut fs = new_fs(400);
+    fs.set_report(|text| SAID.with_borrow_mut(|said| said.push(text.to_string())));
+    let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
+    list_ann(&mut fs, adm, "users");
+    let table = fs.layout().table;
+    let used: Vec<u32> =
+        (table..fs.dev.count).filter(|&at| fs.dev.block(at) != [0; BLOCK]).collect();
+    let failed = used.iter().filter(|&&at| {
+        fs.dev.failing.insert(at);
+        fs.known_groups = None;
+        let groups = fs.new_groups();
+        fs.dev.failing.remove(&at);
+        groups.is_err_and(|err| err == ERR_DISK)
+    });
+    assert!(failed.count() >= 5, "the inodes, two directories and the list");
+    assert_eq!(SAID.take(), [ERR_OLD_GROUPS]);
+    fs.known_groups = None;
+    let groups = fs.new_groups().unwrap().unwrap();
+    assert!(groups.has_member("dev", "ann"));
 }
 
 /// All files of some users and groups go to another, those of the others stay, and doing it again

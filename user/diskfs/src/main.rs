@@ -19,9 +19,11 @@
 //!
 //! A request is granted by the owner, the group and the mode of a file, as `fileserver` says.  Who is
 //! in which group is in `/adm/users` of the same disk, which is read when it has changed and somebody
-//! mounts.  Without it each user is alone in the group of their own name.  So it is when the list can't
-//! be used, or when everybody can write it, `/adm` or the root, as anybody could give themselves a
-//! group then.  That is said once.
+//! mounts.  Without it each user is alone in the group of their own name.  A list that can't be used
+//! counts for nothing, and nobody leads a group then.  Nor is one used that others could have
+//! written, as anybody could give themselves a group: the root, `/adm` and the list must not be open
+//! to others or the group to write, and the last two, and the last change of the list, must be of
+//! `adm` or the owner of the root.  What is wrong is said at the console.
 //! With `-a` nothing is refused for a lack of permission, and the owner of a file can be set, to put
 //! a file system in order.
 //!
