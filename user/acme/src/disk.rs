@@ -71,8 +71,10 @@ impl Surface for Picture<'_> {
     }
 }
 
-/// Make a file, without the mark for temporary ones if its server doesn't take that.
+/// Make a file, without the mark for temporary ones if its server doesn't take that or this user
+/// couldn't take it off again.
 fn create(path: &str, mode: u32) -> Result<File, Error> {
+    let mode = if libr9::may_unmark() { mode } else { mode & !libr9::DMTMP };
     File::create(path, libr9::OWRITE, mode).or_else(|err| {
         if mode & libr9::DMTMP == 0 {
             return Err(err);

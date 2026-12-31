@@ -727,3 +727,10 @@ changes with the cache and without, and the disk gets the same writes in the sam
 1 MB holds the largest programs nearly whole. 16 blocks would do for the saves, and 256 also keep a program that is started again. When 256 would leave less than 512 KB of the machine's memory the server takes half, and so on down to 16 or none. The kernel ends the processes that are kept after a fault when memory runs out, and to look for room can bring that about; they are meant to give way.
 
 Not chosen: writes that are put off, as Plan 9's servers do, which lose what was said to be saved; and to read ahead, which is looked at again with the board's figures.
+
+## 121. What decision 152 means for a wrong clock and for a lone file
+
+2026-12-31, S-90 and S-91. Two things that the choices in 152 left open.
+
+- The time of the last access. The Pi has no clock of its own and starts in 1970, so a file's times often lie in the future. A last change that is later than the clock doesn't count as a change since the last access, as it would then count at each read. A last access that is more than a day off, before or after the clock, is written anew. So a file with times in the future has one write at the first read, and no more for a day.
+- Unfinished files. `diskfs -r` removes one only if there is a file of the name that it was to get. Else it may be the only whole copy, and stays. The user `none` can't take the mark off, so their files don't have it.

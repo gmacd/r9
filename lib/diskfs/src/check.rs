@@ -5,7 +5,7 @@ use core::fmt;
 
 use crate::fs::read_layout;
 use crate::layout::*;
-use crate::{ASIDE, BLOCK, Block, Device, ERR_DAMAGED, ERR_SCRATCH, is_unfinished};
+use crate::{ASIDE, BLOCK, Block, Device, ERR_DAMAGED, ERR_SCRATCH, unfinished};
 
 /// One thing that is wrong.  Files are given by the number of their inode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -420,7 +420,7 @@ impl<D: Device> Checker<'_, D> {
                 }
             };
             self.marks[dir as usize] |= FULL;
-            if entry.name().ends_with(ASIDE) || is_unfinished(entry.name()) {
+            if entry.name().ends_with(ASIDE) || unfinished(entry.name()).is_some() {
                 self.summary.aside.add(dir);
             }
             let ino = entry.ino;

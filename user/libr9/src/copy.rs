@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::{Error, File, NewFile, OREAD, OwnedStat, path, path_stat, report};
+use crate::{DMTMP, Error, File, NewFile, OREAD, OwnedStat, path, path_stat, report};
 
 /// The path of the file at fault, and what went wrong with it.
 pub type Fault<'a> = (&'a str, Error);
@@ -97,7 +97,8 @@ pub struct Copying<'a> {
 }
 
 impl<'a> Copying<'a> {
-    /// Open `source`, and start a file for `dest` with its mode, or that of a file that is there.
+    /// Open `source`, and start a file for `dest` with its mode, but for the mark of a temporary
+    /// one, or with that of a file that is there.
     /// A directory as either is refused, and so are two paths of one file, as far as
     /// [`may_be_one`] can tell.
     pub fn start(source: &'a str, dest: &'a str) -> Result<Copying<'a>, Fault<'a>> {
@@ -114,8 +115,9 @@ impl<'a> Copying<'a> {
             }
         }
         let input = File::open(source, OREAD).map_err(|err| (source, err))?;
-        let output = NewFile::create(dest, stat.mode).map_err(|err| (dest, err))?;
-        Ok(Copying { source, dest, input, output, mode: stat.mode })
+        let mode = stat.mode & !DMTMP;
+        let output = NewFile::create(dest, mode).map_err(|err| (dest, err))?;
+        Ok(Copying { source, dest, input, output, mode })
     }
 
     /// Whether there was no file at the target.

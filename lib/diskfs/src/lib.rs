@@ -130,13 +130,13 @@ pub use layout::{BLOCKS_MIN, BLOCKS_PER_INODE, FILE_MAX, Layout, NAME_MAX, OWNER
 /// file gets its name back from [`Fs::settle`] when that was cut short.
 pub const ASIDE: &str = ".~old";
 
-/// Whether `name` is of the form that `libr9` and `acme` give a new file until it takes another's
-/// place, `name.~PID.N`.
-pub fn is_unfinished(name: &str) -> bool {
+/// The name that a new file is to get, if `name` is of the form that `libr9` and `acme` give it
+/// until it takes another's place: `name.~PID.N`.
+pub fn unfinished(name: &str) -> Option<&str> {
     let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    let Some((whose, numbers)) = name.rsplit_once(".~") else { return false };
-    let numbers = numbers.split_once('.');
-    !whose.is_empty() && numbers.is_some_and(|(pid, count)| is_number(pid) && is_number(count))
+    let (whose, numbers) = name.rsplit_once(".~")?;
+    let (pid, count) = numbers.split_once('.')?;
+    (!whose.is_empty() && is_number(pid) && is_number(count)).then_some(whose)
 }
 
 /// The bytes of a block.

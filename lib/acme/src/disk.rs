@@ -157,7 +157,9 @@ impl Disk {
     fn place_as(&mut self, path: &str, name: &str, mode: u32) -> Result<(), Reason> {
         let id = self.file(path).map(|file| file.id);
         self.rename(path, name)?;
-        self.files.values_mut().find(|file| Ok(file.id) == id).unwrap().mode = mode;
+        if mode != Stat::unchanged().mode {
+            self.files.values_mut().find(|file| Ok(file.id) == id).unwrap().mode = mode;
+        }
         Ok(())
     }
 
@@ -188,6 +190,16 @@ impl Disk {
             self.put(path, 0o644, bytes);
         }
         result
+    }
+
+    /// As `diskfs -r` does it with the file `/d/f`.
+    fn settle(&mut self) {
+        if let Some(old) = self.files.remove("/d/f.~old") {
+            self.files.entry("/d/f".into()).or_insert(old);
+        }
+        let is_there = self.files.contains_key("/d/f");
+        self.files
+            .retain(|path, file| !is_there || !path.ends_with(".~0.1") || file.mode & DMTMP == 0);
     }
 
     /// As `libr9` does it.
@@ -734,7 +746,7 @@ fn no_step_that_fails_loses_a_text() {
 #[test]
 fn no_kill_loses_both_texts() {
     let is_there = |mut user: User, _, case: &str| {
-        user.disk.files.retain(|path, file| !path.ends_with(".~0.1") || file.mode & DMTMP == 0);
+        user.disk.settle();
         let mut texts = user.disk.files.values().map(|file| &file.bytes[..]);
         assert!(texts.any(|text| text == b"old\n" || text == NEW.as_bytes()), "{case}");
     };
@@ -757,6 +769,48 @@ fn no_kill_loses_both_texts() {
         };
         at_each_step(union, "killed", true, is_there);
     }
+}
+
+/// The text of a file that isn't there yet is in some file after a kill, from when it was whole.
+#[test]
+fn no_kill_loses_a_new_file() {
+    let make = || {
+        let mut user = User::new(&[]);
+        let id = user.open("f");
+        (user, id)
+    };
+    let look = |mut user: User, _, case: &str| {
+        let is_whole =
+            |user: &User| user.disk.files.values().any(|file| file.bytes == NEW.as_bytes());
+        let was_whole = is_whole(&user);
+        user.disk.settle();
+        assert_eq!(is_whole(&user), was_whole, "{case}");
+    };
+    at_each_step(make, "killed", true, look);
+}
+
+/// The new file has the mark while it is written.  When that can't be taken off, nothing is written
+/// in place, and where both files are left the message says that the new one won't stay.
+#[test]
+fn a_mark_that_stays_is_told_of() {
+    let (mut user, id) = with_faults(NO_RENAME);
+    user.disk.faults.push(("mode /d/f.~0.1", "disk error"));
+    user.disk.faults.push(("remove /d/f.~0.1", "disk error"));
+    user.disk.file("/d/f").unwrap().mode = 0o644;
+    user.edit(id, NEW);
+    user.run(id, "Put");
+    assert_eq!(user.disk.files["/d/f.~0.1"].mode, DMTMP | 0o644);
+    assert_eq!(user.disk.said("/d/f"), "old\n");
+    let (mut user, id) = with_faults(&[
+        ("rename /d/f.~0.1", "disk error"),
+        ("rename /d/f.~old", "no"),
+        ("mode /d/f.~0.1", "no"),
+    ]);
+    user.disk.file("/d/f").unwrap().mode = 0o644;
+    user.edit(id, NEW);
+    user.run(id, "Put");
+    let said = user.errors("/d");
+    assert!(said.ends_with("new one /d/f.~0.1, until the machine starts again\n"), "{said}");
 }
 
 #[test]
