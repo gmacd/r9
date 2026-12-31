@@ -91,12 +91,12 @@ pub use env::{getenv, putenv};
 pub use error::{exits, fail, last_error, quiet, report, reported, usage};
 pub use file::{
     ERR_OTHERS_POST, File, TIME, file_number, finish_replace, is_host_owner, open_post, own_user,
-    path_bind, path_chdir, path_current, path_mount, path_remove, path_replace, path_stat,
-    path_unmount, path_wstat,
+    path_bind, path_chdir, path_current, path_mount, path_remove, path_replace, path_replace_with,
+    path_stat, path_unmount, path_wstat,
 };
 pub use input::{Input, each_input};
-pub use newfile::{NewFile, remove_unfinished, replace_file};
-pub use ninep::{DMAPPEND, DMDIR, DMMOUNT, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
+pub use newfile::{NewFile, may_unmark, remove_unfinished, replace_file};
+pub use ninep::{DMAPPEND, DMDIR, DMMOUNT, DMTMP, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use note::on_note;
 pub use output::Output;
 pub use process::{

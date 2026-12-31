@@ -159,6 +159,7 @@ use core::ops::Range;
 use command::{ERR_BOUND, ERR_ELSEWHERE, ERR_NOMEM, Error as Reason, OwnedStat};
 use edittext::Patterns;
 use input::{Key, Pointer};
+use ninep::{DMTMP, Stat};
 
 use crate::body::BodyId;
 use crate::commands::{Commands, Job};
@@ -268,14 +269,16 @@ pub trait Files {
     /// Find out whether a file that is there may be written.
     fn check_writable(&mut self, path: &str) -> Result<(), Reason>;
     /// Make a file with these permissions, or empty the one that is there, and write the
-    /// pieces to it, one after the other.
+    /// pieces to it, one after the other.  [`DMTMP`] in `mode` is left out where the server doesn't
+    /// take it.
     fn write(&mut self, path: &str, mode: u32, pieces: [&[u8]; 2]) -> Result<(), Reason>;
     /// Do as [`write`](Files::write) with the pieces that `give` gives, one after the other.
     fn write_by(&mut self, path: &str, mode: u32, give: &mut Give) -> Result<(), Reason>;
     fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Reason>;
-    /// Put the file `new` in the place of `path`, both in one directory.  It is [`ERR_BOUND`] or
+    /// Put the file `new` in the place of `path`, both in one directory, and give it `mode` with the
+    /// name, unless that is the one of [`Stat::unchanged`].  It is [`ERR_BOUND`] or
     /// [`ERR_ELSEWHERE`], and nothing is changed, when their paths don't lead there.
-    fn replace(&mut self, path: &str, new: &str) -> Result<(), Reason>;
+    fn replace(&mut self, path: &str, new: &str, mode: u32) -> Result<(), Reason>;
     fn remove(&mut self, path: &str) -> Result<(), Reason>;
 }
 
@@ -354,6 +357,8 @@ enum Unsaved {
     Damaged(Reason, Option<String>),
     /// Maybe nothing of its name, but the new file.
     Aside(Reason, String),
+    /// The new text, which may not be on the disk yet.
+    Placed(Reason),
 }
 
 /// What is said of a save that didn't go as it should, and where the text is then.  `held` says it
@@ -366,6 +371,7 @@ fn told(path: &str, result: Result<Saved, Unsaved>, held: &str) -> Option<String
         Err(Unsaved::Damaged(why, Some(new))) => {
             format!("{why}; the file is damaged, and the whole text is in {new}")
         }
+        Err(Unsaved::Placed(why)) => format!("{why}; the new text may not be on the disk yet"),
         Err(Unsaved::Damaged(why, None)) => format!("{why}{held}"),
         Err(Unsaved::Aside(why, new)) => format!(
             "{why}; if there is no such file now, the old one is {path}{ASIDE} and the new one \
@@ -386,6 +392,12 @@ fn free(
         }
     }
     Err("there are too many files like it".into())
+}
+
+/// Take the mark off a new file, if it has it, so that it stays after a loss of power.
+fn unmark(new: &str, files: &mut impl Files) -> Result<(), Reason> {
+    let mode = patiently(|| files.stat(new))?.mode;
+    if mode & DMTMP == 0 { Ok(()) } else { patiently(|| files.set_mode(new, mode & !DMTMP)) }
 }
 
 /// The path for a new file beside `path`, which no other living program makes.
@@ -936,7 +948,10 @@ impl Session {
         if let Ok(stat) = files.stat(path) {
             self.know(id, path, &stat);
         }
-        let Err(Unsaved::Damaged(why, _) | Unsaved::Aside(why, _)) = result else { return Ok(()) };
+        let Err(Unsaved::Damaged(why, _) | Unsaved::Aside(why, _) | Unsaved::Placed(why)) = result
+        else {
+            return Ok(());
+        };
         Err(Fault { end: DAMAGED, ..with(path)(why) })
     }
 
@@ -958,7 +973,9 @@ impl Session {
         Ok(old)
     }
 
-    /// Save a text as the file `path`, which was `old`.
+    /// Save a text as the file `path`, which was `old`.  The new file has [`DMTMP`] until it has the
+    /// name, so that `diskfs -r` can remove one that a loss of power left, but not where it may be
+    /// the only whole copy.
     fn save(
         &mut self,
         source: Source,
@@ -973,7 +990,7 @@ impl Session {
             Source::Dump(bytes) => bytes.len(),
         };
         let written = new.as_ref().map_err(|why| *why).and_then(|new| {
-            self.write(source, new, whole.clone(), old, files)?;
+            self.write(source, new, whole.clone(), old, DMTMP, files)?;
             Ok(new.as_str())
         });
         let result = match &written {
@@ -986,6 +1003,12 @@ impl Session {
                 .write_in_place(source, path, whole, old, written.ok(), files)
                 .map(|()| Saved::InPlace(why)),
             Err(unsaved) => Err(unsaved),
+        };
+        let result = match result {
+            Err(Unsaved::Aside(why, new)) if unmark(&new, files).is_err() => {
+                Err(Unsaved::Aside(why, format!("{new}, until the machine starts again")))
+            }
+            result => result,
         };
         if let Ok(new) = &new
             && !matches!(result, Err(Unsaved::Aside(..) | Unsaved::Damaged(_, Some(_))))
@@ -1013,7 +1036,10 @@ impl Session {
     ) -> Result<(), Unsaved> {
         let version = |stat: Option<OwnedStat>| stat.as_ref().map(Version::of);
         let before = version(stat(path, files)?);
-        let Err(why) = self.write(source, path, range, old, files) else { return Ok(()) };
+        if let Some(new) = beside {
+            unmark(new, files)?;
+        }
+        let Err(why) = self.write(source, path, range, old, 0, files) else { return Ok(()) };
         let is_same = stat(path, files).is_ok_and(|now| version(now) == before);
         Err(if is_same {
             Unsaved::Whole(why)
@@ -1022,7 +1048,9 @@ impl Session {
         })
     }
 
-    /// Have the file `new`, which was just written, take the place of `path`.
+    /// Have the file `new`, which was just written, take the place of `path`.  If that fails with
+    /// the file in its place, the mode is set once more, which also has the server bring the name to
+    /// its disk.
     fn replace(
         &mut self,
         source: Source,
@@ -1032,19 +1060,22 @@ impl Session {
         files: &mut impl Files,
     ) -> Result<(), Unsaved> {
         let made = files.stat(new)?;
-        if let Some(old) = old
-            && made.mode != old.mode
-        {
-            files.set_mode(new, old.mode)?;
+        let mark = made.mode & DMTMP;
+        let mode = old.map_or(made.mode, |old| old.mode) & !DMTMP;
+        if made.mode != mode | mark {
+            files.set_mode(new, mode | mark)?;
         }
         if let Source::Body(id) = source
             && let Some(now) = stat(path, files)?
         {
             self.check_known(id, path, &now)?;
         }
-        let Err(why) = files.replace(path, new) else { return Ok(()) };
+        let mode = if mark == 0 { Stat::unchanged().mode } else { mode };
+        let Err(why) = files.replace(path, new, mode) else { return Ok(()) };
         match (stat(path, files), old) {
-            (Ok(Some(now)), _) if now.is_same_file(&made) => Ok(()),
+            (Ok(Some(now)), _) if now.is_same_file(&made) => {
+                files.set_mode(path, mode).map_err(Unsaved::Placed)
+            }
             (Ok(Some(now)), Some(old)) if now.is_same_file(old) => {
                 if let Source::Body(id) = source
                     && (now.length, now.mtime) == (old.length, old.mtime)
@@ -1058,20 +1089,22 @@ impl Session {
         }
     }
 
-    /// Write `range` of a text to a file, with the permissions of `old` if it is a new one.
+    /// Write `range` of a text to a file, with the permissions of `old` and `mark` if it is a new
+    /// one.
     fn write(
         &self,
         source: Source,
         path: &str,
         range: Range<usize>,
         old: Option<&OwnedStat>,
+        mark: u32,
         files: &mut impl Files,
     ) -> Result<(), Reason> {
         let (pieces, mode) = match source {
             Source::Body(id) => (self.editor.text(TextId::Body(id))?.slices(range), NEW_MODE),
             Source::Dump(bytes) => ([&bytes[range], &b""[..]], DUMP_MODE),
         };
-        files.write(path, old.map_or(mode, |old| old.mode & PERMISSIONS), pieces)
+        files.write(path, mark | old.map_or(mode, |old| old.mode & PERMISSIONS), pieces)
     }
 
     fn put_all(&mut self, files: &mut impl Files) {

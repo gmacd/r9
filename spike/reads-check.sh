@@ -3,7 +3,7 @@
 # usage: reads-check.sh
 # Starting a program of 270 KB for the first time may read each of its blocks once, starting it
 # again may read none, and neither may saving a file over an old one, which has a limit for its
-# writes too.  QEMU's trace has the requests.  They are counted and not timed, so a busy host
+# writes too.  The start that reads none writes only the shell's history.  QEMU's trace has the requests.  They are counted and not timed, so a busy host
 # changes nothing.
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -67,7 +67,7 @@ await "init: starting rc"
 run "the first command" "sed 200q /rc/bin/powertest >/tmp/file" 60 16
 # Its 66 blocks, the pointers to them, and what leads to it.
 run "a program" "cat /n/disk/program >/tmp/copy" 72 6
-run "the same again" "cat /n/disk/program >/tmp/copy" 0 6
+run "the same again" "cat /n/disk/program >/tmp/copy" 0 2
 run "a new file" "cp /tmp/file \$home/file" 8 12
 run "a file over it" "cp /tmp/file \$home/file" 0 22
 kill $pid
