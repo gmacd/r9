@@ -59,10 +59,17 @@ impl<'a> Layout<'a> {
     }
 
     /// The segments of the program.
+    #[cfg(test)]
     pub(super) fn own(&self) -> &'a Segments {
         self.own
     }
 
+    /// How many bytes it has that no other space has, but for pages of a fork.
+    pub(super) fn own_size(&self) -> usize {
+        self.own.iter().chain(self.stacks).map(Segment::size).sum()
+    }
+
+    /// All segments.
     pub(super) fn iter(&self) -> impl Iterator<Item = &'a Segment> + Clone + use<'a> {
         let attached = self.attached.iter().map(|held| &held.segment);
         self.own.iter().chain(attached).chain(self.stacks)

@@ -1083,14 +1083,14 @@ pub fn is_user_page(addr: usize) -> bool {
     unsafe { arch_is_user_page(addr) }
 }
 
-/// Copy from the user address `addr` into `dst`, until a fault.  The running process's address space
-/// is loaded.  The machine allows the copy what it allows the program.
+/// Copy from the user address `addr` into `dst`, until a fault.  The address is in the space
+/// that is loaded.  The machine allows the copy what it allows the program.
 pub fn user_copy_in(addr: usize, dst: &mut [u8]) -> Copied {
     // SAFETY: the slice names the bytes this may write, and a fault on user memory ends the copy.
     unsafe { arch_user_copy_in(addr, dst.as_mut_ptr(), dst.len()) }
 }
 
-/// Copy `src` to the user address `addr`, until a fault.  The running process's address space is
+/// Copy `src` to the user address `addr`, until a fault.  The address is in the space that is
 /// loaded.  The machine allows the copy what it allows the program.
 pub fn user_copy_out(addr: usize, src: &[u8]) -> Copied {
     // SAFETY: the slice names the bytes this reads, and a fault on user memory ends the copy.

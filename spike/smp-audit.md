@@ -63,7 +63,7 @@ Sleeping locks inside each other:
 | Lock | Guards | IRQ | Longest hold |
 |---|---|---|---|
 | `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack; a copy of 4 KiB out of another space, with two changes of the root table; a write of 4 KiB into another space, with the copy of a page and its cache work besides; a wait for `entries` before either |
-| `layout` | where the segments of a space are, what is attached, and its text | no | a walk of the 40 that can be attached; leaf |
+| `layout` | where the segments of a space are, what is attached, its stacks, and its text | no | a walk of the 176 there can be, 128 of them stacks; to find a place, up to that number squared, by one that attaches or starts a member; leaf |
 | `entries`, one for each space | the entries of its page tables | no | 64 pages unmapped or forked, each with a flush on all CPUs, or mapped, each cleared first; a write to text, with the copy of a page and its cache work. A CPU that waits has interrupts masked for as long |
 | `texts` | the table of shared texts | no | a walk; leaf |
 | `crashes` | the records of the last 8 crashes | no | a copy of all of them, some 5 KB; leaf |
@@ -133,7 +133,7 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 | `Rendez` | touched only under `procs`, but for `is_sleeping`, which is for self-tests |
 | `DISPLAY.taken`, `FLIPPED` | one flip at a time, by the lock of the framebuffer; release and acquire |
 | riscv64 and x86-64 `static mut` | one CPU runs there |
-| user programs | a process has one thread; what forks share is a segment, used with atomics |
+| user programs | members of one space share all of it, and may use only atomics and system calls until `libr9` is made for them; what forks share is a segment, used with atomics |
 
 `unsafe impl Send` or `Sync`:
 

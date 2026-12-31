@@ -214,7 +214,7 @@ process has no CPU of its own, so one that slept may go on anywhere.
   more than 16 KiB since the last. That holds for any number of writers. So for each frame a window
   takes 16 KiB and one more write from each process.
 - At most 128 reads and writes of consoles wait, in all windows together, which with the other 3 for each
-  window and a popup, and one each for `frame`, `notes`, `start`, `sweep` and `pick`, is 208 of the 256 requests of a mount. The kernel has 64 processes with one request each, so no
+  window and a popup, and one each for `frame`, `notes`, `start`, `sweep` and `pick`, is 208 of the 256 requests of a mount. The kernel has 128 processes with one request each, so no
   program gets there. If a client that is no mount does, its reads fail and its writes are answered at once.
 - `delete` sends `hangup` to the window's note group, which ends its shell and the command it waits for.
   A command with `&` has a group of its own and goes on. A window that goes because its last file was

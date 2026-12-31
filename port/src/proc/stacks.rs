@@ -4,7 +4,8 @@
 //! its own, anywhere in the space, with a page below it that is never mapped, so that one that
 //! overflows faults.  All members can read and write all stacks.  A process that ends, or execs,
 //! unmaps its own.  A copy of the space has copies of all of them, though only one process, and
-//! that unmaps only the copy of its own.
+//! that unmaps only the copy of its own.  The others stay, as something in the memory may point
+//! there.
 
 use super::attach::Layout;
 use super::*;
@@ -15,6 +16,9 @@ use crate::segment::{self, Perms, Segment, THREAD_STACK_MIN, USTACK_SIZE};
 
 /// The most stacks that a space has, beside the first.
 pub const MAX_STACKS: usize = NPROC;
+
+/// The error of a space that has all these.  It is no shortage that others could end.
+pub const ERR_STACKS: &str = "too many stacks";
 
 /// Map a stack of `len` bytes or a little more in `space`, all zeros, and return where it is.  A
 /// failure changes nothing.
@@ -44,7 +48,7 @@ fn reserve(space: &Space, len: usize) -> crate::Result<Segment> {
     }
     space.layout.with_leaf(|contents| {
         if contents.stacks.len() == MAX_STACKS {
-            return Err(ERR_NOMEM);
+            return Err(ERR_STACKS);
         }
         let room = segment::room_for(Layout::of(contents).iter(), len + PAGE_SIZE_4K);
         let base = room.ok_or(ERR_NOMEM)? + PAGE_SIZE_4K;
@@ -66,7 +70,8 @@ fn forget(space: &Space, base: usize) -> Option<usize> {
 pub(super) fn unmap(space: &Space, base: usize) {
     space.change(|| {
         if let Some(len) = forget(space, base) {
-            aspace_unmap(space.aspace(), base, len);
+            let is_unmapped = aspace_unmap(space.aspace(), base, len);
+            debug_assert!(is_unmapped, "a stack was not mapped");
         }
     });
 }

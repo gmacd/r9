@@ -395,8 +395,8 @@ pub unsafe extern "Rust" fn arch_page_free(page: u64) {
 }
 
 /// Write `len` bytes from the kernel's `src` at `offset` in the page at `page` through a temporary
-/// mapping.  No space maps the page, or its process is stopped, or the page is shared memory, which
-/// other programs may write at the same time, as they may each other's.
+/// mapping.  No space maps the page, or it is text that one space has for itself, no process of
+/// which has a CPU.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_page_write(page: u64, offset: usize, src: *const u8, len: usize) {
     vm::with_tmp_page(PhysAddr::new(page), |page| {
@@ -579,7 +579,7 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
 }
 
 /// Copy `len` bytes at the user address `addr` of the space to `dst`, or give `false` when the
-/// range is not mapped there.  They are read through the user mapping, so the space is loaded for
+/// range is not mapped there or is a device's.  They are read through the user mapping, so the space is loaded for
 /// that, and then what was loaded before is again.  Interrupts are masked for as long as it takes,
 /// and the bytes are what the program itself could read, one after another: a neighbour may write
 /// them meanwhile.
@@ -600,7 +600,7 @@ pub unsafe extern "Rust" fn arch_aspace_copy_out(
 
     with_entries_aside(root_pa, || {
         let mut offset = 0;
-        while offset < len && user_leaf_entry(addr + offset).is_some() {
+        while offset < len && user_leaf_entry(addr + offset).is_some_and(is_cached) {
             let from = addr + offset;
             let chunk = (PAGE_SIZE_4K - from % PAGE_SIZE_4K).min(len - offset);
             // SAFETY: the caller's `dst` has room for `len` bytes.
@@ -640,6 +640,9 @@ pub unsafe extern "Rust" fn arch_aspace_write(
         if user_leaf_entry(va).is_some_and(|leaf| !leaf.uxn()) {
             // SAFETY: the caller's `src` has `len` bytes, which fit in the page.
             return unsafe { write_text(va, offset, src, len) };
+        }
+        if !user_leaf_entry(va).is_some_and(is_cached) {
+            return Owned::NotWritable;
         }
         let owned = own_page(va);
         if owned != Owned::Yes {
@@ -1199,6 +1202,11 @@ fn copy_page(va: usize) -> Option<PhysAddr> {
         }
     });
     Some(pa)
+}
+
+/// Whether the page of `entry` is memory, and not that of a device, which a read might change.
+fn is_cached(entry: vm::Entry) -> bool {
+    matches!(entry.mair_index(), vm::Mair::Normal)
 }
 
 /// The level-3 entry for the user address `va` in the table loaded in TTBR0,

@@ -150,7 +150,7 @@ fn memory_at(
 /// Copy the memory `space` of the process `pid`, which must be still, from `addr` on into `buf`, and
 /// return how much: up to the end of the segment, or to where it was still no more.  Fails with
 /// [`ERR_BADADDR`] when no segment holds `addr` or it is the memory of a device, which a read
-/// might change, and with [`ERR_REPLACED`] when the process has another space by now.
+/// might change, also when it came there just now, and with [`ERR_REPLACED`] when the process has another space by now.
 pub fn read_memory(
     pid: Pid,
     space: Option<SpaceId>,
@@ -213,7 +213,7 @@ pub fn write_memory(
 
 /// The segments of the process `pid`, its own first, then what it has attached, and then the stacks of
 /// those who joined its memory, each with how
-/// many hold its memory: for text the processes that run it and the execs that load it, for
+/// many hold its memory: for text the spaces that have it and the execs that load it, for
 /// shared memory the processes and the files, and 1 for what is the process's own.
 pub fn segments(pid: Pid) -> crate::Result<Vec<(Segment, usize)>> {
     let mut list = Vec::new();

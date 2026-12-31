@@ -314,7 +314,7 @@ proc::space_of(pid) -> Result<Option<SpaceId>>      None for a kernel process
 proc::read_memory(pid, space, addr, buf), write_memory(pid, space, addr, bytes)
 ```
 
-- **Members are not counted, but looked up.** A member is a process in the table that has the space and has not left it. `procs` guards both, so a walk of the 64 slots in one hold tells how many there are, and no count can go
+- **Members are not counted, but looked up.** A member is a process in the table that has the space and has not left it. `procs` guards both, so a walk of the slots in one hold tells how many there are, and no count can go
   wrong. A join (`rfork` with `RFMEM`) puts the child into the table in one hold. So whoever asks `is_alone` and acts on it in the same hold can't have a join come between. M20 asks it like that for a change of user, and in the same
   hold whether the descriptor group is its own.
 - **Leaving** sets `has_left` in one hold, which also tells whether it was the last. The last one unmaps what is attached and the text, as a process. A process that is Broken stays a member until it is freed.
@@ -446,7 +446,7 @@ T1 to T3 change nothing that a program sees, but for an open `mem` after an exec
 2. **The stack is shared, and the child starts at an entry**, not after the call as in Plan 9. Recommended: safe Rust needs it. C written for Plan 9's `rfork(RFMEM)` would have to change.
 3. **The kernel has `waitword` and `wakeword`; semaphores and `rendezvous` are functions.** Recommended. The other way is Plan 9's three calls,
    closer in name, with more in the kernel and timeouts that are harder to get right. `rendezvous` is written only when a program wants it.
-4. **A thread is a process; no coroutines.** Recommended. The price: a slot, a kernel stack and a stack each. With 64 slots for the whole machine
+4. **A thread is a process; no coroutines.** Recommended. The price: a slot, a kernel stack and a stack each. With the 64 slots of then for the whole machine
    that is little, so `NPROC` should become 128 in T4, once its cost at each tick is measured.
 5. **loom as a dependency from crates.io, for tests only.** Recommended. Nothing of it gets into r9.
 

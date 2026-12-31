@@ -49,7 +49,8 @@
 //! control register in 8 bytes each.  A write to either is of the whole, and of the processor's
 //! state it changes only the flags N, Z, C and V.  `mem` is the memory, by address: a read or a
 //! write ends at the end of a segment at the latest.  A write to the text is seen by that process
-//! alone, and not by a child that it forks.  So a breakpoint is a `brk` that is written there: the
+//! and those who share its memory, and not by a child that has a copy.  It fails with `process is
+//! running` while a CPU has any of them.  So a breakpoint is a `brk` that is written there: the
 //! process stops at it when somebody waits for a stop, and else it is a fault.  The other files
 //! are only read.  `syscall` has the call that a traced process is in or was stopped at, as
 //! [`CallText`] says, and is empty for any other.  `segment` has a line for each segment: its type,
@@ -60,7 +61,7 @@
 //! which its last exec opened; it reads whatever became of the name since.  `ns` has the commands
 //! that make the name space again, as [`Nspace::binds`](crate::namespace::Nspace::binds) says, with
 //! the names as `rc` takes them, and then `cd` and the current directory.  One that is kept after
-//! a fault has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
+//! a fault, as only one that shares its memory with nobody is, has its `regs`, `mem` and `segment`, but no file any more; `crash` has the name of its
 //! program.
 //!
 //! Only the process's user and the host's owner may use the files but `status`, `args` and `ns`, as

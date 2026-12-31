@@ -146,6 +146,62 @@ fn the_table_is_filled_with_members() {
     end_all(&[one], others);
 }
 
+/// A stack isn't put right above another segment, where one that overflows would write.
+#[test]
+fn a_page_below_each_stack_stays_free() {
+    let (_guard, one, others) = setup();
+    let attached = |pages| attach(Shared::new(pages * PAGE).expect("memory"), true);
+    let hole = attached(SMALL / PAGE).expect("it is attached");
+    let below = attached(1).expect("it is attached");
+    assert_eq!(below + PAGE, hole);
+    detach(hole).expect("it was attached");
+    let pid = join(SMALL).expect("it joins");
+    let base = stacks(one)[0].base;
+    assert!(with_layout(|layout| layout.find(base - 1).is_none()), "{base:#x} {hole:#x}");
+    assert!(base + SMALL <= below);
+    end_all(&[pid, one], others);
+}
+
+/// The end of the data stays below the free page of a stack.
+#[test]
+fn the_data_does_not_meet_a_stack() {
+    let (_guard, one, others) = setup();
+    let pid = join(SMALL).expect("it joins");
+    let base = stacks(one)[0].base;
+    let ends = [base - PAGE, base - PAGE + 1, base, base + SMALL];
+    let can_be = ends.map(|end| with_layout(|layout| layout.brk_move(end).is_ok()));
+    assert_eq!(can_be, [true, false, false, false]);
+    end_all(&[pid, one], others);
+}
+
+/// The stacks that are left in a copy are counted, and are refused when they are too many.  They are
+/// part of what is kept after a fault.
+#[test]
+fn stacks_of_others_are_counted() {
+    let (_guard, one, others) = setup();
+    let leave_one = |len| {
+        let pid = join(len)?;
+        while pop_ready().is_some() {}
+        slot(pid, |proc| proc.thread_stack = None);
+        end_for_test(pid);
+        wait(pid).map(|_| ())
+    };
+    set_broken_limit(1).expect("it is a limit");
+    let is_kept = || {
+        with_table(|table| {
+            super::super::broken::is_kept(table, table.slot_of(one).expect("a slot"))
+        })
+    };
+    (0..20).for_each(|_| leave_one(USTACK_SIZE).expect("there is room"));
+    assert!(is_kept());
+    (0..12).for_each(|_| leave_one(USTACK_SIZE).expect("there is room"));
+    assert!(!is_kept());
+    (32..MAX_STACKS).for_each(|_| leave_one(SMALL).expect("there is room"));
+    assert_eq!(leave_one(SMALL), Err(stacks::ERR_STACKS));
+    set_broken_limit(0).expect("it is a limit");
+    end_all(&[one], others);
+}
+
 /// A copy has all stacks, and its process, which is alone, unmaps that of the member it is a copy
 /// of.  A member that execs unmaps its own, and the others keep theirs.
 #[test]
