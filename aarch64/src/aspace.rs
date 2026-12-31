@@ -616,7 +616,8 @@ pub unsafe extern "Rust" fn arch_aspace_copy_out(
 }
 
 /// Write `len` bytes from the kernel's `src` at the user address `addr` of the space, all in one
-/// page, which becomes the space's own first, text too, but for shared memory.  What was loaded
+/// page, which becomes the space's own first, text too, but for shared memory.  A device's is
+/// refused.  What was loaded
 /// before is again at the end, and interrupts are masked for as long as it takes.  Text is made
 /// ready to execute again.
 #[unsafe(no_mangle)]
