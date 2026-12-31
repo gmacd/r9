@@ -1,6 +1,6 @@
 //! Whether each kind of user can save over a file with `cp`, `mv`, `ed` and `acme`, on a disk that is a
 //! file in `/tmp`.  `selftest saves` runs only this, and prints a table; else only what is wrong is
-//! printed.
+//! printed, and at the end whether `acme` was among them.
 //!
 //! Of `acme` this has the calls that it makes for files, `user/acme/src/disk.rs` itself, and its session:
 //! a file is opened, changed, and `Put` is swept over in the tag.  Only the window is left out.  It
@@ -16,6 +16,9 @@ use libr9::{DMTMP, Dir, File, Stat, path_stat, path_wstat};
 use crate::acmedisk::Disk;
 use crate::harness::{capture, expect, read_file, remove_all, write_file};
 use crate::scripts::in_child;
+
+/// What the kernel says where there is no screen.
+const NO_SCREEN: &str = "no screen";
 
 /// What `selftest` is given to run only this.
 pub const SAVES: &str = "saves";
@@ -48,7 +51,7 @@ const DIRS: [(&str, u32, u32); 5] = [
 const PROGRAMS: [&str; 5] = ["cp", "mv", "mv here", "ed", "acme"];
 
 pub fn check(is_told: bool) {
-    let has_screen = path_stat("/dev/fb").is_ok();
+    let has_screen = Pixels::open().map_or_else(|err| err != NO_SCREEN, |_| true);
     let is_done = |program: &str, is_replaced: bool| {
         (program != "mv here" || is_replaced) && (program != "acme" || has_screen)
     };
@@ -103,6 +106,8 @@ pub fn check(is_told: bool) {
         libr9::println!("saves: {wrong} wrong");
     }
     expect(wrong == 0, "somebody can't save");
+    let acme = if has_screen { "with acme" } else { "without acme, as there is no screen" };
+    libr9::println!("saves: ok, {acme}");
 }
 
 fn path_of(user: &str, dir: &str, program: &str) -> String {

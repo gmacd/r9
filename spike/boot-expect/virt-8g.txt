@@ -135,6 +135,7 @@ scripts: seek ok
 segments: ok
 crashes: ok
 stack: ok
+saves: ok, without acme, as there is no screen
 inspect: ok
 stops: ok
 breaks: ok
