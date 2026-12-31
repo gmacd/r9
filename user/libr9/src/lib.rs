@@ -75,6 +75,7 @@ mod error;
 mod file;
 mod identity;
 mod input;
+mod lists;
 mod newfile;
 pub mod note;
 mod one_thread;
@@ -101,8 +102,11 @@ pub use file::{
 };
 pub use identity::{NAMESPACE, become_user};
 pub use input::{Input, each_input};
+pub use lists::{HOMES, KEEPER, KEYS, USERS, check_list, home_of};
 pub use newfile::{NewFile, may_unmark, remove_unfinished, replace_file};
-pub use ninep::{DMAPPEND, DMDIR, DMMOUNT, DMTMP, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
+pub use ninep::{
+    DMAPPEND, DMDIR, DMEXCL, DMMOUNT, DMTMP, HEADER_LEN, STR_HEADER_LEN, Stat, record_len,
+};
 pub use note::on_note;
 pub use output::Output;
 pub use process::{

@@ -289,6 +289,22 @@ fn check_login() {
             }
         });
     });
+    let set_keys = |mode| {
+        mount(&["-a", IMAGE], "tmpimage");
+        let change = Stat { mode, ..Stat::unchanged() };
+        let is_set = libr9::path_wstat("/mnt/adm/keys", &change);
+        is_set.unwrap_or_else(|err| libr9::fail("/mnt/adm/keys", err));
+        unmount();
+    };
+    set_keys(0o644);
+    write_file(CONSOLE[0].0, b"tr0ub4dor\n");
+    with_disk(|| {
+        bind_console();
+        let error = "others can have changed or read it: see diskfs(4)";
+        let said = format!("{asked}login: /n/disk/adm/keys: {error}\n");
+        capture(LOGIN, &["ann"], b"").expect_error("", &said, error);
+    });
+    set_keys(0o600);
     remove_all(&CONSOLE.map(|(new, _)| new));
 }
 
@@ -321,15 +337,45 @@ fn check_new_user(owner: &str) {
             capture(NEWUSER, &[name], b"").expect_error("", &refused, "bad user name");
         }
     });
-    mount(&["-a", IMAGE], "tmpimage");
-    remove_all(&["/mnt/usr/ann/tmp"]);
-    let open = Stat { mode: libr9::DMDIR | 0o775, gid: "ann", ..Stat::unchanged() };
-    libr9::path_wstat("/mnt/usr", &open).unwrap_or_else(|err| libr9::fail("/mnt/usr", err));
-    unmount();
+    let change = |path: &str, stat: Stat| {
+        libr9::path_wstat(path, &stat).unwrap_or_else(|err| libr9::fail(path, err));
+    };
+    for has_home in [false, true] {
+        mount(&["-a", IMAGE], "tmpimage");
+        if !has_home {
+            remove_all(&["/mnt/usr/ann/tmp", "/mnt/usr/ann"]);
+        }
+        let list = format!("1:adm:adm:\n2:r9:r9:\n3:ann:ann:{owner}\n");
+        write_file("/mnt/adm/users", list.as_bytes());
+        let mode = libr9::DMDIR | 0o775;
+        change("/mnt/usr", Stat { mode, gid: "ann", ..Stat::unchanged() });
+        unmount();
+        with_disk(|| {
+            capture(NEWUSER, &["ann"], b"").expect_ok(said);
+            is_right();
+        });
+    }
+
     with_disk(|| {
-        capture(NEWUSER, &["ann"], b"").expect_ok(said);
+        capture("/boot/bin/mkdir", &["/n/disk/usr/bob"], b"").expect_ok("");
+        let refused = "newuser: /n/disk/usr/bob: belongs to somebody else\n";
+        let error = "belongs to somebody else";
+        capture(NEWUSER, &["bob"], b"").expect_error("", refused, error);
         is_right();
+        remove_all(&["/n/disk/usr/bob"]);
     });
+    let write_list = |list: &[u8]| {
+        mount(&["-a", IMAGE], "tmpimage");
+        write_file("/mnt/adm/users", list);
+        unmount();
+    };
+    write_list(b"1:adm:adm:\n2:r9:r9:\n3:ann:ann:\n4:dev::bob\n");
+    with_disk(|| {
+        let refused = "newuser: dev: is a group of others already\n";
+        capture(NEWUSER, &["dev"], b"").expect_error("", refused, "is a group of others already");
+    });
+    write_list(b"1:adm:adm:\n2:r9:r9:\n3:ann:ann:\n");
+    with_disk(is_right);
 }
 
 /// `passwd` sets a password and takes it away, on a disk that lets only `adm` do that.  It asks until the

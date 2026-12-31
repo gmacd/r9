@@ -38,9 +38,9 @@ The disk has to be posted as
 .I Login
 lets nobody in if others than
 .B adm
-can change the files in
-.B /adm
-or read the passwords.
+and the owner of the disk can have changed the lists in
+.BR /adm ,
+or can read the passwords.
 .SH FILES
 .TF /n/disk/adm/users
 .TP

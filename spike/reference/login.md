@@ -56,9 +56,9 @@ A line is a command with arguments, with blanks and tabs between them. Empty lin
 `login name`: Plan 9's gives itself an environment and a name space, asks for the password with the console raw, and has the authentication server check it. A Delete typed there ends it, and a backspace takes a character back. If the password is right it changes the user, starts an agent for the user's keys, makes the new name space, and an environment with `service`, `user`, `home`, `cputype`, `objtype`, and the system's name and time zone if they are set. It goes to `/usr/name`, or else to `/`, and becomes `rc -li`. There is no option to skip the password. 9front wipes the password from memory once it was used.
 
 **r9**
-- It must run as the host's owner, and others get an error at once, before they are asked. A child that has become `adm` checks the password against `/adm/keys`, as only `adm` can read that. It lets nobody in if `/adm` or a list there isn't `adm`'s, if others can change one, or if they can read the passwords.
+- It must run as the host's owner, and others get an error at once, before they are asked. A child that has become `adm` checks the password against `/adm/keys`, as only `adm` can read that. It lets nobody in if others can have changed a list there, by the rule that `diskfs` has for its groups: the root, `/adm` and the list are closed to group and others and belong to `adm` or the root's owner, as does the last change of the list. Nor if others can read the passwords. `passwd` and `newuser` ask the same, as a change by them would make a list count that `diskfs` had refused.
 - It asks for the name if none is given.
-- An unknown name, and one without a password, cost as much time as a wrong password of the usual cost and give the same answer. Then it waits two seconds and ends. One run is one try, and `init` runs it again: else who types `login` by hand couldn't leave it. `^C` ends it too.
+- An unknown name, and one without a password, cost as much time as a wrong password of the usual cost and give the same answer. Then it waits two seconds and ends. One run is one try, and `init` runs it again: else who types `login` by hand couldn't leave it. `^C` ends it too, but not from the end of the typing to the end of the pause, or a wrong try would cost nothing.
 - The password is wiped, and is never in an argument, a variable or a message.
 - `none`, `adm` and names that aren't in `/adm/users` can't log in.
 - After that all is as for `none`, with the name in its place, and `rc -l` in the home, `/n/disk/usr/name`. The descriptors 0 to 2 stay those of the caller, who is `init` or the owner at a prompt: opened anew they would be the machine's console, also in a window. The password is wiped before the shell's process is made.
@@ -69,7 +69,7 @@ A line is a command with arguments, with blanks and tabs between them. Empty lin
 
 Plan 9's asks for the old password, then twice for the new one, and has the authentication server set it. A new one that is typed differently the second time is asked for again.
 
-**r9** `passwd [name]` is for the host's owner alone, who sets anybody's (`users.md` 7.6). It asks twice, for 8 to 128 bytes, and replaces `/adm/keys` whole, with mode 600. `passwd -d name` takes the password away, and then nobody can log in under that name.
+**r9** `passwd name` is for the host's owner alone, who sets anybody's (`users.md` 7.6). It asks twice, for 8 to 128 bytes, and replaces `/adm/keys` whole, with mode 600. `passwd -d name` takes the password away, and then nobody can log in under that name.
 
 - `/adm` and `keys` are `adm`'s, so the host's owner can't write there while the disk is served with its checks. `passwd` asks first, on the console that its caller has, and then becomes `adm` as `none` becomes `none`, with a new name space in which `/srv/disk` is mounted for `adm`. So it needs that name, which `init` posts from T10 on. `diskfs` posts its name open to all when it checks who asks, and with `-a`, which checks nothing, only for its owner.
 - The keys that correct are those of the console: Backspace and Delete take a character back, `^U` all. `^C` ends it, and so does `^D` before anything else. `login` has the same keys.
@@ -81,15 +81,25 @@ Plan 9's asks for the old password, then twice for the new one, and has the auth
 
 Plan 9 has the file server's console make a user, and a script that fills the home at the first login. **r9** `newuser name` is for the host's owner: it adds a line to `/adm/users`, makes `/usr/name` with mode 755 and `/usr/name/tmp` with 700, both the user's, and says that `passwd` comes next.
 
-With the checks on nobody can give a file to another user, so the home must be made by the new user, in `/usr`, which is the host's owner's. The way, with nobody else let in at any moment:
+With the checks on nobody can give a file to another user, so the home must be made by the new user, in `/usr`, which is the host's owner's.
+
+Before anything is changed it refuses:
+
+- a list that others can have changed;
+- a name whose group has anybody but the user and the host's owner, as they could write in `/usr` for a moment, and rename the homes there;
+- a user who has a process, for the same reason;
+- a home or a `tmp` that is there and is somebody else's;
+- a `/usr` whose group the host's owner isn't in, as they couldn't give it back.
+
+Then:
 
 1. As `adm`: add the line `id:name:name:owner` to `/adm/users`, with the host's owner as the one member. The server reads the list again at the next mount.
-2. As the host's owner, by a new mount: give `/usr` to the group `name`, and then let the group write there. No process of that user exists yet but the one of the next step.
+2. As the host's owner, by a new mount: give `/usr` to the group `name`, and then let the group write there. Without the need of a home this is left out.
 3. As the new user, by a mount of their own: make the home and its `tmp`.
-4. As the host's owner: close `/usr` to the group again, and give it back the group it had.
+4. As the host's owner: close `/usr` to the group again, and give it back the group and the mode it had. After a cut that is the owner's own group.
 5. As `adm`: take the owner out of the line.
 
-An interrupt doesn't stop it half way. After a cut in the middle the name is there and the home may be missing. So a run for a name that is there does what is missing, and says that all is there if nothing is.
+Steps 4 and 5 are done whatever came of the others, and interrupts and hangups are held off. A `/usr` with the group `name`, or the owner in the line, shows a cut, and then the same command does what is missing.
 
 ## chgrp
 

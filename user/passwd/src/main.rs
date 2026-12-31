@@ -13,13 +13,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use fileserver::Groups;
-use libr9::{Error, NAMESPACE, NewFile, Unseen};
+use libr9::{Error, KEEPER, KEYS, NAMESPACE, NewFile, USERS, Unseen};
 use password::{COST, Pressed, Typed};
-
-/// The user whose lists these are, and the lists.
-const KEEPER: &str = "adm";
-const USERS: &str = "/n/disk/adm/users";
-const KEYS: &str = "/n/disk/adm/keys";
 
 /// The permissions of the list of passwords.
 const PERMS: u32 = 0o600;
@@ -57,7 +52,10 @@ extern "C" fn main() {
     }
     check_listed(name);
     let _ = libr9::on_note(libr9::remove_unfinished);
-    let keys = read_list(KEYS).unwrap_or_else(|err| libr9::fail(KEYS, err));
+    let keys = match read_list(KEYS) {
+        Err(err) if err.is_not_found() => String::new(),
+        keys => keys.unwrap_or_else(|err| libr9::fail(KEYS, err)),
+    };
     let keys = if is_removed {
         password::remove(&keys, name)
     } else {
@@ -78,8 +76,11 @@ fn usage() -> ! {
     libr9::usage("passwd [-d] name")
 }
 
-/// End unless `name` is a user of the disk.
+/// End unless the lists can be believed and `name` is a user of the disk.
 fn check_listed(name: &str) {
+    for list in [USERS, KEYS] {
+        libr9::check_list(list).unwrap_or_else(|(what, err)| libr9::fail(&what, err));
+    }
     let users = read_list(USERS).and_then(|text| Ok(Groups::new(&text)?));
     match users {
         Ok(users) if users.has_line(name) && fileserver::is_user(name) => {}

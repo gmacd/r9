@@ -1,9 +1,10 @@
 //! Each operation and each limit.
 
 use super::*;
-use crate::fs::{ERR_ASIDE_GROUPS, ERR_NO_GROUPS, ERR_OLD_GROUPS, ERR_OPEN_GROUPS, GROUPS_MAX};
+use crate::fs::{ERR_ASIDE_GROUPS, ERR_NO_GROUPS, ERR_OLD_GROUPS, ERR_OPEN_GROUPS};
 use crate::layout::{BITS, DIRECT, FANOUT, FILE_BLOCKS, Inode, SLOTS, SUPER};
 use crate::tests::disk::ERR_DISK;
+use fileserver::GROUPS_MAX;
 use fileserver::Groups;
 use ninep::{DMAPPEND, DMAUTH, DMDIR, DMEXCL, DMTMP, QTAPPEND, QTDIR};
 

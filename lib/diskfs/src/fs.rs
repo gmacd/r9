@@ -2,7 +2,7 @@
 
 use alloc::{format, vec::Vec};
 
-use fileserver::{Attributes, By, ERR_NOMEM, Groups, Id, Name};
+use fileserver::{Attributes, By, ERR_NOMEM, GROUPS_MAX, Groups, Id, Name};
 use ninep::{DMAPPEND, DMDIR, DMTMP, Qid, Stat};
 
 mod handover;
@@ -35,9 +35,6 @@ pub enum Settled<'a> {
 
 /// The file that lists the users and groups, by the names on the way to it.
 const GROUPS: [&str; 2] = ["adm", "users"];
-
-/// The most bytes that it may have.
-pub const GROUPS_MAX: usize = 64 * 1024;
 
 /// What is said of a list of users and groups that is no text, or too long.
 pub const ERR_GROUPS: &str = "/adm/users: not used, as it is no text of up to 64 kilobytes";

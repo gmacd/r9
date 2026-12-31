@@ -79,6 +79,9 @@ impl Attributes {
     }
 }
 
+/// The most bytes of the list of groups.
+pub const GROUPS_MAX: usize = 64 * 1024;
+
 /// The groups and who is in them: a line `id:name:leader:member,member` for each, and lines that begin
 /// with `#`, which say nothing.  Of two lines
 /// for one name the first counts.  A user is in the group of their own name without a line, and
@@ -103,6 +106,12 @@ impl Groups {
     /// name, and nobody leads any, as the list may have named another leader.
     pub fn unknown() -> Groups {
         Groups { text: String::new(), is_unknown: true }
+    }
+
+    /// Whether nobody leads or is in the group `name` but some of `users`.
+    pub fn has_only(&self, name: &str, users: &[&str]) -> bool {
+        let (leader, members) = self.find(name);
+        members.split(',').chain([leader]).all(|it| it.is_empty() || users.contains(&it))
     }
 
     /// Whether there is a line for `name`, which each user has who can log in.

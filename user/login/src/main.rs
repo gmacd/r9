@@ -11,21 +11,14 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use fileserver::Groups;
-use libr9::{Error, File, Forked, NAMESPACE, Unseen, path_stat, read_text};
+use libr9::{Error, File, Forked, KEEPER, KEYS, NAMESPACE, USERS, Unseen, read_text};
 use password::{Pressed, Typed};
 
-/// The user whose lists these are, and their directory.
-const KEEPER: &str = "adm";
-const DIR: &str = "/n/disk/adm";
-
-/// The lists, and the permissions that nobody else may have for them.
-const FILES: [(&str, u32); 4] =
-    [("", 0o022), ("/owner", 0o022), ("/users", 0o022), ("/keys", 0o077)];
-
-/// Where the homes are.
-const HOMES: &str = "/n/disk/usr";
+/// The word before a password is asked for.
+const ASKED: &str = "password: ";
 
 /// The most bytes of a list and of a name.
 const LIST_MAX: usize = 1024 * 1024;
@@ -36,6 +29,10 @@ const PAUSE_MS: u64 = 2000;
 
 /// The status of a try that failed, whichever of the name and the password was wrong.
 const WRONG: &str = "login incorrect";
+
+/// Whether a try is being checked.  An interrupt then does nothing, as it would save the pause after a wrong
+/// one.
+static IS_TRIED: AtomicBool = AtomicBool::new(false);
 
 /// The program's main: the runtime's `_start` calls it.
 #[unsafe(no_mangle)]
@@ -49,7 +46,9 @@ extern "C" fn main() {
     }
     let name = name.map_or_else(ask_name, String::from);
     let mut typed = Typed::default();
+    let _ = libr9::on_note(|note| note == "interrupt" && IS_TRIED.load(Ordering::Relaxed));
     ask_password(&mut typed);
+    IS_TRIED.store(true, Ordering::Relaxed);
     let is_right = is_right(&name, &typed);
     typed.clear();
     if !is_right {
@@ -57,6 +56,7 @@ extern "C" fn main() {
         libr9::eprintln!("{WRONG}");
         libr9::exits(WRONG);
     }
+    IS_TRIED.store(false, Ordering::Relaxed);
     match libr9::run_apart(|| become_shell(&name)) {
         Ok(ended) if ended.status.is_empty() => libr9::exits(""),
         Ok(ended) => libr9::exits(&format!("{name}: {}", ended.status)),
@@ -78,7 +78,7 @@ fn ask_name() -> String {
 
 fn ask_password(typed: &mut Typed) {
     let asked = Unseen::open().and_then(|console| {
-        console.ask("password: ", |byte| match typed.push(byte) {
+        console.ask(ASKED, |byte| match typed.push(byte) {
             Pressed::More => None,
             pressed => Some(pressed),
         })
@@ -117,26 +117,19 @@ fn is_right(name: &str, typed: &Typed) -> bool {
 
 /// Whether `password` is that of the user `name`.  The time that this takes doesn't say what was wrong.
 fn check(name: &str, password: &[u8]) -> Result<bool, (String, Error)> {
-    for (file, others) in FILES {
-        let path = format!("{DIR}{file}");
-        let stat = path_stat(&path).map_err(|err| (path.clone(), err))?;
-        if stat.uid != KEEPER || stat.gid != KEEPER || stat.mode & others != 0 {
-            return Err((path, "others can change or read it".into()));
-        }
+    for list in [USERS, KEYS] {
+        libr9::check_list(list)?;
     }
-    let read = |file: &str| {
-        let path = format!("{DIR}{file}");
-        read_text(&path, LIST_MAX).map_err(|err| (path, err))
-    };
-    let users = Groups::new(&read("/users")?).map_err(|err| (DIR.into(), err.into()))?;
-    let is_right = password::check(&read("/keys")?, name, password);
+    let read = |path: &str| read_text(path, LIST_MAX).map_err(|err| (path.into(), err));
+    let users = Groups::new(&read(USERS)?).map_err(|err| (USERS.into(), err.into()))?;
+    let is_right = password::check(&read(KEYS)?, name, password);
     let is_right = is_right.map_err(|err| (name.into(), err.into()))?;
     Ok(is_right & users.has_line(name) & fileserver::is_user(name) & (name != KEEPER))
 }
 
 /// Have this process be the shell of `name`, in their home if they have one.
 fn become_shell(name: &str) -> ! {
-    let home = format!("{HOMES}/{name}");
+    let home = libr9::home_of(name);
     if let Err((what, err)) = libr9::become_user(name, &home, NAMESPACE, false) {
         libr9::fail(what, err)
     }

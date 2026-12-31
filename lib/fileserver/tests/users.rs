@@ -33,3 +33,13 @@ fn the_line_that_counts_changes() {
     let list = add_user("1:dev::ann\n2:dev::bob\n", "dev", "r9").unwrap();
     assert_eq!(list, "1:dev::ann,r9\n2:dev::bob\n");
 }
+
+/// Whoever else leads a group or is in it has it to themselves.
+#[test]
+fn a_group_of_others_shows() {
+    let groups = Groups::new("1:a:a:r9\n2:b::r9,b\n3:c:c:bob\n4:d:bob:\n5:e::\n").unwrap();
+    for (name, is_own) in [("a", true), ("b", true), ("c", false), ("d", false), ("e", true)] {
+        assert_eq!(groups.has_only(name, &[name, "r9"]), is_own, "{name}");
+    }
+    assert!(groups.has_only("nobody", &[]));
+}

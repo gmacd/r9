@@ -20,7 +20,14 @@ The user can log in once
 .IR passwd (1)
 has set a password.
 .PP
-If the machine stops in the middle, the same command does what is missing.
+The user must have no process, and nobody but the user and the owner of the machine may be in a group of
+that name.
+If the command or the machine stops in the middle, the same command does what is missing.
+Run one at a time.
+.PP
+Whoever gets a name that was used before gets the files of that name on the disk, and the password:
+.L "passwd -d"
+takes that away.
 .PP
 The disk has to be posted as
 .BR /srv/disk .

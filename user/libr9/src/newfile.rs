@@ -6,8 +6,8 @@ use core::{ptr, slice, str};
 
 use crate::file::{ASIDE, check_beside, check_place, split};
 use crate::{
-    DMTMP, ERR_BOUND, ERR_ELSEWHERE, Error, File, OREAD, OWRITE, Stat, finish_replace, own_pid,
-    own_user, path_remove, path_replace_with, path_stat, path_wstat,
+    DMEXCL, DMTMP, ERR_BOUND, ERR_ELSEWHERE, Error, File, OREAD, OWRITE, Stat, finish_replace,
+    own_pid, own_user, path_remove, path_replace_with, path_stat, path_wstat,
 };
 
 /// The error for a file that isn't a plain one of a mounted server.
@@ -146,8 +146,21 @@ impl NewFile {
         if made.gid != group {
             let change = Stat { gid: group, ..Stat::unchanged() };
             self.file().wstat(&change).map_err(|_| ERR_GROUP)?;
+            self.reopen().map_err(|_| ERR_GROUP)?;
         }
         if made.mode & !DMTMP != self.mode { self.set_mode(self.mode) } else { Ok(()) }
+    }
+
+    /// Open the new file again as the only one who has it.  Who leads the group that it had at first could
+    /// have given it another mode and opened it, and this fails while they have it open.
+    fn reopen(&mut self) -> Result<(), Error> {
+        let Some(new) = self.beside.clone() else { return Ok(()) };
+        let mark = if self.is_marked { DMTMP } else { 0 };
+        let set = |mode| path_wstat(&new, &Stat { mode, ..Stat::unchanged() });
+        set(self.mode | mark | DMEXCL)?;
+        self.file = None;
+        self.file = Some(File::open(&new, OWRITE)?);
+        set(self.mode | mark)
     }
 
     /// Whether there was no file at the path.
