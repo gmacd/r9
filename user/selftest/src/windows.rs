@@ -140,6 +140,7 @@ pub fn check(screen: &Screen) {
     check_resize(&screen);
     check_text_resized(&screen);
     check_flood(&screen);
+    check_note_groups();
     check_interrupt();
     check_burst();
     check_hangup();
@@ -556,6 +557,60 @@ fn check_flood(screen: &Shown) {
     end(&[listener]);
     write_file(&format!("/proc/{flood}/ctl"), b"kill");
     expect(libr9::wait().is_ok(), "the program that prints is lost");
+}
+
+/// A window's notes get to its program, also to that of another user, and to no process that only its
+/// `consctl` names.
+fn check_note_groups() {
+    let start = |spec: &str, user: &str, named: Option<u64>| {
+        let Ok((said, say)) = File::pipe() else { libr9::exits("selftest: no pipe") };
+        let flags = libr9::RFPROC | libr9::RFFDG | libr9::RFNAMEG | libr9::RFNOTEG;
+        match libr9::fork(flags) {
+            Ok(Forked::Child) => {
+                drop(said);
+                let identity = File::open("/dev/user", ORDWR);
+                let used = File::open("/srv/wsys", ORDWR)
+                    .and_then(|server| open_window(&server, spec))
+                    .and_then(|()| identity?.write(user.as_bytes()))
+                    .and_then(|()| File::open("/dev/cons", OREAD))
+                    .and_then(|console| {
+                        let group = named.map_or_else(libr9::own_pid, Ok)?;
+                        let consctl = File::open("/dev/consctl", libr9::OWRITE)?;
+                        consctl.write(format!("notegroup {group}").as_bytes())?;
+                        say.write(b"open")?;
+                        libr9::sleep(PATIENCE_MS);
+                        drop(console);
+                        Ok(())
+                    });
+                used.unwrap_or_else(|err| libr9::fail("a window's program", err));
+                libr9::exits("no note came")
+            }
+            Ok(Forked::Parent(pid)) => {
+                drop(say);
+                expect(said.read(&mut [0; 8]) == Ok(4), "a window's program has ended");
+                pid
+            }
+            Err(err) => libr9::fail("a window's program", err),
+        }
+    };
+    let owner = libr9::own_user().unwrap_or_else(|err| libr9::fail("/dev/user", err));
+    let is_running = |pid| libr9::process(pid).is_ok_and(|process| process.is_some());
+    let ends = |what| {
+        let ended = libr9::wait();
+        expect(ended.is_ok_and(|ended| ended.status.contains("hangup")), what);
+    };
+    let first = start("-r 20 60 100 80", &owner, None);
+    let other = start("-r 200 60 100 80", "none", Some(first));
+    tell("200 60 100 80 ", "wctl", "delete");
+    let last = start("-r 200 200 100 80", "ann", None);
+    tell("200 200 100 80 ", "wctl", "delete");
+    ends("a window's note doesn't reach another user's program");
+    expect(!is_running(last), "another program got the note");
+    expect(is_running(first), "a note reached a process that doesn't use the window");
+    tell("20 60 100 80 ", "wctl", "delete");
+    ends("a window's note doesn't reach its program");
+    write_file(&format!("/proc/{other}/ctl"), b"kill");
+    expect(libr9::wait().is_ok(), "the program that names another is lost");
 }
 
 /// Write `message` to `file` of the window whose `wctl` starts with `place`.

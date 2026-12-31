@@ -24,7 +24,7 @@ What does change for you:
 
 **A program that you start with `none`,** because you don't trust it:
 
-- has all these limits, and owns nothing: of the files that it makes on a disk it can later only do what their mode gives to everybody;
+- has all these limits, and owns nothing: of the files that it makes, on a disk or in memory, it can later only do what their mode gives to everybody;
 - can still read what is typed at the console where it runs, and take `^C` there. Run such a program in a window of its own;
 - can still use up memory, processes and the time of the machine.
 

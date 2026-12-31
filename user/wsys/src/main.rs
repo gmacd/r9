@@ -271,22 +271,37 @@ fn pass_on(from: &File, to: &File) -> Result<(), Error> {
 }
 
 /// Send each note that `notes` gives, with a process whose group it is for.  When that has
-/// ended nobody gets it, nor if it is another user's: the host's owner could send that, and whoever
-/// names a process to a window may not.
+/// ended nobody gets it, nor if it has no file of the window open: whoever writes to a `consctl` can
+/// name any process there, and this one may send to all.
 fn send_notes(notes: &File) -> Result<(), Error> {
     let own = libr9::file_number(&format!("#p/{}/noteid", libr9::own_pid()?))?;
-    let user = libr9::own_user()?;
     let mut message = [0; 64];
     loop {
         let len = notes.read(&mut message)?;
         let message = core::str::from_utf8(&message[..len]).unwrap_or("");
-        let Some((note, pid)) = message.split_once(' ') else { return Ok(()) };
-        if libr9::file_number(&format!("#p/{pid}/noteid")).is_ok_and(|group| group != own) {
+        let mut words = message.split(' ');
+        let (Some(note), Some(pid), Some(window)) = (words.next(), words.next(), words.next())
+        else {
+            return Ok(());
+        };
+        if libr9::file_number(&format!("#p/{pid}/noteid")).is_ok_and(|group| group != own)
+            && window.parse().is_ok_and(|window| uses(pid, window).unwrap_or(false))
+        {
             let group = File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE);
-            let is_own = |group: &File| group.stat().is_ok_and(|stat| stat.uid == user);
-            let _ = group.ok().filter(is_own).map(|group| group.write(note.as_bytes()));
+            let _ = group.map(|group| group.write(note.as_bytes()));
         }
     }
+}
+
+/// Whether the process `pid` has a file of `window` open.
+fn uses(pid: &str, window: u32) -> Result<bool, Error> {
+    let file = File::open(&format!("#p/{pid}/fd"), libr9::OREAD)?;
+    let mut text = Vec::new();
+    let mut piece = [0; 512];
+    while let len @ 1.. = file.read(&mut piece)? {
+        text.extend_from_slice(&piece[..len]);
+    }
+    Ok(winfs::has_open(&String::from_utf8_lossy(&text), window))
 }
 
 /// End the other processes, three of which may be waiting for what does not come.

@@ -127,8 +127,8 @@ enum Link {
     Kbd,
     /// A read waits for a press that a script is for, and `none` is written when there is none.
     Start,
-    /// A read waits for a note that a key sends, and gives it and a process of the group that
-    /// it is for.
+    /// A read waits for a note that a key sends, and gives it, a process of the group that it is
+    /// for, and the window.
     Notes,
 }
 
@@ -198,6 +198,22 @@ impl Node {
             _ => None,
         }
     }
+}
+
+/// Whether a process has a file of `window` open.  `files` is what its `fd` in `/proc` says.  Whoever
+/// writes to a `consctl` can name any process, and this tells one that uses the window.
+pub fn has_open(files: &str, window: u32) -> bool {
+    files.lines().any(|line| {
+        let mut words = line.split_ascii_whitespace().skip(2);
+        let is_mounted = words.next() == Some("M");
+        let qid = words.nth(1).and_then(|word| word.strip_prefix('('));
+        let path = qid.and_then(|path| u64::from_str_radix(path, 16).ok());
+        let is_named = |name: &str| line.rsplit('/').next() == Some(name);
+        is_mounted
+            && KINDS.iter().any(|&(kind, name, _)| {
+                Some(Node::File(window, kind).qid().path) == path && is_named(name)
+            })
+    })
 }
 
 #[derive(Clone, Copy)]

@@ -78,6 +78,8 @@ first.
 A mount stays with the server that it was made with, also when the name in
 .B /srv
 is another's later.
+It also stays with the user who made it: what a program does there counts as theirs, whoever it runs as
+by then.
 .SH EXAMPLES
 .TP
 .L "bind -b $home/bin/rc /bin"

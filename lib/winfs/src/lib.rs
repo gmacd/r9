@@ -61,7 +61,7 @@ use ninep::msg::message_len;
 
 pub use area::Rect;
 pub use desk::{Surface, WINDOWS_MAX};
-pub use server::{MSIZE, Server};
+pub use server::{MSIZE, Server, has_open};
 
 const ERR_READ: &str = "connection broken";
 const ERR_WRITE: &str = "cannot write reply";
