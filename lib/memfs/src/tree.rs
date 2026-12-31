@@ -20,12 +20,9 @@ pub const FILE_MAX: usize = 16 * 1024 * 1024;
 /// The most bytes in a name.
 pub const NAME_MAX: usize = 255;
 
-/// The user and group of every file.
-pub const OWNER: &str = "none";
-
 /// What a file costs of the budget besides its name and its bytes: its place in
 /// the tree and in its directory, each a quarter used at the least.
-pub(crate) const NODE_COST: usize = 512;
+pub(crate) const NODE_COST: usize = 896;
 
 const _: () = assert!(4 * (size_of::<(Id, Node)>() + size_of::<Id>()) <= NODE_COST);
 
@@ -42,7 +39,7 @@ pub(crate) const ERR_NOTEMPTY: &str = "directory not empty";
 pub(crate) const ERR_ROOT: &str = "cannot change the root";
 pub(crate) const ERR_BADNAME: &str = "bad file name";
 pub(crate) const ERR_BADMODE: &str = "mode bits not supported";
-pub(crate) const ERR_FIXED: &str = "only name, mode, mtime and length can change";
+pub(crate) const ERR_FIXED: &str = "type, dev, qid and atime cannot change";
 pub(crate) const ERR_FILEMAX: &str = "file too large";
 pub(crate) const ERR_COUNT: &str = "count too small for a directory entry";
 
@@ -63,6 +60,10 @@ struct Node {
     atime: u32,
     mtime: u32,
     opens: usize,
+    uid: Name,
+    gid: Name,
+    /// Who changed what the file holds last.
+    muid: Name,
     body: Body,
 }
 
@@ -97,10 +98,11 @@ impl Node {
         }
     }
 
-    /// Note that what the file holds has changed at `time`.
-    fn touch(&mut self, time: u32) {
+    /// Note that `user` has changed what the file holds at `time`.
+    fn touch(&mut self, user: Name, time: u32) {
         self.version = self.version.wrapping_add(1);
         self.mtime = time;
+        self.muid = user;
     }
 
     /// What the file costs of the budget.
@@ -119,16 +121,27 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// A tree with an empty root, or an error when `budget` or the memory does not
-    /// hold that.  The root has the time 0 until something changes it.
-    pub fn new(budget: usize) -> Result<Tree, &'static str> {
+    /// A tree with an empty root of `owner`'s, or an error when `budget` or the memory does not
+    /// hold that.  The root has the time 0 until something changes it.  Only its owner can make files
+    /// there, or everybody when nobody owns it.
+    pub fn new(budget: usize, owner: &str) -> Result<Tree, &'static str> {
         let mut tree = Tree { budget: Budget::new(budget), nodes: Table::new(), last: 0 };
-        tree.add(ROOT, "/", DMDIR | PERMS, 0)?;
+        let mode = if fileserver::is_user(owner) { 0o755 } else { PERMS };
+        let owner = Name::new(owner)?;
+        tree.add(ROOT, "/", DMDIR | mode, owner, owner, 0)?;
         Ok(tree)
     }
 
     /// Add the next file, empty, whose directory `dir` does not have it yet.
-    fn add(&mut self, dir: Id, name: &str, mode: u32, time: u32) -> Result<Id, &'static str> {
+    fn add(
+        &mut self,
+        dir: Id,
+        name: &str,
+        mode: u32,
+        user: Name,
+        group: Name,
+        time: u32,
+    ) -> Result<Id, &'static str> {
         let name = new_name(name)?;
         let is_dir = mode & DMDIR != 0;
         let body = if is_dir { Body::Dir(Vec::new()) } else { Body::File(Vec::new()) };
@@ -140,6 +153,9 @@ impl Tree {
             atime: time,
             mtime: time,
             opens: 0,
+            uid: user,
+            gid: group,
+            muid: user,
             body,
         };
         self.nodes.reserve()?;
@@ -183,9 +199,9 @@ impl Tree {
             mtime: node.mtime,
             length: node.bytes().map_or(0, |bytes| bytes.len() as u64),
             name: &node.name,
-            uid: OWNER,
-            gid: OWNER,
-            muid: OWNER,
+            uid: node.uid.as_str(),
+            gid: node.gid.as_str(),
+            muid: node.muid.as_str(),
         })
     }
 
@@ -246,8 +262,9 @@ impl Tree {
         result
     }
 
-    /// Cut the file `id` to `len` bytes, or fill it up to that with zeros, at `time`.
-    fn set_len(&mut self, id: Id, len: u64, time: u32) -> Result<(), &'static str> {
+    /// Cut the file `id` to `len` bytes, or fill it up to that with zeros.
+    fn set_len(&mut self, id: Id, len: u64, by: By<'_>) -> Result<(), &'static str> {
+        let user = Name::new(by.uid)?;
         let len = usize::try_from(len).ok().filter(|&len| len <= FILE_MAX).ok_or(ERR_FILEMAX)?;
         self.reserve(id, len)?;
         let node = self.nodes.get_mut(id).ok_or(ERR_GONE)?;
@@ -259,7 +276,7 @@ impl Tree {
         }
         fill(bytes, len);
         self.budget.give(had - bytes.capacity());
-        node.touch(time);
+        node.touch(user, by.time);
         Ok(())
     }
 
@@ -296,11 +313,13 @@ impl fileserver::Tree for Tree {
         if mode & !(DMDIR | MODES) != 0 {
             return Err(ERR_BADMODE);
         }
+        let user = Name::new(by.uid)?;
         reserve_one(self.node_mut(dir)?.files_mut()?)?;
-        let id = self.add(dir, name, mode, by.time)?;
+        let group = self.node(dir)?.gid;
+        let id = self.add(dir, name, mode, user, group, by.time)?;
         let dir = self.node_mut(dir)?;
         dir.files_mut()?.push(id);
-        dir.touch(by.time);
+        dir.touch(user, by.time);
         Ok(id)
     }
 
@@ -313,11 +332,12 @@ impl fileserver::Tree for Tree {
         if self.node(id)?.files().is_ok_and(|files| !files.is_empty()) {
             return Err(ERR_NOTEMPTY);
         }
+        let user = Name::new(by.uid)?;
         let dir = self.node_mut(dir)?;
         let files = dir.files_mut()?;
         files.retain(|&file| file != id);
         trim(files);
-        dir.touch(by.time);
+        dir.touch(user, by.time);
         self.node_mut(id)?.parent = None;
         self.free_unused(id);
         Ok(())
@@ -381,6 +401,7 @@ impl fileserver::Tree for Tree {
         if data.is_empty() {
             return Ok(());
         }
+        let user = Name::new(by.uid)?;
         self.reserve(id, end)?;
         let node = self.node_mut(id)?;
         let bytes = node.bytes_mut()?;
@@ -388,12 +409,12 @@ impl fileserver::Tree for Tree {
         let (over, new) = data.split_at(data.len().min(bytes.len() - start));
         bytes[start..start + over.len()].copy_from_slice(over);
         bytes.extend_from_slice(new);
-        node.touch(by.time);
+        node.touch(user, by.time);
         Ok(())
     }
 
     fn empty(&mut self, id: Id, by: By<'_>) -> Result<(), &'static str> {
-        self.set_len(id, 0, by.time)
+        self.set_len(id, 0, by)
     }
 
     fn set_atime(&mut self, id: Id, time: u32) -> Result<(), &'static str> {
@@ -405,19 +426,26 @@ impl fileserver::Tree for Tree {
         self.stat_of(id)?.encode(buf)
     }
 
-    /// Make the changes `wanted` has over [`Stat::unchanged`]: the name, the mode but for
-    /// [`DMDIR`], the time of the last write, and the length of a file.  Any other is refused, and then nothing changes.  A file that has been removed has no name to change.
+    /// Make the changes `wanted` has over [`Stat::unchanged`]: the name, the mode but for [`DMDIR`], the time
+    /// of the last write, the length of a file, and the owner, the group and who changed it last.  A new
+    /// length or time makes the user of `by` that.  Any other is refused, and then nothing changes.  A file
+    /// that has been removed has no name to change.
     fn wstat(&mut self, id: Id, wanted: &Stat<'_>, by: By<'_>) -> Result<(), &'static str> {
         const KEEP: Stat<'static> = Stat::unchanged();
         let node = self.node(id)?;
-        let Stat { name, mode, mtime, length, .. } = *wanted;
-        let allowed = Stat { name, mode, mtime, length, ..KEEP };
+        let Stat { name, mode, mtime, length, uid, gid, muid, .. } = *wanted;
+        let allowed = Stat { name, mode, mtime, length, uid, gid, muid, ..KEEP };
         if *wanted != allowed {
             return Err(ERR_FIXED);
         }
         if wanted.mode != KEEP.mode && (wanted.mode ^ node.mode) & !MODES != 0 {
             return Err(ERR_BADMODE);
         }
+        let user = Name::new(by.uid)?;
+        let named = |name: &str, was| if name.is_empty() { Ok(was) } else { Name::new(name) };
+        let (uid, gid) = (named(uid, node.uid)?, named(gid, node.gid)?);
+        let is_changed = (wanted.length, wanted.mtime) != (KEEP.length, KEEP.mtime);
+        let muid = named(muid, if is_changed { user } else { node.muid })?;
         let had = node.name.len();
         let name = if wanted.name == KEEP.name || wanted.name == node.name {
             None
@@ -430,11 +458,11 @@ impl fileserver::Tree for Tree {
         let taken = name.as_ref().map_or(0, String::len);
         self.budget.take(taken)?;
         if wanted.length != KEEP.length {
-            self.set_len(id, wanted.length, by.time).inspect_err(|_| self.budget.give(taken))?;
+            self.set_len(id, wanted.length, by).inspect_err(|_| self.budget.give(taken))?;
         }
         if let Some(name) = name {
             let dir = self.above(id)?;
-            self.node_mut(dir)?.touch(by.time);
+            self.node_mut(dir)?.touch(user, by.time);
             self.node_mut(id)?.name = name;
             self.budget.give(had);
         }
@@ -445,6 +473,7 @@ impl fileserver::Tree for Tree {
         if wanted.mtime != KEEP.mtime {
             node.mtime = wanted.mtime;
         }
+        (node.uid, node.gid, node.muid) = (uid, gid, muid);
         Ok(())
     }
 

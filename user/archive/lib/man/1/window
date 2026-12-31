@@ -41,7 +41,9 @@ Make a window for a menu: without a border, at the mouse, above all others.
 is a script that makes the first windows when the machine has started.
 One of this name in
 .B $home/bin/rc
-takes its place.
+takes its place, and must be executable, as
+.IR chmod (1)
+has it.
 .SH EXAMPLES
 .TP
 .L "window -r 40 60 900 600"

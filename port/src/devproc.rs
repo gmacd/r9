@@ -22,7 +22,12 @@
 //! wakes it.  The others are for debuggers, and [`proc::stop`] says what a stop is.  `stop` asks
 //! for one and waits until the process is still, `waitstop` only waits, `start` has a stopped
 //! process go on or takes back a stop that has not come yet, and `startstop` starts one and waits.
-//! `step` does that for one instruction, and a system call is one.
+//! `stopall`, `startall` and `startstopall` are `stop`, `start` and `startstop` for all processes
+//! that have the memory of this one: `startstopall` has them go on until one stops, stops the others
+//! and returns when all are still.  One that is asleep in a call counts as still, also when nothing
+//! can interrupt its sleep, and stops when the call is done.  Whoever writes one of these must be
+//! allowed to control every one of them.
+//! `step` does what `startstop` does for one instruction, and a system call is one.
 //! `startsyscall` does it up to the entry of the next system call, and from there to the end of
 //! that one.  A child that is forked meanwhile stops at its own first call.
 //! `hang` has the process, and children that it forks from then on, stop after each exec, and
@@ -54,10 +59,15 @@
 //! process stops at it when somebody waits for a stop, and else it is a fault.  The other files
 //! are only read.  `syscall` has the call that a traced process is in or was stopped at, as
 //! [`CallText`] says, and is empty for any other.  `segment` has a line for each segment: its type,
-//! `R` when it is only read, where it starts and ends, in hex, and how many hold its memory.  `fd`
+//! `R` when it is only read, where it starts and ends, in hex, and how many hold its memory.
+//! `members` has the pids of all processes with this memory, its own too, in decimal, each in a
+//! line, the lowest first.  It is of the memory that the process had at the open, so it still tells
+//! of the others when that one has ended or has other memory, and is empty when none is left.
+//! Whoever reads it must be allowed to control all of them.  `fd`
 //! has the name of the current directory, and then a line for each descriptor: its number, `r`,
 //! `w` or `rw`, the letter of the device, which of its trees the file is in, the file's qid, the
-//! most that one call moves, the offset, and the name.  `text` is the file that the process runs,
+//! most that one call moves, the offset, the number of the connection by which it is mounted, 0 if it
+//! isn't, and the name.  `text` is the file that the process runs,
 //! which its last exec opened; it reads whatever became of the name since.  `ns` has the commands
 //! that make the name space again, as [`Nspace::binds`](crate::namespace::Nspace::binds) says, with
 //! the names as `rc` takes them, and then `cd` and the current directory.  One that is kept after
@@ -77,8 +87,8 @@
 //! and takes another number, up to 8.  The oldest end when there are more.
 //!
 //! A qid holds the pid, and every call looks the
-//! process up again, so a file outlives its process but then only fails.  An open `mem` is of the
-//! memory that the process had at the open, and fails once an exec has given it another.  The
+//! process up again, so a file outlives its process but then only fails.  An open `mem` or `members` is of the
+//! memory that the process had at the open, and `mem` fails once an exec has given it another.  The
 //! device keeps no other state.  A
 //! process that has ended is not there, collected or not.  Pids count up in 64
 //! bits and are never reused; if they came to wrap, a file left open would
@@ -131,8 +141,9 @@ const FP_REGISTERS_LEN: usize = size_of::<FpState>();
 /// The most bytes of a line of `segment`, with a count of twenty digits.
 const SEGMENT_MAX: usize = 6 + 1 + 1 + 2 * 17 + 21 + 1;
 
-/// The most bytes of a line of `fd` before the name, with a tree and an offset of twenty digits.
-const DESCRIPTOR_MAX: usize = 3 + 3 + 2 + 21 + " ( )".len() + 16 + 11 + 3 + 6 + 21 + 1;
+/// The most bytes of a line of `fd` before the name, with a tree, an offset and a connection of twenty
+/// digits.
+const DESCRIPTOR_MAX: usize = 3 + 3 + 2 + 21 + " ( )".len() + 16 + 11 + 3 + 6 + 21 + 21 + 1;
 
 /// The bits of a qid path below the pid, which hold the [`File`].
 const FILE_BITS: u32 = 5;
@@ -161,6 +172,7 @@ enum File {
     FpRegisters = 14,
     Space = 15,
     Call = 16,
+    Members = 17,
 }
 
 impl File {
@@ -189,7 +201,7 @@ impl File {
 }
 
 /// The files of a process's directory and their names.
-const FILES: [(File, &str); 14] = [
+const FILES: [(File, &str); 15] = [
     (File::Status, "status"),
     (File::Ctl, "ctl"),
     (File::Args, "args"),
@@ -200,6 +212,7 @@ const FILES: [(File, &str); 14] = [
     (File::FpRegisters, "fpregs"),
     (File::Memory, "mem"),
     (File::Segments, "segment"),
+    (File::Members, "members"),
     (File::Descriptors, "fd"),
     (File::Call, "syscall"),
     (File::Text, "text"),
@@ -329,6 +342,14 @@ fn read_call(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
     Ok(lines.len())
 }
 
+/// Read the `members` of the memory `space` at `offset` into `buf`.
+#[inline(never)]
+fn read_members(space: Option<SpaceId>, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    let mut lines = Lines::new(offset, buf);
+    _ = proc::members(space)?.iter().try_for_each(|pid| writeln!(lines, "{pid}"));
+    Ok(lines.len())
+}
+
 /// Read the `regs` of the process `pid` at `offset` into `buf`.
 #[inline(never)]
 fn read_registers(pid: Pid, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
@@ -419,10 +440,11 @@ fn descriptor_text(fd: usize, chan: &Chan) -> Text<DESCRIPTOR_MAX> {
     let Place { dev, instance, qid } = chan.place();
     let letter = dev::DEVICES[dev].letter as char;
     let (path, version, ty, offset) = (qid.path, qid.version, qid.ty, chan.offset());
-    let iounit = crate::devmnt::limit(chan).map_or(IOUNIT, |limit| limit.min(IOUNIT));
+    let connection = devmnt::session_number(chan);
+    let iounit = devmnt::limit(chan).map_or(IOUNIT, |limit| limit.min(IOUNIT));
     Text::format(format_args!(
         "{fd:>3} {access:<2} {letter} {instance:>4} ({path:016x} {version} {ty:02x}) \
-         {iounit:>5} {offset:>8} "
+         {iounit:>5} {offset:>8} {connection:>4} "
     ))
 }
 
@@ -596,7 +618,7 @@ impl Dev for Processes {
             if !is_open {
                 return Err(ERR_BADARG);
             }
-            if file == File::Memory {
+            if matches!(file, File::Memory | File::Members) {
                 chan.set_private(Private::Memory(proc::space_of(pid)?));
             }
             return Ok(chan);
@@ -616,7 +638,7 @@ impl Dev for Processes {
             return dev::read_records_with_len(dev::PROC, offset, buf, entries);
         }
         let (pid, file) = file_of(chan);
-        if file.is_private() {
+        if file.is_private() && file != File::Members {
             dev::check(self, chan.qid(), 4)?;
         }
         match file {
@@ -642,6 +664,7 @@ impl Dev for Processes {
             File::FpRegisters => read_fp_registers(pid, offset, buf),
             File::Memory => proc::read_memory(pid, space_of(chan), address(offset)?, buf),
             File::Segments => read_segments(pid, offset, buf),
+            File::Members => read_members(space_of(chan), offset, buf),
             File::Descriptors => read_files(pid, offset, buf),
             File::Space => read_space(pid, offset, buf),
             File::Call => read_call(pid, offset, buf),
@@ -681,6 +704,9 @@ impl Dev for Processes {
                 b"waitstop" => proc::wait_stopped(pid)?,
                 b"start" => proc::start(pid)?,
                 b"startstop" => proc::start_and_wait(pid)?,
+                b"stopall" => proc::stop_all(pid)?,
+                b"startall" => proc::start_all(pid)?,
+                b"startstopall" => proc::start_all_and_wait(pid)?,
                 b"step" => proc::step(pid)?,
                 b"startsyscall" => proc::trace(pid)?,
                 b"hang" => proc::set_hang(pid, true)?,
@@ -1288,7 +1314,7 @@ mod tests {
         let line = |fd, access, letter, chan: &Chan, offset| {
             let qid = chan.qid();
             format!(
-                "{fd:>3} {access:<2} {letter}    0 ({:016x} {} {:02x})  8192 {offset:>8} {}\n",
+                "{fd:>3} {access:<2} {letter}    0 ({:016x} {} {:02x})  8192 {offset:>8}    0 {}\n",
                 qid.path,
                 qid.version,
                 qid.ty,
@@ -1312,7 +1338,7 @@ mod tests {
 
         let qid = Qid { path: u64::MAX, version: u32::MAX, ty: u8::MAX };
         let wide = Chan::new(dev::DEVICES.len() - 1, qid, b"x").expect("there is memory");
-        assert!(descriptor_text(63, &wide).as_bytes().ends_with(b" 8192        0 "));
+        assert!(descriptor_text(63, &wide).as_bytes().ends_with(b" 8192        0    0 "));
     }
 
     /// `ns` has the binds and the current directory, quoted for `rc`, and reads in pieces.  Nothing

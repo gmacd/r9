@@ -38,7 +38,7 @@ impl Subject for memfs::Tree {
     const FILE_MAX: u64 = memfs::FILE_MAX as u64;
 
     fn empty_tree() -> memfs::Tree {
-        memfs::Tree::new(64 * 1024 * 1024).unwrap()
+        memfs::Tree::new(64 * 1024 * 1024, "none").unwrap()
     }
 
     fn assert_empty(server: &mut Server<memfs::Tree, Clock>, before: usize) {

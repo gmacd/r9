@@ -138,7 +138,7 @@ fn check_held() {
         let is_held = |message: &[u8]| message[4] == TREAD && libr9::write_all(holds, b"h");
         let read = |buf: &mut [u8]| libr9::read(theirs, buf);
         let write = |buf: &[u8]| libr9::write_all(theirs, buf);
-        if let Ok(tree) = memfs::Tree::new(BUDGET) {
+        if let Ok(tree) = memfs::Tree::new(BUDGET, "none") {
             let mut server = fileserver::Server::new(tree, || 0);
             server.set_checks(false);
             let _ = fileserver::serve_holding(&mut server, is_held, read, write);

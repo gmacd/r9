@@ -196,8 +196,9 @@ impl State {
 }
 
 /// What programs have, but for their fids.
-#[derive(Default)]
 struct Held {
+    /// The user whose files these are.
+    owner: Rc<str>,
     controls: Vec<Control>,
     /// The bytes that are kept for all files that were read from their start.
     said: usize,
@@ -211,9 +212,11 @@ pub struct Server {
     held: Held,
 }
 
-impl Default for Server {
-    fn default() -> Server {
-        Server { fids: LiveServer::new(MSIZE), held: Held::default() }
+impl Server {
+    /// A server of `owner`'s, who alone can attach.
+    pub fn new(owner: &str) -> Server {
+        let held = Held { owner: owner.into(), controls: Vec::new(), said: 0, is_end: false };
+        Server { fids: LiveServer::new(MSIZE), held }
     }
 }
 
@@ -282,7 +285,10 @@ impl<F: Files> Live for Served<'_, F> {
     type State = State;
     type Error = Reason;
 
-    fn attach(&mut self, _user: &str, dir: &str) -> Result<(Node, State), Reason> {
+    fn attach(&mut self, user: &str, dir: &str) -> Result<(Node, State), Reason> {
+        if *user != *self.held.owner {
+            return Err(ERR_PERM.into());
+        }
         let is_path = dir.starts_with(['/', '#']) && names::resolve("/", dir.as_bytes()).is_ok();
         if !dir.is_empty() && !is_path {
             return Err(ERR_SPEC.into());
@@ -307,7 +313,7 @@ impl<F: Files> Live for Served<'_, F> {
     }
 
     fn stat(&self, node: Node, data: &mut Vec<u8>) -> Result<(), Reason> {
-        stat(node, &self.session.editor, data)
+        stat(node, &self.session.editor, &self.held.owner, data)
     }
 
     fn access(&self, node: Node) -> (bool, bool) {
@@ -641,7 +647,7 @@ fn child(dir: Node, next: u64, editor: &Editor) -> Result<Option<(Node, u64)>, R
 }
 
 /// Add the record of `node` to `data`.
-fn stat(node: Node, editor: &Editor, data: &mut Vec<u8>) -> Result<(), Reason> {
+fn stat(node: Node, editor: &Editor, owner: &str, data: &mut Vec<u8>) -> Result<(), Reason> {
     let number;
     let (name, mode) = match node {
         Node::Root => ("/", 0o555),
@@ -675,9 +681,9 @@ fn stat(node: Node, editor: &Editor, data: &mut Vec<u8>) -> Result<(), Reason> {
         mtime: 0,
         length: length as u64,
         name,
-        uid: "acme",
-        gid: "acme",
-        muid: "acme",
+        uid: owner,
+        gid: owner,
+        muid: owner,
     };
     Ok(add_stat(&stat, data)?)
 }

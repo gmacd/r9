@@ -3,7 +3,7 @@
 
 use core::arch::asm;
 
-use super::harness::{expect, read_file, remove_all, write_file};
+use super::harness::{expect, read_file, remove_all, write_program};
 use super::interrupt::{child, wait_asleep};
 use super::notes::collect;
 use super::*;
@@ -231,7 +231,7 @@ fn check_the_running() {
 fn check_a_removed_program() {
     let (path, other) = ("/tmp/gone", "/boot/bin/echo");
     let program = read_file("/boot/bin/cat");
-    write_file(path, &program);
+    write_program(path, &program);
     let Some((r, w)) = libr9::pipe() else { libr9::exits("selftest: a pipe was not made") };
     let pid = child(libr9::RFFDG, || {
         let is_ready = libr9::dup(r, 0).is_some() && libr9::close(r) && libr9::close(w);
@@ -243,7 +243,7 @@ fn check_a_removed_program() {
         libr9::sleep(1);
     }
     remove_all(&[path]);
-    write_file(path, &read_file(other));
+    write_program(path, &read_file(other));
     let text = read_file(&alloc::format!("/proc/{pid}/text"));
     expect(text == program, "a program has another file");
     remove_all(&[path]);

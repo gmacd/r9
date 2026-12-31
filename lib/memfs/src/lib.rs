@@ -3,7 +3,8 @@
 //! program gives [`serve`] a clock, a way to read from the connection and one to write to
 //! it.
 //!
-//! There are no users: every file belongs to [`OWNER`], whoever makes it.  A file has the
+//! A file belongs to who makes it, and has the group of its directory.  The root belongs to who started
+//! the server, and each user is alone in the group of their own name.  A file has the
 //! time it was last written and last read, and a directory that of the last file that came,
 //! went or was renamed.
 //!
@@ -33,20 +34,20 @@ mod testalloc;
 mod tests;
 
 pub use fileserver::{MSIZE, MSIZE_MIN, NFID};
-pub use tree::{FILE_MAX, NAME_MAX, OWNER, Tree};
+pub use tree::{FILE_MAX, NAME_MAX, Tree};
 
 use fileserver::Server;
 
-/// Serve a new, empty tree, which may take `budget` bytes, until the connection
+/// Serve a new, empty tree of `owner`'s, which may take `budget` bytes, until the connection
 /// ends between two messages, as [`fileserver::serve`] does.  `now` gives the seconds since
 /// 1970.  Fails at once when the budget has no room for the root.
 pub fn serve(
     budget: usize,
+    owner: &str,
     now: impl FnMut() -> u32,
     read: impl FnMut(&mut [u8]) -> Option<usize>,
     write: impl FnMut(&[u8]) -> bool,
 ) -> Result<(), &'static str> {
-    let mut server = Server::new(Tree::new(budget)?, now);
-    server.set_checks(false);
+    let mut server = Server::new(Tree::new(budget, owner)?, now);
     fileserver::serve(&mut server, read, write)
 }

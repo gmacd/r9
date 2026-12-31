@@ -407,11 +407,12 @@ fn check_cp() {
     tells_twins_apart("cp", SELF);
 
     make_large();
-    fails("cp", &["large", "new", "full"], &[("full/large", "file system full")]);
+    fails("cp", &["large", "full"], &[("full/large", "file system full")]);
     let is_part = |stat: OwnedStat| stat.length > 0 && stat.length < LARGE;
     expect(path_stat("full/large").is_ok_and(is_part), "cp did not leave the part it wrote");
-    expect_file("full/new", b"new", 0o640);
     works("rm", &["full/large"]);
+    works("cp", &["new", "full"]);
+    expect_file("full/new", b"new", 0o640);
     fails("cp", &["large", "full/new"], &[("full/new", "file system full")]);
     expect_file("full/new", b"new", 0o640);
     prints("ls", &["full"], "full/new\n");
@@ -645,7 +646,9 @@ fn check_ls_columns() {
     prints("ls", &["-s", "c"], "   0 c/0\n   1 c/1\n   1 c/k\n   2 c/l\n   0 c/m\n");
     prints("ls", &["-F", "--", "-x"], "-x*\n");
     let dev = path_stat("c").map_or(0, |stat| stat.dev);
-    let long = |mode, len, name| format!("{mode} M {dev} none none {len:>7} Jan  1 00:00 {name}\n");
+    let own = libr9::own_user().unwrap_or_else(|err| libr9::fail("/dev/user", err));
+    let long =
+        |mode, len, name| format!("{mode} M {dev} {own} {own} {len:>7} Jan  1 00:00 {name}\n");
     let lines = [
         long("--rw----r--", 0, "c/0"),
         long("--rw-r-----", 1, "c/1"),

@@ -165,7 +165,8 @@ pub(super) fn may_control(table: &Table, sender: usize, idx: usize) -> bool {
 /// Have the running process belong to `user` from now on, in a new note group, and forget what
 /// debuggers want of it.  Only the host's owner may become another than [`NOBODY`].  A process that shares
 /// its open files, its name space, its environment or its memory with another may not: what one of
-/// them opens, binds, sets or writes would be the other's.
+/// them opens, binds, sets or writes would be the other's.  One that has ended doesn't count for the
+/// memory, though that is still there until its CPU has let go of it; one that is kept for a debugger does.
 pub fn become_user(user: User) -> crate::Result<()> {
     let me = up().expect("become_user: no process runs");
     with_table(|table| {
@@ -178,9 +179,14 @@ pub fn become_user(user: User) -> crate::Result<()> {
             is_same(&own.fdg, &other.fdg)
                 || is_same(&own.ns, &other.ns)
                 || is_same(&own.env, &other.env)
-                || is_same(&own.space, &other.space)
         };
-        if table.procs.iter().any(|other| other.pid != me && shares(other)) {
+        let is_sharing = table.procs.iter().any(|other| other.pid != me && shares(other));
+        let has_memory = |other| {
+            [Membership::Full, Membership::Kept]
+                .iter()
+                .any(|&membership| table.is_member_beside(other, idx, membership))
+        };
+        if is_sharing || (0..NPROC).any(|other| other != idx && has_memory(other)) {
             return Err(ERR_SHARED);
         }
         let note_group = table.new_note_group();

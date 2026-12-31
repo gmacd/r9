@@ -72,6 +72,12 @@ fn check_commands() {
     expect_all(
         "/tmp/rc-words",
         "",
+        "rc: /tmp/rc-words: file is not executable\n",
+        "file is not executable",
+    );
+    expect_all(
+        "chmod +x /tmp/rc-words; /tmp/rc-words",
+        "",
         "rc: /tmp/rc-words: load: the file ends early\n",
         "load: the file ends early",
     );

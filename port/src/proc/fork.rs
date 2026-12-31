@@ -401,7 +401,10 @@ fn add_child(
         let (name, args, program) = (parent.name, parent.args, parent.program);
         let (mut note_group, user) = (parent.note_group, parent.user);
         let is_closed = parent.is_closed;
-        let stops = parent.stops.inherited();
+        let stops = match start {
+            Start::Copy(_) => parent.stops.inherited(),
+            Start::Joined(..) => parent.stops.joined(stop::is_any_held(table, my_idx)),
+        };
         if let Some(parent) = &parent.notes {
             match start {
                 Start::Copy(_) => notes.inherit(parent),

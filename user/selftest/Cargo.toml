@@ -10,5 +10,6 @@ input = { path = "../../lib/input" }
 libr9 = { path = "../libr9" }
 memfs = { path = "../../lib/memfs" }
 menu = { path = "../../lib/menu" }
+ninep = { path = "../../lib/ninep" }
 plumb = { path = "../../lib/plumb" }
 usb = { path = "../../lib/usb" }

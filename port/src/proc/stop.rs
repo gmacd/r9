@@ -13,9 +13,9 @@
 //! - It was [traced](super::calls) to the end of its call, which is done.
 //! - [`stop`] asked for it.  The stop uses that up.
 //! - It [hangs](set_hang) after an exec, and the program it is about to enter is new.
-//! - A note is due and somebody waits for a stop, but not for that at a system call.  The
-//!   note is delivered once the process is
-//!   started, and only the next one stops it again.
+//! - A note is due and somebody waits for a stop, but not for that at a system call, unless it is
+//!   held with all others that share its memory.  The note is delivered once the
+//!   process is started, and only the next one stops it again.
 //!
 //! A stop does not end a sleep, so that a debugger changes nothing that it looks at.  The process
 //! stops when its call is done.  But one that is asleep when a stop was asked for is as *still* as
@@ -28,11 +28,24 @@
 //! process is still, it has ended, or somebody has started it.  So the wait does not depend on what
 //! the process does after that.  A wait that is interrupted leaves what was asked for as it is, and
 //! the process that it had started is to stop, so that it does not come to a breakpoint which
-//! nobody waits for.
+//! nobody waits for.  When it had started all, all are to stop, and so is one that joins them then.
+//!
+//! Processes that share their memory have one text, so a breakpoint is there for all of them, and
+//! one that nobody waits for ends them all.  So they can be [stopped](stop_all) and
+//! [started](start_all_and_wait) together.  Each of them then has the pid of the one that waits, and
+//! one that joins them gets it too.  One that joins while any of them is held by such a stop, as
+//! when only one of them does a step, is to stop as well: at the latest right after its first way to
+//! user mode, where an interrupt awaits it.  Whenever a CPU lets go of one,
+//! and when one ends or leaves for another program, the rest are looked at: if one has stopped the
+//! others are asked to, and when all are still the wait is over.  One that leaves is nobody's
+//! concern any more.  None can keep the wait up for ever: one that is asleep is still, whether or
+//! not its sleep can be interrupted, and any other comes to its way to user mode, to a sleep or to
+//! its end.
 
 use super::calls::Call;
 use super::note::Note;
 use super::*;
+use crate::arch::interrupt_cpu;
 use crate::dev::{ERR_INTERRUPTED, ERR_PERM};
 
 /// The error string for a message that only a stopped process takes, and for a wait that ends as
@@ -70,7 +83,7 @@ pub(super) enum Trace {
 #[derive(Clone, Copy)]
 pub(super) struct Stops {
     /// Whether it is to stop at its next way to user mode.
-    is_asked: bool,
+    pub(super) is_asked: bool,
     /// Whether it is to stop for a breakpoint that it has come to or for its step, which is done.
     trapped: Option<Why>,
     /// Whether it goes on for one instruction only, until it stops for whatever reason.
@@ -87,6 +100,10 @@ pub(super) struct Stops {
     pub(super) passes_note: bool,
     /// The process that waits for this one to be still, or 0.
     pub(super) waiter: Pid,
+    /// Whether that waits for all that share the memory.
+    is_for_all: bool,
+    /// Whether this one was asked to stop with all others, and has not been started since.
+    pub(super) is_held: bool,
     /// What became of the wait of this process for another, which takes it as it returns.
     told: Option<crate::Result<()>>,
 }
@@ -102,6 +119,18 @@ impl Stops {
         (self.is_asked, self.steps, self.trace) = (false, false, Trace::No);
     }
 
+    /// Be to stop, as one is that was asked.
+    #[cfg(test)]
+    pub(super) fn ask_for_test(&mut self) {
+        self.is_asked = true;
+    }
+
+    /// Have been waited for with all others, or not.
+    #[cfg(test)]
+    pub(super) fn wait_for_test(&mut self, is_for_all: bool) {
+        self.is_for_all = is_for_all;
+    }
+
     pub(super) const NONE: Stops = Stops {
         is_asked: false,
         trapped: None,
@@ -112,13 +141,28 @@ impl Stops {
         why: Why::Asked,
         passes_note: false,
         waiter: 0,
+        is_for_all: false,
+        is_held: false,
         told: None,
     };
 
-    /// Those of a child of a fork.
+    /// Those of a child of a fork.  One that is held with all others is traced for itself alone.
     pub(super) fn inherited(&self) -> Stops {
-        let trace = if self.trace == Trace::No { Trace::No } else { Trace::ToEntry };
+        let is_traced = self.trace != Trace::No && !self.is_held;
+        let trace = if is_traced { Trace::ToEntry } else { Trace::No };
         Stops { hangs: self.hangs, trace, ..Stops::NONE }
+    }
+
+    /// Those of a process that this one starts in its memory, where some are held or none.
+    pub(super) fn joined(&self, is_held: bool) -> Stops {
+        let is_for_all = self.is_for_all && self.waiter != 0;
+        Stops {
+            is_asked: is_held,
+            waiter: if is_for_all { self.waiter } else { 0 },
+            is_for_all,
+            is_held,
+            ..self.inherited()
+        }
     }
 }
 
@@ -154,7 +198,11 @@ pub(super) fn is_to_stop(proc: &mut Proc) -> bool {
         Why::Asked
     } else if stops.hangs && !proc.has_registers {
         Why::Exec
-    } else if is_note_due && stops.waiter != 0 && !stops.passes_note && stops.trace == Trace::No {
+    } else if is_note_due
+        && stops.waiter != 0
+        && !stops.passes_note
+        && (stops.trace == Trace::No || stops.is_held)
+    {
         Why::Note
     } else {
         return false;
@@ -211,12 +259,116 @@ fn is_still(proc: &Proc) -> bool {
 
 /// End the wait for the process in the slot `idx`, if there is one, with `result`.
 pub(super) fn tell(table: &mut Table, idx: usize, result: crate::Result<()>) {
-    let waiter = core::mem::take(&mut table.procs[idx].stops.waiter);
-    if waiter != 0
-        && let Some(waiting) = table.slot_of(waiter)
-    {
+    let waiter = table.procs[idx].stops.waiter;
+    if waiter == 0 {
+        return;
+    }
+    end_wait(table, waiter, false);
+    if let Some(waiting) = table.slot_of(waiter) {
         table.procs[waiting].stops.told = Some(result);
         crate::sleep::wake_process(table, waiter);
+    }
+}
+
+/// Have the process `waiter` wait for none any more, and ask those it waited for to stop if `asks`.
+fn end_wait(table: &mut Table, waiter: Pid, asks: bool) {
+    for proc in table.procs.iter_mut().filter(|proc| proc.stops.waiter == waiter) {
+        proc.stops.waiter = 0;
+        if asks {
+            proc.stops.is_held |= proc.stops.is_for_all;
+            ask(proc);
+        }
+    }
+}
+
+/// Whether the live process in the slot `other` has the memory of the one in the slot `idx`, or is
+/// that.  One that is ending has it no more.
+fn shares(table: &Table, other: usize, idx: usize) -> bool {
+    let has = |membership| table.is_member_beside(other, idx, membership);
+    table.procs[other].is_live() && (other == idx || has(Membership::Full) || has(Membership::Kept))
+}
+
+/// Do `f` with each process that has the memory of the one in the slot `idx`, that one too, until it
+/// fails.
+fn for_all(
+    table: &mut Table,
+    idx: usize,
+    mut f: impl FnMut(&mut Table, usize) -> crate::Result<()>,
+) -> crate::Result<()> {
+    (0..NPROC).try_for_each(|i| if shares(table, i, idx) { f(table, i) } else { Ok(()) })
+}
+
+/// Whether `is` holds for any process that has the memory of the one in the slot `idx`.
+fn any(table: &Table, idx: usize, is: impl Fn(&Proc) -> bool) -> bool {
+    (0..NPROC).any(|i| shares(table, i, idx) && is(&table.procs[i]))
+}
+
+/// Whether one that joins the memory of the process in the slot `idx` is to stop with those there.
+pub(super) fn is_any_held(table: &Table, idx: usize) -> bool {
+    any(table, idx, |proc| proc.stops.is_held)
+}
+
+/// Ask all that have the memory of the process in the slot `idx` to stop.
+fn ask_all(table: &mut Table, idx: usize) {
+    let _ = for_all(table, idx, |table, i| {
+        ask(&mut table.procs[i]);
+        table.procs[i].stops.is_held = true;
+        if let Some(cpu) = table.procs[i].cpu.filter(|&cpu| cpu != mach().cpu) {
+            interrupt_cpu(cpu);
+        }
+        Ok(())
+    });
+}
+
+/// Ask all but the process in the slot `idx` to stop that have its memory, since nobody waits for
+/// them any more.
+fn hold_others(table: &mut Table, idx: usize) {
+    let (is_asked, is_held) = (table.procs[idx].stops.is_asked, table.procs[idx].stops.is_held);
+    ask_all(table, idx);
+    (table.procs[idx].stops.is_asked, table.procs[idx].stops.is_held) = (is_asked, is_held);
+}
+
+/// Go on with the wait for all that have the memory of the process in the slot `idx`: ask them to
+/// stop once one has, and end the wait when all are still.
+fn look_at_all(table: &mut Table, idx: usize) {
+    if any(table, idx, |proc| matches!(proc.state, State::Stopped | State::Broken)) {
+        ask_all(table, idx);
+    }
+    if !any(table, idx, |proc| !is_still(proc)) {
+        tell(table, idx, Ok(()));
+    }
+}
+
+/// Have the process in the slot `idx`, which is about to leave its memory to others, be none of
+/// those that are stopped together, and go on with the wait for the others.  When there are none
+/// it stays as it is.
+pub(super) fn leave_others(table: &mut Table, idx: usize) {
+    let is_other = |&i: &usize| i != idx && shares(table, i, idx);
+    let Some(other) = (0..NPROC).find(is_other) else { return };
+    let stops = &mut table.procs[idx].stops;
+    if core::mem::take(&mut stops.is_held) {
+        stops.is_asked = false;
+    }
+    if stops.is_for_all && core::mem::take(&mut stops.waiter) != 0 {
+        let membership = core::mem::replace(&mut table.procs[idx].membership, Membership::Left);
+        look_at_all(table, other);
+        table.procs[idx].membership = membership;
+    }
+}
+
+/// [Leave](leave_others) the others for another program, and take a step back that this ends, and a
+/// trace of one that was held with them, since who debugs the others looks at this one no more and
+/// wouldn't start it.  Who waits for that is told [`ERR_NOT_STOPPED`].
+pub(super) fn leave_for_program(table: &mut Table, idx: usize) {
+    if !(0..NPROC).any(|i| i != idx && shares(table, i, idx)) {
+        return;
+    }
+    let is_held = table.procs[idx].stops.is_held;
+    leave_others(table, idx);
+    let stops = &mut table.procs[idx].stops;
+    if stops.steps || is_held && stops.trace != Trace::No {
+        (stops.steps, stops.trace) = (false, Trace::No);
+        tell(table, idx, Err(ERR_NOT_STOPPED));
     }
 }
 
@@ -225,14 +377,17 @@ pub(super) fn tell(table: &mut Table, idx: usize, result: crate::Result<()>) {
 pub(super) fn forget(table: &mut Table, idx: usize) {
     let stops = &mut table.procs[idx].stops;
     stops.take_back();
-    (stops.trapped, stops.hangs) = (None, false);
+    (stops.trapped, stops.hangs, stops.is_held) = (None, false, false);
     tell(table, idx, Err(ERR_PERM));
 }
 
 /// End the wait for the process in the slot `idx`, which its CPU has just let go of, when it is
-/// still.
+/// still, and all others are if that waits for all.
 pub(super) fn tell_if_still(table: &mut Table, idx: usize) {
-    if is_still(&table.procs[idx]) {
+    let stops = &table.procs[idx].stops;
+    if stops.is_for_all && stops.waiter != 0 {
+        look_at_all(table, idx);
+    } else if is_still(&table.procs[idx]) {
         tell(table, idx, Ok(()));
     }
 }
@@ -260,16 +415,111 @@ pub(super) fn go_on(table: &mut Table, idx: usize) -> crate::Result<()> {
 pub fn start(pid: Pid) -> crate::Result<()> {
     with_table(|table| {
         let idx = user_slot(table, pid)?;
-        let stops = &mut table.procs[idx].stops;
-        let is_trapped = stops.trapped.take().is_some();
-        let was_to_stop = stops.is_pending() || is_trapped;
-        stops.take_back();
-        if !was_to_stop {
-            go_on(table, idx)?;
+        let stops = &table.procs[idx].stops;
+        let ends_wait_for_all = stops.is_for_all && stops.waiter != 0;
+        start_in(table, idx)?;
+        if ends_wait_for_all {
+            hold_others(table, idx);
         }
-        tell(table, idx, Err(ERR_NOT_STOPPED));
         Ok(())
     })
+}
+
+/// [`start`] the process in the slot `idx`.
+fn start_in(table: &mut Table, idx: usize) -> crate::Result<()> {
+    let stops = &mut table.procs[idx].stops;
+    stops.is_held = false;
+    let is_trapped = stops.trapped.take().is_some();
+    let was_to_stop = stops.is_pending() || is_trapped;
+    stops.take_back();
+    if !was_to_stop {
+        go_on(table, idx)?;
+    }
+    tell(table, idx, Err(ERR_NOT_STOPPED));
+    Ok(())
+}
+
+/// The slot of the live process `pid`, when the running process may control all that have its memory.
+/// One that has left that memory to others is as good as gone.
+fn slot_for_all(table: &mut Table, pid: Pid) -> crate::Result<usize> {
+    let idx = user_slot(table, pid)?;
+    if table.procs[idx].membership == Membership::Left
+        && (0..NPROC).any(|i| i != idx && shares(table, i, idx))
+    {
+        return Err(ERR_GONE);
+    }
+    let own = up().and_then(|me| table.slot_of(me));
+    for_all(table, idx, |table, i| {
+        let may = own.is_none_or(|own| own == i || user::may_control(table, own, i));
+        may.then_some(()).ok_or(ERR_PERM)
+    })?;
+    Ok(idx)
+}
+
+/// [`start`] all that have the memory of the process `pid`.  Fails with [`ERR_NOT_STOPPED`] when
+/// none was stopped or to stop.
+pub fn start_all(pid: Pid) -> crate::Result<()> {
+    with_table(|table| {
+        let idx = slot_for_all(table, pid)?;
+        let mut result = Err(ERR_NOT_STOPPED);
+        for_all(table, idx, |table, i| {
+            result = result.or(start_in(table, i));
+            Ok(())
+        })?;
+        result
+    })
+}
+
+/// Ask all that have the memory of the process `pid` to stop, and wait until all are still.
+pub fn stop_all(pid: Pid) -> crate::Result<()> {
+    wait_for_all(pid, false, |table, idx| {
+        ask_all(table, idx);
+        Ok(())
+    })
+}
+
+/// Have all go on that have the memory of the process `pid`, at least one of which must be stopped.
+/// Wait until one stops or is kept after a fault, ask the others to stop, and wait until all are
+/// still again.  When the wait is interrupted all are asked to stop.
+pub fn start_all_and_wait(pid: Pid) -> crate::Result<()> {
+    wait_for_all(pid, true, |table, idx| {
+        if !any(table, idx, |proc| proc.state == State::Stopped) {
+            return Err(ERR_NOT_STOPPED);
+        }
+        for_all(table, idx, |table, i| {
+            table.procs[i].stops.is_held = false;
+            if table.procs[i].state == State::Stopped {
+                return go_on(table, i);
+            }
+            let stops = &mut table.procs[i].stops;
+            stops.trapped = None;
+            stops.take_back();
+            Ok(())
+        })
+    })
+}
+
+/// The pids of all that have the memory `space`, the lowest first, or none once it is gone.  Fails
+/// with [`ERR_PERM`] when the running process may not control one of them.
+pub fn members(space: Option<SpaceId>) -> crate::Result<Vec<Pid>> {
+    let mut pids = Vec::new();
+    pids.try_reserve_exact(NPROC).map_err(|_| crate::dev::ERR_NOMEM)?;
+    with_table(|table| {
+        let own = up().and_then(|me| table.slot_of(me));
+        for (i, proc) in table.procs.iter().enumerate() {
+            let number = proc.space.as_deref().map(Space::number);
+            if number.is_none() || number != space || proc.membership == Membership::Left {
+                continue;
+            }
+            if own.is_some_and(|own| own != i && !user::may_control(table, own, i)) {
+                return Err(ERR_PERM);
+            }
+            pids.push(proc.pid);
+        }
+        Ok(())
+    })?;
+    pids.sort_unstable();
+    Ok(pids)
 }
 
 /// Have the process `pid` stop after each exec, before the first instruction, or no more.
@@ -302,7 +552,10 @@ pub fn wait_stopped(pid: Pid) -> crate::Result<()> {
 /// Have the process `pid`, which must be stopped, go on, and wait until it is still again.  When the
 /// wait is interrupted the process is asked to stop.
 pub fn start_and_wait(pid: Pid) -> crate::Result<()> {
-    wait_after(pid, true, go_on)
+    wait_after(pid, true, |table, idx| {
+        table.procs[idx].stops.is_held = false;
+        go_on(table, idx)
+    })
 }
 
 /// Have the process `pid`, which must be stopped, go on for one instruction, and wait until it is
@@ -336,12 +589,43 @@ pub(super) fn wait_after(
         if is_still(&table.procs[idx]) {
             return Ok(true);
         }
-        table.procs[idx].stops.waiter = me;
+        let stops = &mut table.procs[idx].stops;
+        (stops.waiter, stops.is_for_all) = (me, false);
         Ok(false)
     })?;
-    if is_over {
-        return Ok(());
-    }
+    if is_over { Ok(()) } else { wait_until_told(me, asks) }
+}
+
+/// As [`wait_after`], but for all that have the memory of the process `pid`.  `first` has the slot of
+/// that one.
+fn wait_for_all(
+    pid: Pid,
+    asks: bool,
+    first: impl FnOnce(&mut Table, usize) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let me = up().expect("stop: no process to wait");
+    let is_over = with_table(|table| {
+        let idx = slot_for_all(table, pid)?;
+        if any(table, idx, |proc| proc.stops.waiter != 0) {
+            return Err(ERR_IN_USE);
+        }
+        first(table, idx)?;
+        if !any(table, idx, |proc| !is_still(proc)) {
+            return Ok(true);
+        }
+        for_all(table, idx, |table, i| {
+            let stops = &mut table.procs[i].stops;
+            (stops.waiter, stops.is_for_all) = (me, true);
+            Ok(())
+        })?;
+        Ok(false)
+    })?;
+    if is_over { Ok(()) } else { wait_until_told(me, asks) }
+}
+
+/// Wait until the running process `me` is told of the end of its wait.  When that is interrupted,
+/// those it waits for are asked to stop if `asks`.
+fn wait_until_told(me: Pid, asks: bool) -> crate::Result<()> {
     loop {
         let ended = with_table(|table| {
             let own = table.slot_of(me).expect("stop: process has no slot");
@@ -349,11 +633,7 @@ pub(super) fn wait_after(
                 return Some(result);
             }
             if table.procs[own].must_wake() {
-                let target = table.slot_of(pid).expect("stop: nobody told of the end");
-                table.procs[target].stops.waiter = 0;
-                if asks {
-                    ask(&mut table.procs[target]);
-                }
+                end_wait(table, me, asks);
                 return Some(Err(ERR_INTERRUPTED));
             }
             crate::sleep::sleep_process(table, me, Wait::Interruptible, None);
@@ -1058,12 +1338,13 @@ mod tests {
         with_proc(target, |proc| {
             let stops = &mut proc.stops;
             (stops.is_asked, stops.steps, stops.hangs) = (true, true, true);
+            stops.is_held = true;
             (stops.trace, stops.trapped, stops.waiter) = (Trace::ToEntry, Some(Why::Step), me);
         });
         set_running(target);
         become_user(User::new(b"ann").expect("a name")).expect("the owner may");
         with_proc(target, |proc| {
-            assert!(!proc.stops.is_pending() && !proc.stops.hangs);
+            assert!(!proc.stops.is_pending() && !proc.stops.hangs && !proc.stops.is_held);
             assert_eq!((proc.stops.trapped, proc.stops.waiter), (None, 0));
         });
         assert_eq!(with_proc(me, |proc| proc.stops.told), Some(Err(ERR_PERM)));

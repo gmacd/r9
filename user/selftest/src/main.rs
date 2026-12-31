@@ -326,6 +326,8 @@ extern "C" fn main() {
         Some(usb::INPUT) => return usb::check_input(),
         Some(crashes::CRASH) => crashes::crash_now(),
         Some(cost::COST) => return cost::print(),
+        Some(steps::MEET) => steps::meet(),
+        Some(steps::TURN) => steps::turn(),
         Some(storm::STORM) => return storm::check(libr9::args().nth(2)),
         Some(saves::SAVES) => return saves::check(true),
         Some(crowd::CROWD) => {
