@@ -24,16 +24,17 @@ pub const GROUPS_MAX: usize = 64 * 1024;
 /// What is said of a list of users and groups that is no text, or too long.
 pub const ERR_GROUPS: &str = "/adm/users: not used, as it is no text of up to 64 kilobytes";
 
-/// What is said of a list that isn't to be trusted.
-pub const ERR_OPEN_GROUPS: &str = "/adm/users: not used, as others could have written it: \
-    the root, /adm and the list must be 755 or less, \
-    the last two and the last change of the list adm's or the root's owner's, and nothing none's";
+/// What is said when others could have changed the list, or removed it.
+pub const ERR_OPEN_GROUPS: &str = "/adm/users: nobody leads a group, as others could have \
+    changed the list: the root, /adm and the list must not be writable by group or others, \
+    and must be adm's or the root's owner's, as must the last change of the list. \
+    Read the list before you mend that: a touch or an edit accepts what is in it";
 
 /// What is said of a list on a disk that is damaged there.
 pub const ERR_LOST_GROUPS: &str = "/adm/users: not used, as the disk is damaged there";
 
 /// What is said when the list can't be read now.
-pub const ERR_OLD_GROUPS: &str = "/adm/users: can't be read, so the groups stay as they were";
+pub const ERR_OLD_GROUPS: &str = "/adm/users: can't be read now, so no change of it counts";
 
 /// The bits of a mode that let others than the owner write a file.
 const OTHERS_WRITE: u32 = 0o022;
@@ -83,9 +84,9 @@ pub struct Fs<D> {
     /// Whether the write that goes on has changed what the file had before: its bytes, or a block
     /// of its pointers.
     pub(crate) must_undo: bool,
-    /// The list of groups that [`new_groups`](Fs::new_groups) gave last, and whether it is trusted,
-    /// `Some(None)` for none.
-    pub(crate) known_groups: Option<Option<(Qid, bool)>>,
+    /// The list of groups that [`new_groups`](Fs::new_groups) gave last, if there was one, and
+    /// whether it was trusted.
+    pub(crate) known_groups: Option<(Option<Qid>, bool)>,
     /// What was wrong with it at the last look.
     wrong_groups: Option<&'static str>,
     report: fn(&str),
@@ -280,13 +281,18 @@ impl<D: Device> Fs<D> {
 
     /// The groups of `/adm/users`, or `None` when it hasn't changed since this gave them last, and the
     /// default without that file.  They are [unknown](Groups::unknown) when the list can't be used,
-    /// or when somebody could have written it who is neither `adm` nor the owner of the root.
+    /// or when somebody could have changed or removed it who is neither `adm` nor the owner of the
+    /// root.  That goes by owners and modes, so it says nothing of what was done to the disk while
+    /// it was served without checks.
     pub fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
         let (found, groups) = match self.find_groups() {
-            Ok(found) if self.known_groups == Some(found) => return Ok(None),
-            Ok(None) => (Some(None), Ok(Groups::default())),
-            Ok(found @ Some((_, false))) => (Some(found), Err(ERR_OPEN_GROUPS)),
-            Ok(found @ Some((qid, true))) => (Some(found), self.read_groups(qid.path)),
+            Ok(found) if self.known_groups == Some(found) => {
+                self.wrong_groups = self.wrong_groups.filter(|&wrong| wrong != ERR_OLD_GROUPS);
+                return Ok(None);
+            }
+            Ok(found @ (_, false)) => (Some(found), Err(ERR_OPEN_GROUPS)),
+            Ok(found @ (None, true)) => (Some(found), Ok(Groups::default())),
+            Ok(found @ (Some(qid), true)) => (Some(found), self.read_groups(qid.path)),
             Err(err) => (None, Err(err)),
         };
         let (wrong, groups) = match groups {
@@ -305,9 +311,9 @@ impl<D: Device> Fs<D> {
         Ok(Some(groups))
     }
 
-    /// The qid of the list of groups, if there is one, and whether it is to be trusted: only `adm` and
-    /// the owner of the root can have written it, or put it where it is.
-    fn find_groups(&mut self) -> Result<Option<(Qid, bool)>, &'static str> {
+    /// The qid of the list of groups, if there is one, and whether only `adm` and the owner of the root
+    /// can have changed or removed it, by the owners and modes that are there now.
+    fn find_groups(&mut self) -> Result<(Option<Qid>, bool), &'static str> {
         let root = self.attributes(ROOT)?;
         let is_closed = |file: &Attributes| file.mode & OTHERS_WRITE == 0;
         let is_keeper = |name: &Name| {
@@ -318,13 +324,13 @@ impl<D: Device> Fs<D> {
         let mut last = root;
         for name in GROUPS {
             let id = match self.walk(last.qid.path, name) {
-                Err(ERR_NOENT | ERR_NOTDIR) => return Ok(None),
+                Err(ERR_NOENT | ERR_NOTDIR) => return Ok((None, is_trusted)),
                 id => id?,
             };
             last = self.attributes(id)?;
             is_trusted &= is_closed(&last) && is_keeper(&last.uid);
         }
-        Ok(Some((last.qid, is_trusted && is_keeper(&last.muid))))
+        Ok((Some(last.qid), is_trusted && is_keeper(&last.muid)))
     }
 
     /// The groups that the file `id` lists.
@@ -656,6 +662,9 @@ impl<D: Device> Fs<D> {
     /// nothing changes nothing.  After an error some of what the file had may be written
     /// over, for which its version is raised.  What was written after its end is taken out again,
     /// and when that fails too, all changes end.
+    ///
+    /// Who writes over a text of somebody else's is noted before the text is there, so that a power cut
+    /// can't leave it in the other's name.
     pub fn write(
         &mut self,
         id: Id,
@@ -676,6 +685,11 @@ impl<D: Device> Fs<D> {
         }
         let user = owner(by.uid)?;
         self.make_room(&inode, offset, data.len())?;
+        if user != inode.muid && offset < inode.length {
+            inode.muid = user;
+            self.write_inode(ino, &inode)?;
+            self.flush()?;
+        }
         let mut old = inode;
         self.must_undo = false;
         let stored = self.store(&mut inode, offset, data).and_then(|()| {

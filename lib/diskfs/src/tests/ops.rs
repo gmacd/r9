@@ -829,6 +829,43 @@ fn groups_that_others_can_change_do_not_count() {
     }
 }
 
+/// Without a list the groups are the default, but only where nobody else could have removed it.
+#[test]
+fn a_list_that_others_can_remove_is_not_missed() {
+    let mut fs = new_fs(400);
+    let leads = |groups: Option<Groups>| groups.map(|groups| groups.has_leader("dev", "dev"));
+    assert_eq!(fs.new_groups().map(leads), Ok(Some(true)));
+    let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
+    for id in [ROOT, adm] {
+        fs.wstat(id, &Stat { mode: DMDIR | 0o777, ..wanted() }, BY).unwrap();
+        assert_eq!(fs.new_groups().map(leads), Ok(Some(false)));
+        fs.wstat(id, &Stat { mode: DMDIR | 0o755, ..wanted() }, BY).unwrap();
+        assert_eq!(fs.new_groups().map(leads), Ok(Some(true)));
+    }
+}
+
+/// Wherever the power goes while somebody writes over a file of another's, the file has the old text or
+/// says who wrote the new one.
+#[test]
+fn a_text_never_has_the_name_of_another_writer() {
+    let mut fs = new_fs(400);
+    let id = fs.create(ROOT, "list", 0o666, BY).unwrap();
+    fs.write(id, 0, b"old", BY).unwrap();
+    let mut disk = fs.dev.clone();
+    fs.dev.log = Some(Vec::new());
+    fs.write(id, 0, b"new", By { uid: "eve", time: 200 }).unwrap();
+    let log = fs.dev.log.take().unwrap();
+    assert!(log.len() >= 3, "a name, a text and a change");
+    for write in &log {
+        disk.set(write);
+        let mut cut = Fs::mount(disk.clone()).unwrap();
+        let mut text = [0; 3];
+        cut.read(id, 0, &mut text).unwrap();
+        let muid = cut.attributes(id).unwrap().muid;
+        assert!(&text == b"old" || muid.as_str() == "eve");
+    }
+}
+
 /// When the disk fails to read, the groups stay as they were, which is said once, and the next look
 /// that can reads them.
 #[test]
@@ -849,6 +886,12 @@ fn groups_that_cannot_be_read_stay() {
     });
     assert!(failed.count() >= 5, "the inodes, two directories and the list");
     assert_eq!(SAID.take(), [ERR_OLD_GROUPS]);
+    fs.known_groups = None;
+    assert!(fs.new_groups().unwrap().is_some());
+    fs.dev.failing.extend(&used);
+    assert!(fs.new_groups().is_err());
+    fs.dev.failing.clear();
+    assert_eq!(SAID.take(), [ERR_OLD_GROUPS], "it could be read in between");
     fs.known_groups = None;
     let groups = fs.new_groups().unwrap().unwrap();
     assert!(groups.has_member("dev", "ann"));

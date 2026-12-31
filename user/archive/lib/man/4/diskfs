@@ -78,24 +78,42 @@ says nothing.
 A space after a comma would be part of the name.
 A change of the file counts from the next mount on.
 .PP
-The list isn't used, which is said at the console, if it is no text, or if somebody else than
+The list isn't used, which is said at the console, if it is no text, has more than 64 KB, is on
+a damaged part of the disk, or if somebody else than
 .B adm
-and the owner of the root could have written it.
+and the owner of the root could change or remove it now.
 So the root,
 .B /adm
-and the list may be written by their owners only, not by a group either.
+and the list must be writable by their owners only, not by a group either.
 .B /adm
 and the list must belong to one of the two, who must also be the last who changed the list, and
 nothing may be
 .BR none 's.
-Without a list that can be used, nobody leads a group.
-Who leads the group of the list itself could open it, and so has every group.
+Then nobody leads a group.
+.PP
+That can't show what was done before.
+Others may have put any owner on a file while the disk was served with
+.BR -a ,
+and may have moved files while a directory was open to them.
+A
+.I touch
+or an edit by
+.B adm
+accepts all that is in the list.
+So read the list before that, or make it new from a text that you trust.
+.PP
+Who leads the group of the root, of
+.B /adm
+or of the list can open it to others, and so has every group.
+Keep no old lists in
+.BR /adm .
 Replace the list whole, by
-.IR cp ,
-.I mv
+.I cp
 or
 .IR ed ,
 and mount once after that, as a list that is half written counts too.
+.I Mv
+from another directory brings the mode of the file along.
 If the disk can't be read there as
 .I diskfs
 starts, it serves nothing; later the groups stay as they were.
