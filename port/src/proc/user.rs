@@ -92,6 +92,11 @@ pub struct Maker {
 }
 
 impl Maker {
+    #[cfg(test)]
+    pub(crate) fn for_test(user: User) -> Maker {
+        Maker { user, note_group: 0 }
+    }
+
     /// The running process, unless it is the host's owner's.
     pub fn caller() -> Option<Maker> {
         with_table(|table| Maker::of(table, up().and_then(|me| table.slot_of(me))?))

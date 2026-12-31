@@ -719,6 +719,15 @@ Missed ticks count as one, and the next is always ahead of now. S-9 had them tak
 never lets its CPU go on. The changed lock alone cures the standstill that was seen, so only unit tests cover this part. If what follows the handler takes as long as is left of the
 period, the next tick comes at once, but how much is left varies, so that doesn't last. Nothing needs them all: sleeps, alarms and timeouts go by the counter, and only the time slice counts ticks, where a late one now counts once.
 
+## 100. The host's owner takes a name in `/srv` and `#g` from others
+
+2026-12-31, S-109. A user who made `/srv/wsys` again and again kept the window system from starting. Now a create by the host's owner takes the place of another user's file, in one hold of the table.
+
+- It is no new right, as the host's owner may remove any name there. But `echo 0 >/srv/x` and `ramfs -s x` of the owner's now replace a name of `ann`'s without a word. A name of the owner's own still gives `file already exists`.
+- Who has the old file open or mounted keeps it, with its server. A program that mounted a false server by hand isn't told.
+- It isn't done where something is mounted on the name, nor where the create of a union would go to another device: then the file exists, as before.
+- Names that only the owner can make would have done it too, but each program would need such a name.
+
 ## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before
 
 2026-12-30, S-91. The server kept one block of the bitmap and read all else again for each message: 540 reads of the card to save 2.7 KB over a file, of ten different blocks. The cache

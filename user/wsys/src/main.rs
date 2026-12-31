@@ -152,7 +152,8 @@ fn mount_posted() -> Result<(), Error> {
 
 /// Start the processes, in a note group of their own, so that a ^C is not for them, and post
 /// the connection.  When this fails none stays: the server ends with the last use of
-/// `frame`, and has this group hung up, so a failed post is told while that is open.  The readers of input and the starter give up the screen, which they would keep for
+/// `frame`, and has this group hung up, so a failed post
+/// is told while that is open.  The readers of input and the starter give up the screen, which they would keep for
 /// as long as they wait.  The private files are taken out of the name space again, whose copy
 /// the starter gets, which runs `first`.
 fn start(pixels: Pixels, first: Option<&str>, tries: usize) -> Result<(), Error> {
@@ -306,7 +307,7 @@ fn keep_only(fds: &[u64]) -> Result<(), Error> {
 }
 
 /// Post `connection`, in place of one whose server was killed.  Where another user has posted something
-/// the kernel puts this in its place, and that is said.  A file that could not be given the descriptor
+/// the kernel puts this in its place, which is said if it was there just before.  A file that could not be given the descriptor
 /// does not stay.
 fn post(connection: &File) -> Result<(), Error> {
     let number = format!("{}", connection.fd());
