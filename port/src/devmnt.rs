@@ -974,6 +974,12 @@ pub fn origin(chan: &Chan) -> Option<(Arc<Chan>, &[u8])> {
     Some((Arc::clone(&mounted.session.conn), aname))
 }
 
+/// The most bytes that one read or write of the mounted file `chan` moves, or `None` for a file
+/// of another device.
+pub fn limit(chan: &Chan) -> Option<usize> {
+    Mounted::of(chan).ok().map(|mounted| mounted.limit())
+}
+
 impl Mounted {
     /// What the device keeps for `chan`.
     fn of(chan: &Chan) -> crate::Result<Mounted> {
@@ -1160,17 +1166,23 @@ impl Dev for Mount {
         Ok(0)
     }
 
-    /// The Chan is the same one: the qid of the reply is not looked at.
+    /// The Chan is the same one, unless the server says that the file it opened is another than the
+    /// one walked to, as one that makes something at each open does.  The Chan has the qid of that
+    /// then, and the fid.
     fn open(&self, chan: Arc<Chan>, mode: u64) -> crate::Result<Arc<Chan>> {
         let mounted = Mounted::of(&chan)?;
         let mode = open_mode(mode, chan.qid().is_dir())?;
         let request = T::Open { fid: mounted.file.fid, mode };
-        let iounit = mounted.session.request(&request, 0, |reply| match reply {
-            R::Open { iounit, .. } => Some(iounit),
+        let is_dir = chan.qid().is_dir();
+        let (qid, iounit) = mounted.session.request(&request, 0, |reply| match reply {
+            R::Open { qid, iounit } if qid.is_dir() == is_dir => Some((qid, iounit)),
             _ => None,
         })?;
         mounted.file.iounit.store(iounit, Ordering::Relaxed);
-        Ok(chan)
+        if is_dir || qid.path == chan.qid().path || !chan.set_gone() {
+            return Ok(chan);
+        }
+        chan.sibling(Node { qid, private: Private::Mount(mounted) }, chan.name())
     }
 
     /// The fid of the new file is a second one of the directory's, which the

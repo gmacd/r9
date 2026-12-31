@@ -122,8 +122,8 @@ const ROOT: Qid = Qid { path: 1000, version: 0, ty: QTDIR };
 pub(crate) const SEALED: u64 = 999;
 
 /// What the server says when it has no such file, longer than an error string.
-pub(crate) const NO_FILE: &str =
-    "there is no such file on this server, however long you look for it, \u{e9}";
+pub(crate) const NO_FILE: &str = "there is no such file on this server, however long you look for it, \
+     and nobody whom you may ask knows where else it can be found now, \u{e9}";
 
 /// What the server says when a file cannot be used.
 pub(crate) const REFUSED: &str = "out of memory";
@@ -1115,6 +1115,7 @@ fn a_reply_that_does_not_fit_fails_its_request() {
     let root = mount(&conn);
     let file = open(&root, "f600", ORDWR).expect("it opens");
     let closed = walk(&root, "f1").expect("it walks");
+    let other = walk(&root, "f3").expect("it walks");
     let cut = |reply: R<'_>, len: usize| {
         let bytes = encoded(0, &reply);
         move |tag: u16| {
@@ -1171,11 +1172,38 @@ fn a_reply_that_does_not_fit_fails_its_request() {
     fails(Box::new(whole(R::Open { qid: ROOT, iounit: 0 })), &mut |_| {
         dev::create(&root, b"new", OWRITE, 0).err()
     });
+    fails(Box::new(whole(R::Open { qid: ROOT, iounit: 0 })), &mut |_| {
+        Mount.open(Arc::clone(&other), OREAD).err()
+    });
     fails(Box::new(whole(R::Attach { qid: ROOT })), &mut |_| {
         Mount.open(Arc::clone(&closed), OREAD).err()
     });
     fails(Box::new(whole(R::Clunk)), &mut |_| attach(&conn, "").err());
-    drop((root, file, closed));
+    drop((root, file, closed, other));
+    assert_over(conn);
+}
+
+/// The file that a server says it opened is the Chan's from then on, with the fid that was walked
+/// to and the most bytes that the server takes for it, and the fid is given back once.
+#[test]
+fn an_open_may_give_another_file() {
+    let _guard = setup();
+    let conn = connection();
+    let root = mount(&conn);
+    let made = Qid { path: 77, version: 3, ty: 0 };
+    answer_with(
+        &conn,
+        |request| matches!(request, T::Open { .. }),
+        move |tag| encoded(tag, &R::Open { qid: made, iounit: 100 }),
+    );
+    let walked = walk(&root, "f300").expect("it is there");
+    let name = walked.name().to_vec();
+    let file = dev::open(walked, OREAD).expect("it opens");
+    assert_eq!((file.qid(), file.name()), (made, &name[..]));
+    assert_eq!((limit(&file), limit(&root)), (Some(100), Some(max_data(MSIZE) as usize)));
+    server(&conn, |server| server.script = None);
+    assert_eq!(dev::read(&file, 0, &mut [0; 300]), Ok(100));
+    drop((file, root));
     assert_over(conn);
 }
 

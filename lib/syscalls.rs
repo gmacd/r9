@@ -344,6 +344,9 @@ pub const RFNOWAIT: u64 = 1 << 6;
 /// is Plan 9's.
 pub const RFMEM: u64 = 1 << 5;
 
+/// The most bytes of the text of an error.  A longer one is cut.
+pub const ERRSTR_LEN: usize = 128;
+
 /// The `open` mode that opens a file for reading.
 pub const OREAD: u64 = 0;
 

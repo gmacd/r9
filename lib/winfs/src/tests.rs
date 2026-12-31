@@ -1072,6 +1072,11 @@ fn the_files_say_what_the_window_is() {
     assert_eq!(client.get(root, "label").unwrap(), "two words\n");
     assert_eq!(client.get(root, "wctl").unwrap(), "10 -30 40 20 visible current\n");
     assert_eq!(client.get(root, "fbmem").unwrap(), "0\n");
+    let mut name_of = |fid| {
+        let record = client.call(&T::Stat { fid }).unwrap();
+        Stat::decode(&record).unwrap().name.to_string()
+    };
+    assert_eq!(name_of(root), "/");
     client.put(root, "wctl", "hide").unwrap();
     assert_eq!(client.get(root, "wctl").unwrap(), "10 -30 40 20 hidden\n");
 
