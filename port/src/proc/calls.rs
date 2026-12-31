@@ -79,7 +79,8 @@ fn call_traced(call: Call, run: impl FnOnce() -> u64) -> u64 {
 
 /// Have the process `pid`, which must be stopped, go on to the entry of its next system call, or,
 /// when that is where it is, to the end of the call, and wait until it is still again.  A note does
-/// not stop it on the way.  When the wait is interrupted the process is asked to stop.
+/// not stop it on the way, unless it is held with all others that share its memory.  When the wait
+/// is interrupted the process is asked to stop.
 pub fn trace(pid: Pid) -> crate::Result<()> {
     wait_after(pid, true, |table, idx| {
         go_on(table, idx)?;

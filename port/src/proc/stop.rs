@@ -13,9 +13,9 @@
 //! - It was [traced](super::calls) to the end of its call, which is done.
 //! - [`stop`] asked for it.  The stop uses that up.
 //! - It [hangs](set_hang) after an exec, and the program it is about to enter is new.
-//! - A note is due and somebody waits for a stop, but not for that at a system call.  The
-//!   note is delivered once the process is
-//!   started, and only the next one stops it again.
+//! - A note is due and somebody waits for a stop, but not for that at a system call, unless it is
+//!   held with all others that share its memory.  The note is delivered once the
+//!   process is started, and only the next one stops it again.
 //!
 //! A stop does not end a sleep, so that a debugger changes nothing that it looks at.  The process
 //! stops when its call is done.  But one that is asleep when a stop was asked for is as *still* as
@@ -103,7 +103,7 @@ pub(super) struct Stops {
     /// Whether that waits for all that share the memory.
     is_for_all: bool,
     /// Whether this one was asked to stop with all others, and has not been started since.
-    is_held: bool,
+    pub(super) is_held: bool,
     /// What became of the wait of this process for another, which takes it as it returns.
     told: Option<crate::Result<()>>,
 }
@@ -146,9 +146,10 @@ impl Stops {
         told: None,
     };
 
-    /// Those of a child of a fork.
+    /// Those of a child of a fork.  One that is held with all others is traced for itself alone.
     pub(super) fn inherited(&self) -> Stops {
-        let trace = if self.trace == Trace::No { Trace::No } else { Trace::ToEntry };
+        let is_traced = self.trace != Trace::No && !self.is_held;
+        let trace = if is_traced { Trace::ToEntry } else { Trace::No };
         Stops { hangs: self.hangs, trace, ..Stops::NONE }
     }
 
@@ -197,7 +198,11 @@ pub(super) fn is_to_stop(proc: &mut Proc) -> bool {
         Why::Asked
     } else if stops.hangs && !proc.has_registers {
         Why::Exec
-    } else if is_note_due && stops.waiter != 0 && !stops.passes_note && stops.trace == Trace::No {
+    } else if is_note_due
+        && stops.waiter != 0
+        && !stops.passes_note
+        && (stops.trace == Trace::No || stops.is_held)
+    {
         Why::Note
     } else {
         return false;
@@ -351,15 +356,18 @@ pub(super) fn leave_others(table: &mut Table, idx: usize) {
     }
 }
 
-/// [Leave](leave_others) the others for another program, and take a step back that this ends, since
-/// who debugs the others looks at this one no more and wouldn't start it.  Who waits for the step is
-/// told [`ERR_NOT_STOPPED`].
+/// [Leave](leave_others) the others for another program, and take a step back that this ends, and a
+/// trace of one that was held with them, since who debugs the others looks at this one no more and
+/// wouldn't start it.  Who waits for that is told [`ERR_NOT_STOPPED`].
 pub(super) fn leave_for_program(table: &mut Table, idx: usize) {
     if !(0..NPROC).any(|i| i != idx && shares(table, i, idx)) {
         return;
     }
+    let is_held = table.procs[idx].stops.is_held;
     leave_others(table, idx);
-    if core::mem::take(&mut table.procs[idx].stops.steps) {
+    let stops = &mut table.procs[idx].stops;
+    if stops.steps || is_held && stops.trace != Trace::No {
+        (stops.steps, stops.trace) = (false, Trace::No);
         tell(table, idx, Err(ERR_NOT_STOPPED));
     }
 }

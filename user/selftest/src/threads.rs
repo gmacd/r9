@@ -61,6 +61,7 @@ pub fn check() {
     check_stops(STOPS);
     check_a_step_that_starts_one();
     check_a_wait_cut_short();
+    check_a_trace_of_one_held();
     check_first_ends();
     check_exec();
     check_fork();
@@ -537,6 +538,56 @@ fn check_a_wait_cut_short() {
         send(first, "ctl", "kill");
         collect("killed");
     }
+}
+
+/// Copy the program, whose copy writes a byte, and then run another.
+extern "C" fn copy_and_leave(_: usize) -> ! {
+    call(SLEEP, [1, 0, 0, 0]);
+    if call(RFORK, [(libr9::RFPROC | libr9::RFNOWAIT) as usize, 0, 0, 0]) == 0 {
+        call(PWRITE, [TO.load(Ordering::Relaxed) as usize, c"x".as_ptr() as usize, 1, usize::MAX]);
+        end("")
+    }
+    let (path, time) = ("/boot/bin/sleep", "0");
+    let args = [[path.as_ptr() as usize, path.len()], [time.as_ptr() as usize, time.len()]];
+    call(EXEC, [path.as_ptr() as usize, path.len(), args.as_ptr() as usize, args.len()]);
+    end("no exec")
+}
+
+/// A member of a stopped program that is brought from call to call has a child that isn't stopped,
+/// and goes on when it runs another program.
+fn check_a_trace_of_one_held() {
+    let (from, to) = libr9::pipe().unwrap_or_else(|| libr9::exits("selftest: no pipe"));
+    TO.store(to, Ordering::Relaxed);
+    let first = notes::child(libr9::RFFDG, || {
+        libr9::sleep(20);
+        start(copy_and_leave, SMALL, 0);
+        sleep_long()
+    });
+    expect(libr9::close(to), "a close failed");
+    while members(first).len() < 2 {
+        libr9::sleep(1);
+    }
+    expect_sent(first, "stopall");
+    let member = members(first).into_iter().max().unwrap_or(0);
+    while stop_of(member) != "stop" {
+        libr9::sleep(1);
+    }
+    expect_sent(first, "stopall");
+    let control = libr9::File::open(&alloc::format!("/proc/{member}/ctl"), libr9::OWRITE)
+        .unwrap_or_else(|err| libr9::fail("ctl", err));
+    let ended = (0..100).find_map(|_| control.write(b"startsyscall").err());
+    expect(ended.is_some_and(|err| err == "process not stopped"), "a trace went into a program");
+    expect(!members(first).contains(&member), "a member has not left");
+    expect(libr9::read(from, &mut [0]) == Some(1), "a child was stopped");
+    while libr9::process(member).ok().flatten().is_some_and(|found| {
+        expect(found.state != "Stopped", "a program was left stopped");
+        found.name == "sleep"
+    }) {
+        libr9::sleep(1);
+    }
+    expect(libr9::close(from), "a close failed");
+    send(first, "ctl", "kill");
+    collect("killed");
 }
 
 /// What the second member of a program that is stopped has counted.

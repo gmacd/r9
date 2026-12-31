@@ -1,5 +1,6 @@
 //! Stops of all processes that have one memory.
 
+use super::super::stop::Trace;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::vec::Vec;
@@ -373,6 +374,62 @@ fn a_step_does_not_go_into_another_program() {
         set_running(me);
         let all = if is_alone { Vec::from([running]) } else { program.all().to_vec() };
         end_all(&all, program.others);
+    }
+}
+
+/// A trace of one that is held is for that one alone: a note stops it, a child of a fork has none, and
+/// an exec that leaves others ends it.  One that isn't held is traced as ever.
+#[test]
+fn a_trace_of_one_that_is_held() {
+    for is_held in [true, false] {
+        let program = program();
+        let (me, running) = (program.me, program.running);
+        slot(running, |proc| {
+            (proc.state, proc.cpu) = (State::Stopped, None);
+            proc.stops.is_held = is_held;
+        });
+        let file = load::program(UZERO, 0, &load::PARTS);
+        let mut loaded = Some(load_image(&&file[..], None, &[]).expect("it loads"));
+        at_next_switch(move || {
+            slot(running, |proc| (proc.state, proc.cpu) = (State::Running, Some(1)));
+            let trace = slot(running, |proc| proc.stops.inherited().trace);
+            assert_eq!(trace, if is_held { Trace::No } else { Trace::ToEntry });
+            assert_eq!(slot(running, |proc| proc.stops.trace), Trace::ToEntry);
+            set_running(running);
+            let loaded = loaded.take().expect("once");
+            free_replaced(replace_image(loaded, b"new", b"/bin/new", None));
+            let trace = slot(running, |proc| proc.stops.trace);
+            assert_eq!(trace, if is_held { Trace::No } else { Trace::ToEntry });
+            if !is_held {
+                slot(running, |proc| proc.stops.ask_for_test());
+                enter(running);
+            }
+            debug(me);
+        });
+        let expected = if is_held { Err(ERR_NOT_STOPPED) } else { Ok(()) };
+        assert_eq!(calls::trace(running), expected);
+        program.end();
+    }
+}
+
+#[test]
+fn a_note_stops_a_trace_of_one_that_is_held() {
+    for is_held in [true, false] {
+        let program = program();
+        let running = program.running;
+        note::post(running, &note::INTERRUPT).expect("it takes a note");
+        let is_stopped = slot(running, |proc| {
+            proc.stops.is_held = is_held;
+            proc.stops.waiter = program.me;
+            proc.stops.trace = Trace::ToEntry;
+            stop::is_to_stop(proc)
+        });
+        assert_eq!(is_stopped, is_held);
+        slot(running, |proc| {
+            (proc.state, proc.stops.waiter) = (State::Running, 0);
+            proc.stops.trace = Trace::No;
+        });
+        program.end();
     }
 }
 
