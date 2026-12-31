@@ -11,8 +11,8 @@ use super::notes::{collect, wait_status};
 use super::*;
 
 /// The file with the number that are kept at most, and that number after a boot.
-const LIMIT: &str = "/proc/broken";
-const KEPT: usize = 4;
+pub(super) const LIMIT: &str = "/proc/broken";
+pub(super) const KEPT: usize = 4;
 
 /// What the status of a child that [`crash_now`] ends starts with.
 const WHY: &str = "fault: data abort at 0x0 pc ";
@@ -59,7 +59,7 @@ fn faulty() -> u64 {
 }
 
 /// The process `pid`, or `None` when it is not even kept.
-fn find(pid: u64) -> Option<libr9::Process> {
+pub(super) fn find(pid: u64) -> Option<libr9::Process> {
     libr9::process(pid).unwrap_or_else(|err| libr9::fail("/proc", err))
 }
 

@@ -1,0 +1,40 @@
+.TH EXITS 2
+.SH NAME
+exits, exits_alone, wait \- end a program or a thread, and hear of it
+.SH SYNOPSIS
+.B libr9::exits(msg: &str) -> !
+.br
+.B libr9::exits_alone(msg: &str) -> !
+.br
+.B libr9::wait() -> Result<Ended, Error>
+.SH DESCRIPTION
+.I Exits
+ends the program with
+.I msg
+as its status, of which 64 bytes count.
+An empty one says that all went well.
+All processes that share the memory, the threads of the program, end with it.
+A
+.B main
+that returns does the same.
+.PP
+.I Exits_alone
+ends only the thread that calls it.
+.PP
+.I Wait
+waits until a child has ended, and gives its number and its status.
+.PP
+A fault, a kill, and a note that nobody handles end all threads too, and their text is the status.
+When several of these come together, the first one counts, and all threads have its text.
+So a parent hears of the fault that began it, and not of an
+.I exits
+that another thread did right after.
+The same holds for a program of one process: one that was killed ends as
+.LR killed ,
+whatever it does before that takes effect.
+Only a thread that had begun to end by
+.I exits_alone
+keeps its own text.
+.SH SEE ALSO
+.IR broke (1),
+.IR rc (1)

@@ -1442,6 +1442,7 @@ mod tests {
     /// the frame back, whatever the handler had in it.
     #[test]
     fn a_note_handler_starts_clean_and_goes_back() {
+        const WORDS: usize = size_of::<TrapFrame>() / 8;
         // SAFETY: a frame is made of 64-bit words, any of which may have any value.
         let mut frame: TrapFrame = unsafe { core::mem::transmute(numbered()) };
         let handle = &raw mut frame as usize;
@@ -1451,16 +1452,16 @@ mod tests {
         let handle = &raw mut frame as usize;
         note_enter(handle, &mut kept, 0x1_2340, 0x7_0000, 9);
         // SAFETY: as above.
-        let words: [u64; size_of::<TrapFrame>() / 8] = unsafe { core::mem::transmute(frame) };
+        let words: [u64; WORDS] = unsafe { core::mem::transmute(frame) };
         assert_eq!((words[0], words[1], &words[2..31]), (0x7_0000, 9, &[0; 29][..]));
         assert_eq!((frame.sp_el0, frame.elr_el1, frame.spsr_el1), (0x7_0000, 0x1_2340, 0));
         assert_eq!(frame.tpidr_el0, 133);
 
         // SAFETY: as above.
-        frame = unsafe { core::mem::transmute([u64::MAX; size_of::<TrapFrame>() / 8]) };
+        frame = unsafe { core::mem::transmute::<[u64; WORDS], TrapFrame>([u64::MAX; WORDS]) };
         assert_eq!(note_leave(&raw mut frame as usize, &kept), 100);
         // SAFETY: as above.
-        let words: [u64; size_of::<TrapFrame>() / 8] = unsafe { core::mem::transmute(frame) };
+        let words: [u64; WORDS] = unsafe { core::mem::transmute(frame) };
         assert_eq!(words, numbered());
     }
 }

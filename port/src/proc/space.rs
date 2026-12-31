@@ -2,7 +2,8 @@
 //!
 //! A [`Space`] is held by reference.  Each process that has it is a member until it leaves, by an
 //! exec or as it ends.  The last member to leave unmaps what is attached and the text, as a
-//! process, since letting go of that may wait.  Its reference goes later, when no CPU has the
+//! process, since letting go of that may wait.  One that is [kept](broken) after a fault is no
+//! member, but the text stays for it, and goes with the last reference.  Its reference goes later, when no CPU has the
 //! address space loaded for it any more, and whoever drops the last one [frees](release) the
 //! address space.
 //!
@@ -13,6 +14,7 @@
 //!
 //! - `changing` is held by whoever maps or unmaps something, or copies the space, from the look at
 //!   the layout until all is done.  It may sleep, and is taken before the table lock.
+//!   Who ends doesn't wait for it.
 //! - `layout` guards the lists of what is where, and is held for a look or one change of them.  It
 //!   may be taken under the table lock, and nothing is taken under it.
 
@@ -30,6 +32,17 @@ use core::sync::atomic::AtomicU64;
 pub struct SpaceId(u64);
 
 static NEXT_NUMBER: AtomicU64 = AtomicU64::new(1);
+
+/// What a process may still do with its space.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Membership {
+    /// Run there.
+    Full,
+    /// Nothing: it has faulted, and a debugger may look at its memory and its text.
+    Kept,
+    /// Nothing: it is ending.
+    Left,
+}
 
 /// What is mapped in a space.
 pub(super) struct Contents {
@@ -93,7 +106,20 @@ impl Space {
 
     /// Run `f`, which may sleep, while nobody else maps or unmaps anything here.
     pub fn change<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.changing.with(|()| f())
+        let result = self.changing.with(|()| {
+            stacks::unmap_ended(self);
+            f()
+        });
+        self.unmap_ended();
+        result
+    }
+
+    /// Unmap the stacks of those who have ended, or leave it to whoever changes something here now,
+    /// and calls this after that.
+    pub(super) fn unmap_ended(&self) {
+        while stacks::any_ended(self)
+            && self.changing.try_with(|()| stacks::unmap_ended(self)).is_some()
+        {}
     }
 
     /// Set the end of the data segment, once the pages up to there are mapped, or those from there
@@ -192,32 +218,53 @@ impl Table {
         })
     }
 
-    /// Whether no other process is a member of the space of the one in the slot `idx`.
+    /// Whether no other process may run in the space of the one in the slot `idx`.
     pub(super) fn is_alone(&self, idx: usize) -> bool {
-        let Some(space) = &self.procs[idx].space else {
-            return true;
-        };
-        let has_it = |proc: &Proc| proc.space.as_ref().is_some_and(|its| Arc::ptr_eq(its, space));
-        let is_other = |(i, proc): (usize, &Proc)| i != idx && !proc.has_left && has_it(proc);
-        !self.procs.iter().enumerate().any(is_other)
+        !(0..NPROC).any(|other| other != idx && self.is_member_beside(other, idx, Membership::Full))
+    }
+
+    /// Whether the process in the slot `other` is as `membership` says in the space of the one in
+    /// the slot `idx`.
+    pub(super) fn is_member_beside(
+        &self,
+        other: usize,
+        idx: usize,
+        membership: Membership,
+    ) -> bool {
+        let (its, own) = (&self.procs[other], &self.procs[idx].space);
+        let is_same = its.space.as_ref().zip(own.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+        is_same && its.membership == membership
     }
 }
 
-/// Have the process `pid`, which is ending, leave its space, and return the space when it was the
-/// last member, which then unmaps what is there.
-pub(super) fn leave(pid: Pid) -> Option<Arc<Space>> {
-    with_table(|table| {
-        let idx = table.slot_of(pid).expect("leave: process has no slot");
-        table.procs[idx].has_left = true;
-        table.is_alone(idx).then(|| table.procs[idx].space.clone())?
-    })
+/// Have the process `pid`, which is ending, leave its space.  The last that may run there unmaps
+/// the shared memory, and the text too unless one that is kept has it.
+pub(super) fn leave(pid: Pid) {
+    if let Some((space, is_kept)) = step_back(pid, Membership::Left) {
+        space.detach_all();
+        if !is_kept {
+            space.drop_text();
+        }
+    }
 }
 
-/// The space of the process `pid` when no other is a member.
-pub(super) fn only_of(pid: Pid) -> Option<Arc<Space>> {
+/// Have the process `pid`, which has faulted, [keep](Membership::Kept) only the memory and the text
+/// of its space.  The last that may run there unmaps the shared memory.
+pub(super) fn keep_memory(pid: Pid) {
+    if let Some((space, _)) = step_back(pid, Membership::Kept) {
+        space.detach_all();
+    }
+}
+
+/// Have the process `pid` be only `membership` of its space from now on.  When no other may run
+/// there this returns the space, and whether another keeps it.
+fn step_back(pid: Pid, membership: Membership) -> Option<(Arc<Space>, bool)> {
     with_table(|table| {
-        let idx = table.slot_of(pid).expect("only_of: process has no slot");
-        table.is_alone(idx).then(|| table.procs[idx].space.clone())?
+        let idx = table.slot_of(pid).expect("space: process has no slot");
+        table.procs[idx].membership = membership;
+        let space = table.is_alone(idx).then(|| table.procs[idx].space.clone())??;
+        let is_kept = |other| table.is_member_beside(other, idx, Membership::Kept);
+        Some((space, (0..NPROC).any(|other| other != idx && is_kept(other))))
     })
 }
 

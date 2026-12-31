@@ -85,7 +85,8 @@ fn arguments(entered: &TestEntered) -> Vec<String> {
 fn a_script_runs_its_interpreter() {
     let longest = [&b"#!/bin/f2 "[..], &[b'x'; 245], b"\n"].concat();
     let long = "x".repeat(245);
-    let cases: [(&[u8], &[&[u8]], &[&str]); 7] = [
+    type Case<'a> = (&'a [u8], &'a [&'a [u8]], &'a [&'a str]);
+    let cases: [Case; 7] = [
         (b"#!/bin/f2\n", &[b"f1"], &["/bin/f2", "/bin/f1"]),
         (b"#!/bin/f2\nrest\n", &[], &["/bin/f2", "/bin/f1"]),
         (b"#!/bin/f2\n", &[b"zero", b"", b"b c"], &["/bin/f2", "/bin/f1", "", "b c"]),

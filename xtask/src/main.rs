@@ -86,6 +86,15 @@ impl Arch {
         )
     }
 
+    /// The name of the crate for the architecture.
+    fn package(self) -> &'static str {
+        match self {
+            Arch::Aarch64 => "aarch64",
+            Arch::Riscv64 => "riscv64",
+            Arch::X86_64 => "x86_64",
+        }
+    }
+
     fn target(&self) -> String {
         env_or("TARGET", format!("{}-unknown-none-elf", self.to_string().to_lowercase()).as_str())
     }
@@ -1637,6 +1646,31 @@ impl ClippyStep {
         if !status.success() {
             return Err("clippy failed".into());
         }
+        self.run_for_host()
+    }
+
+    /// Run clippy over what is built for the host, with its tests: xtask, the port and the
+    /// libraries, and then the tests of the architecture's own crate.
+    fn run_for_host(&self) -> Result<()> {
+        let package = self.arch.package();
+        let target = RustupState::new().std_supported_target(package)?.to_string();
+        let mut shared = vec!["--workspace", "--all-targets"];
+        for arch in [Arch::Aarch64, Arch::Riscv64, Arch::X86_64] {
+            shared.extend(["--exclude", arch.package()]);
+        }
+        let own = vec!["--package", package, "--tests", "--target", &target];
+        for args in [shared, own] {
+            let mut cmd = Command::new(cargo());
+            cmd.current_dir(workspace()).arg("clippy").args(args);
+            apply_to_test_step(&mut cmd);
+            cmd.arg("--").arg("-Dwarnings");
+            if self.verbose {
+                println!("Executing {cmd:?}");
+            }
+            if !annotated_status(&mut cmd)?.success() {
+                return Err("clippy failed for the host".into());
+            }
+        }
         Ok(())
     }
 }
@@ -1928,7 +1962,7 @@ mod tests {
     fn qemu_gives_the_kernel_boot_arguments_only_when_asked() {
         for machine in [Machine::Virt, Machine::Raspi4b] {
             let args = |no_windows| machine_qemu_args(machine, None, no_windows).unwrap();
-            assert!(!args(false).contains(&"-append".to_string()));
+            assert!(args(false).iter().all(|arg| arg != "-append"));
             assert!(args(true).ends_with(&["-append", "windows=no"].map(String::from)));
         }
     }

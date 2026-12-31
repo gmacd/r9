@@ -329,7 +329,7 @@ mod tests {
             assert_eq!(stack_va(idx), slot + STACK_SIZE);
             assert_eq!(slot + SLOT_SIZE, stack_va(idx) + STACK_SIZE);
         }
-        assert!(NUM_SLOTS * SLOT_SIZE <= 0x2000_0000);
+        const { assert!(NUM_SLOTS * SLOT_SIZE <= 0x2000_0000) };
     }
 
     /// Bit 14 is set at every address of the stack half of a slot and clear
@@ -366,7 +366,7 @@ mod tests {
     /// KZERO + 0x1000_0000_0000.
     #[test]
     fn region_claims_nothing_else() {
-        assert!(KSTACK_VA > crate::param::EARLY_CONSOLE_VA + PAGE_SIZE_4K);
+        const { assert!(KSTACK_VA > crate::param::EARLY_CONSOLE_VA + PAGE_SIZE_4K) };
         assert!(slot_va(NUM_SLOTS - 1) + SLOT_SIZE <= crate::param::KZERO + 0x1000_0000_0000);
     }
 }

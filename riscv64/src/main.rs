@@ -33,5 +33,7 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
     #[cfg(not(test))]
     sbi::shutdown();
     #[cfg(test)]
-    loop {}
+    loop {
+        core::hint::spin_loop();
+    }
 }

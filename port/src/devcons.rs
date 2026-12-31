@@ -1123,7 +1123,7 @@ pub(crate) mod tests {
         };
         crate::arch::preempt_after(0, uart, || receive_key('é'));
         assert!(is_free());
-        let line = [&"é".as_bytes(), &typed[..]].concat();
+        let line = ["é".as_bytes(), &typed[..]].concat();
         assert_eq!(echoed().as_bytes(), &line[..ECHO_LEN]);
         type_keys(b"!\n");
         assert_eq!(taken(), [&line[..], b"!\n"].concat());

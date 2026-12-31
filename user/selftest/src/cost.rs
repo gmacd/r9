@@ -28,6 +28,7 @@ pub fn print() {
     libr9::println!(
         "cost: a read of {LARGE} bytes {read} ns, of one {read_byte} ns, a write {write} ns, of one {write_byte} ns"
     );
+    super::threads::print_waits();
 }
 
 /// What a read of [`LARGE`] bytes and of one takes, and a write of each, where the kernel does little

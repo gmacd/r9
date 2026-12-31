@@ -93,6 +93,8 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-94 | Near the end of its stack, a panic can't print the stack | open |
 | S-95 | A read or write of 8 KiB spends most of its time zeroing a buffer | done, but for the time on the board |
 | S-96 | `stop-check` failed once with "not all stopped", and nobody knows why | open |
+| S-97 | `brk`, an attach and the start of a member wait while a neighbour copies a large program | open, rare |
+| S-98 | A large program to which notes come often can't fork | open |
 | S-100 | A panic inside a note handler can hang, or end without a record | done |
 | S-101 | A command can have only 64 arguments | done |
 | S-102 | A window shows the last program's picture before the next one draws | done |
@@ -105,3 +107,5 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-109 | Another user who makes names in a loop still keeps windows away | done, but for two small points |
 | S-120 | A write to the SD controller's clock register could be lost while the card's clock is slow | open, never seen |
 | S-121 | A program can't ask how much memory is free | open |
+| S-122 | `acme` said nothing of a save whose name may not be on the disk | closed |
+| S-123 | A test of the TFTP server failed when its thread was late | closed |

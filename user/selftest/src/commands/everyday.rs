@@ -472,7 +472,7 @@ fn check_history() {
         "the shell did something else",
     );
     let kept = b"echo a\nfor(i in b){\x01\techo $i\x01}\n\"\necho a\necho c\n";
-    expect_file("kept", kept, 0o600);
+    expect_file("kept", kept, libr9::DMAPPEND | 0o600);
     shell("'\"'", b"").expect_ok("echo c\n");
     shell("'\"' ec", b"").expect_ok("echo a\necho c\n");
     shell("'\"' -1 for", b"").expect_ok("for(i in b){\n\techo $i\n}\n");

@@ -835,6 +835,6 @@ fn a_wait_for_a_slot_ends_with_a_kill() {
         assert_eq!(driver.read(1, 0, &mut [0; 512]), Err(ERR_INTERRUPTED));
         assert_eq!((driver.busy(), device.inner().notified), (1, 1));
         device.finish(0);
-        device.signal(&driver);
+        device.signal(driver);
     });
 }
