@@ -5,7 +5,7 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     ops::Range,
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::Path,
@@ -30,8 +30,9 @@ const FS: &str = "fs";
 const BOOT_SECTORS: std::ops::Range<u32> = 2048..2048 + (64 << 11);
 
 /// The blocks of the file system in an image file, the first of which is the image's `first`.
-/// A write is on the host's disk only after a sync.
+/// A write is on the host's disk only after a sync, which each has if they are ordered.
 struct Image {
+    is_ordered: bool,
     file: File,
     first: u64,
     count: u32,
@@ -40,12 +41,13 @@ struct Image {
 impl Image {
     fn new(file: File) -> Result<Image> {
         let mut table = [0; 2 * disktable::SECTOR_LEN];
-        let len = file.metadata()?.len();
+        let len = (&file).seek(SeekFrom::End(0))?;
         if len >= table.len() as u64 {
             file.read_exact_at(&mut table, 0)?;
         }
         let blocks = blocks(&table, len)?;
-        Ok(Image { file, first: blocks.start, count: u32::try_from(blocks.end - blocks.start)? })
+        let count = u32::try_from(blocks.end - blocks.start)?;
+        Ok(Image { file, first: blocks.start, count, is_ordered: false })
     }
 
     fn offset(&self, block: u32) -> u64 {
@@ -78,10 +80,14 @@ impl Device for Image {
     }
 
     fn write(&mut self, block: u32, data: &Block) -> std::result::Result<(), &'static str> {
-        self.file.write_all_at(data, self.offset(block)).map_err(|_| "cannot write image")
+        self.file.write_all_at(data, self.offset(block)).map_err(|_| "cannot write image")?;
+        if self.is_ordered { self.flush() } else { Ok(()) }
     }
 
     fn flush(&mut self) -> std::result::Result<(), &'static str> {
+        if self.is_ordered {
+            self.file.sync_data().map_err(|_| "cannot write image")?;
+        }
         Ok(())
     }
 }
@@ -307,6 +313,37 @@ pub fn fsck(image: &Path, is_repair: bool, out: &mut impl Write) -> Result<Strin
     Ok(named(&format!("{holds}, {repairable} repaired")))
 }
 
+/// Give all of the file system in `image`, which nothing may serve, to `user`, as `diskfs -O` does, or
+/// only say to `out` what that would do unless `is_done`.  It is repaired first.
+pub fn give(image: &Path, user: &str, is_done: bool, out: &mut impl Write) -> Result<()> {
+    let named = |err: &str| format!("{}: {err}", image.display());
+    let file = OpenOptions::new()
+        .read(true)
+        .write(is_done)
+        .open(image)
+        .map_err(|err| named(&err.to_string()))?;
+    let mut disk = Image::new(file)?;
+    disk.is_ordered = is_done;
+    let mut scratch = vec![0; diskfs::scratch_len(&mut disk).map_err(named)?];
+    let look = if is_done { diskfs::repair } else { diskfs::check };
+    let found = look(&mut disk, &mut scratch, |_| ()).map_err(named)?;
+    if found.damage > 0 {
+        return Err(named(diskfs::ERR_DAMAGED).into());
+    }
+    let mut fs = Fs::mount(disk).map_err(named)?;
+    let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as u32;
+    let does = if is_done { fs.hand_over(user, time) } else { fs.plan_hand_over(user) };
+    let start = named("");
+    if found.repairable > 0 {
+        writeln!(out, "{start}{} to repair first", found.repairable)?;
+    }
+    write!(out, "{}", does.map_err(named)?.describe(&start, user, is_done))?;
+    if !is_done {
+        writeln!(out, "{start}nothing is changed: copy the disk, then --write does it")?;
+    }
+    Ok(())
+}
+
 /// The client that the server's own tests use.
 #[cfg(test)]
 #[allow(dead_code)]
@@ -507,6 +544,39 @@ mod tests {
             mkfs(from, "1M", None, None).unwrap_err().to_string().ends_with("from: not a file")
         );
         mkfs(image, "1M", None, None).unwrap();
+    }
+
+    /// Without the word for it an image stays as it is, and what is said is what is then done.
+    #[test]
+    fn an_image_is_given_only_when_that_is_asked_for() {
+        let dir = TestDir::new("give");
+        let image = &dir.path().join("image");
+        mkfs(image, "1M", None, Some("fs")).unwrap();
+        let say = |is_done| {
+            let mut out = Vec::new();
+            give(image, "ann", is_done, &mut out).map_err(|err| err.to_string()).map(|()| {
+                String::from_utf8(out).unwrap().replace(&format!("{}: ", image.display()), "")
+            })
+        };
+        let before = fs::read(image).unwrap();
+        let plan = say(false).unwrap();
+        assert!(plan.starts_with("would give 1 files and directories to ann\n"), "{plan}");
+        assert!(plan.ends_with("nothing is changed: copy the disk, then --write does it\n"));
+        assert!(fs::read(image).unwrap() == before);
+        let done = say(true).unwrap();
+        assert_eq!(done.lines().count(), 3);
+        for (done, plan) in done.lines().zip(plan.lines()) {
+            assert_eq!(done.split_once(' ').unwrap().1, plan.splitn(3, ' ').nth(2).unwrap());
+        }
+        assert!(check(image, false).0.unwrap().ends_with("nothing wrong"));
+        let mut fs = Fs::mount(Image::new(File::open(image).unwrap()).unwrap()).unwrap();
+        let adm = fs.walk(ROOT, "adm").unwrap();
+        let owner = fs.walk(adm, "owner").unwrap();
+        let mut text = [0; 32];
+        let len = fs.read(owner, 0, &mut text).unwrap();
+        assert_eq!(&text[..len], b"ann nologin\n");
+        assert!(give(image, "none", true, &mut Vec::new()).is_err());
+        assert!(give(&dir.path().join("none"), "ann", true, &mut Vec::new()).is_err());
     }
 
     #[test]

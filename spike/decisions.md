@@ -728,6 +728,16 @@ period, the next tick comes at once, but how much is left varies, so that doesn'
 - It isn't done where something is mounted on the name, nor where the create of a union would go to another device: then the file is opened, as before.
 - Names that only the owner can make would have done it too, but each program would need such a name.
 
+## 101. A disk from before is given to its user in one step, files closed too
+
+2026-12-31, M20-T9. `diskfs -O user file`, and `cargo xtask give --write user file` on the host, give all files to the user, make `/adm` new and serve nothing. With `-o`, or without `--write`, they only say what they would do.
+
+- The plan was to close the directories. The files are closed too: one that others can write, such as a script in `/bin`, is as good a way in as a directory. No mode of before meant anything, so nothing is lost but the bit itself, which `chmod` sets again.
+- The new `/adm` is made as `/adm.new` and gets its name last, in one write. So a disk without `/adm` isn't done, also when the power went in the middle.
+- An `/adm` that is there becomes `/adm.old`, 700, as it may hold passwords. One that has only what the step itself writes is removed: that is what a cut leaves, and a second run.
+- The user gets `nologin`, as there is no password yet that they could type.
+- It can be done on the host because the card is in use whenever r9 runs from it.
+
 ## 120. `diskfs` keeps 256 blocks in memory, and writes each at once as before
 
 2026-12-30, S-91. The server kept one block of the bitmap and read all else again for each message: 540 reads of the card to save 2.7 KB over a file, of ten different blocks. The cache

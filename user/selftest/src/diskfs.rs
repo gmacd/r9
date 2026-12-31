@@ -58,7 +58,8 @@ fn check_format() {
     for args in
         [&[][..], &["-f"], &["-r", "-f", IMAGE], &["-s"], &[IMAGE, IMAGE], &["-g", "ann", IMAGE]]
     {
-        let errors = "usage: diskfs [-ar] [-s name] file | diskfs -f|-F file | diskfs -g user,... new file\n";
+        let errors = "usage: diskfs [-ar] [-s name] file | diskfs -f|-F file | \
+                      diskfs -g user,... new file | diskfs -o|-O user file\n";
         capture(DISKFS, args, b"").expect_error("", errors, "usage");
     }
     libr9::println!("diskfs: format ok");
@@ -137,7 +138,8 @@ fn check_interrupted() {
 }
 
 /// Another user, by a mount of their own, is held by the modes of files and by the groups of
-/// `/adm/users`, and by nothing with `-a`.  All files of a user can be given to another.
+/// `/adm/users`, and by nothing with `-a`.  All files of a user can be given to another,
+/// and a whole disk to one, after which nobody else changes anything there.
 fn check_users() {
     let write = |path: &str, text: &[u8]| {
         File::open(path, libr9::OWRITE | libr9::OTRUNC).and_then(|file| file.write(text))
@@ -160,15 +162,7 @@ fn check_users() {
 
     for flags in ["-s", "-as"] {
         let has_checks = flags == "-s";
-        capture(DISKFS, &[flags, "disk", IMAGE], b"").expect_ok("");
-        let server = File::open("/srv/disk", libr9::ORDWR);
-        let server = server.unwrap_or_else(|err| libr9::fail("/srv/disk", err));
-        remove_all(&["/srv/disk"]);
-        in_child(libr9::RFNAMEG | libr9::RFFDG | libr9::RFENVG, || {
-            let user = File::open("/dev/user", libr9::ORDWR);
-            expect(user.is_ok_and(|user| user.write(b"ann").is_ok()), "not ann");
-            let mounted = libr9::path_mount(&server, "/mnt", libr9::MREPL | libr9::MCREATE, None);
-            expect(mounted.is_ok(), "ann mounts nothing");
+        as_ann(flags, || {
             expect(write("/mnt/own", b"ann").is_err() == has_checks, "a file of another");
             expect(write("/mnt/shared", b"ann").is_ok(), "a file of one's group");
             expect(write("/mnt/open", b"ann").is_ok(), "a file for everybody");
@@ -177,8 +171,6 @@ fn check_users() {
             let muid = path_stat("/mnt/shared").map(|stat| stat.muid);
             expect(muid.is_ok_and(|muid| muid == "ann"), "ann wrote it");
         });
-        drop(server);
-        wait_for_end();
     }
 
     let said = format!("diskfs: {IMAGE}: files given to bob: 1\n");
@@ -186,9 +178,63 @@ fn check_users() {
     mount(&["-a", IMAGE], "tmpimage");
     let uid = path_stat("/mnt/new").map(|stat| stat.uid);
     expect(uid.is_ok_and(|uid| uid == "bob"), "it isn't bob's");
-    remove_all(&["/mnt/own", "/mnt/shared", "/mnt/open", "/mnt/new", "/mnt/adm/users", "/mnt/adm"]);
+    unmount();
+
+    let say = |gave: &str, closed: &str, made: &str, end: &str| {
+        let start = format!("diskfs: {IMAGE}:");
+        format!(
+            "{start} {gave} 7 files and directories to r9\n\
+             {start} {closed} 2 of them that others could write\n\
+             {start} {made} /adm new, with r9 as the owner of the machine, \
+             and the old one is called /adm.old\n{end}"
+        )
+    };
+    let end = format!("diskfs: {IMAGE}: nothing is changed: copy the disk, then -O does it\n");
+    let would = say("would give", "would close", "would make", &end);
+    for _ in 0..2 {
+        capture(DISKFS, &["-o", "r9", IMAGE], b"").expect_ok(&would);
+    }
+    capture(DISKFS, &["-O", "r9", IMAGE], b"").expect_ok(&say("gave", "closed", "made", ""));
+    as_ann("-s", || {
+        for name in ["own", "shared", "open", "new", "adm/users", "adm/owner", "adm/keys"] {
+            expect(write(&format!("/mnt/{name}"), b"ann").is_err(), "a file that was given");
+        }
+        for dir in ["", "adm/", "adm.old/"] {
+            let made = File::create(&format!("/mnt/{dir}ann"), libr9::OWRITE, 0o644);
+            expect(made.is_err(), "a directory that was given");
+        }
+        for name in ["adm/keys", "adm.old/users"] {
+            let read = File::open(&format!("/mnt/{name}"), libr9::OREAD);
+            expect(read.is_err(), "what only the owner may read");
+        }
+        expect(read_file("/mnt/adm/owner") == b"r9 nologin\n", "the owner of the machine");
+    });
+    mount(&["-a", IMAGE], "tmpimage");
+    remove_all(&["/mnt/own", "/mnt/shared", "/mnt/open", "/mnt/new"]);
+    remove_all(&["/mnt/adm/owner", "/mnt/adm/users", "/mnt/adm/keys", "/mnt/adm"]);
+    remove_all(&["/mnt/adm.old/users", "/mnt/adm.old"]);
+    let own = Stat { uid: &owner, gid: &owner, ..Stat::unchanged() };
+    libr9::path_wstat("/mnt", &own).unwrap_or_else(|err| libr9::fail("/mnt", err));
     unmount();
     libr9::println!("diskfs: users ok");
+}
+
+/// Do `f` as the user `ann` with the disk at `/mnt`, by a mount of their own, where `diskfs` serves it with
+/// `flags`.
+fn as_ann(flags: &str, f: impl FnOnce()) {
+    capture(DISKFS, &[flags, "disk", IMAGE], b"").expect_ok("");
+    let server = File::open("/srv/disk", libr9::ORDWR);
+    let server = server.unwrap_or_else(|err| libr9::fail("/srv/disk", err));
+    remove_all(&["/srv/disk"]);
+    in_child(libr9::RFNAMEG | libr9::RFFDG | libr9::RFENVG, || {
+        let user = File::open("/dev/user", libr9::ORDWR);
+        expect(user.is_ok_and(|user| user.write(b"ann").is_ok()), "not ann");
+        let mounted = libr9::path_mount(&server, "/mnt", libr9::MREPL | libr9::MCREATE, None);
+        expect(mounted.is_ok(), "ann mounts nothing");
+        f();
+    });
+    drop(server);
+    wait_for_end();
 }
 
 /// Commands do on a disk what they do in memory, when its root is open to all as `/tmp` is.  All of them take a minute or more on a

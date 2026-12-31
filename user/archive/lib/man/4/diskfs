@@ -18,6 +18,11 @@ diskfs \- serve the file system on a disk
 .B diskfs -g
 .IR user ,...
 .I new file
+.PP
+.B diskfs -o
+|
+.B -O
+.I user file
 .SH DESCRIPTION
 .I Diskfs
 serves the file system in the file, which is a partition such as
@@ -58,6 +63,30 @@ Copy the disk before.
 A disk whose files are
 .BR none 's
 needs that, as nobody owns those.
+.TP
+.BI -o " user"
+Say what
+.B -O
+would do, and to how many files, and change nothing.
+.TP
+.BI -O " user"
+Give the whole disk to the user, once, if it was made before r9 had users.
+Anybody could set the owners and modes then, so none of them counts:
+all files become the user's, who is also noted as the last who changed them, and nobody else can
+write any of them.
+.B /adm
+is made new, with a list of the groups of
+.B adm
+and of the user, no passwords, and the user as the owner of the machine, who needs none.
+One that is there gets a new name, which is printed, and only the user can read it.
+The disk is repaired first, and isn't served meanwhile or after.
+Copy it before.
+If the power goes in the middle there is no
+.BR /adm ,
+and the same command does the rest.
+Done again later it does all of it again, so
+.B /adm
+has no passwords then.
 .PP
 Who may do what with a file is said by its owner, its group and its mode, as
 .IR chmod (1)
@@ -162,5 +191,7 @@ mount -c /srv/sd1fs /tmp/other
 .SH BUGS
 Don't serve or make a file system in a common file that is served already, and don't use
 .B -g
+or
+.B -O
 on it: nothing stops that, and
 it destroys files.

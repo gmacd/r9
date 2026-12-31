@@ -400,6 +400,16 @@ fn main() {
             clap::arg!(-r --repair "Repair what can be repaired"),
             clap::arg!(<image> "The image").value_parser(clap::value_parser!(PathBuf)),
         ]))
+        .subcommand(
+            clap::Command::new("give")
+                .about("Gives all files of an image or a card to a user, and makes /adm new")
+                .args(&[
+                    clap::arg!(-w --write "Do it, and don't only say what would be done"),
+                    clap::arg!(<user> "The user, who then owns the machine"),
+                    clap::arg!(<image> "The image or card, which nothing may use")
+                        .value_parser(clap::value_parser!(PathBuf)),
+                ]),
+        )
         .subcommand(image_command())
         .subcommand(cuts_command())
         .subcommand(stop_check_command())
@@ -446,6 +456,11 @@ fn main() {
             let image = m.get_one::<PathBuf>("image").unwrap();
             disk::fsck(image, m.get_flag("repair"), &mut io::stdout())
                 .map(|summary| println!("{summary}"))
+        }
+        Some(("give", m)) => {
+            let image = m.get_one::<PathBuf>("image").unwrap();
+            let user = m.get_one::<String>("user").unwrap();
+            disk::give(image, user, m.get_flag("write"), &mut io::stdout())
         }
         Some(("image", m)) => make_card(m),
         Some(("cuts", m)) => {

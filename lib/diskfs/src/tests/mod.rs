@@ -7,6 +7,7 @@ mod crash;
 mod cuts;
 mod disk;
 mod fuzz;
+mod handover;
 mod hostile;
 mod model;
 mod ops;

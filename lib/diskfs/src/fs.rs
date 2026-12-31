@@ -5,6 +5,10 @@ use alloc::vec::Vec;
 use fileserver::{Attributes, By, ERR_NOMEM, Groups, Id, Name};
 use ninep::{DMAPPEND, DMDIR, DMTMP, Qid, Stat};
 
+mod handover;
+
+pub use handover::{ERR_NO_ROOM, ERR_NOT_GIVEN, ERR_NOT_OWNER, HandOver};
+
 use crate::file::Bitmap;
 use crate::layout::*;
 use crate::*;

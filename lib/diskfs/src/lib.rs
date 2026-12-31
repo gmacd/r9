@@ -123,7 +123,9 @@ mod tests;
 pub use cache::{CACHE_MAX, Cache};
 pub use check::{Aside, Finding, Summary, check, repair, scratch_len};
 pub use fileserver::{By, ERR_GONE, Id};
-pub use fs::{Fs, NOPEN, ROOT, Settled, format};
+pub use fs::{
+    ERR_NO_ROOM, ERR_NOT_GIVEN, ERR_NOT_OWNER, Fs, HandOver, NOPEN, ROOT, Settled, format,
+};
 pub use layout::{BLOCKS_MIN, BLOCKS_PER_INODE, FILE_MAX, Layout, NAME_MAX, OWNER_MAX};
 
 /// What the name of a file has at its end while another takes its place, as `libr9` does it.  The

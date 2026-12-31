@@ -7,7 +7,14 @@ For the user to read before the round that turns the checks on (M20-T9 and T10).
 What does change for you:
 
 - Your files on the card must be given from `none` to `r9` once, by hand, after a copy of the card. Until that is done you can't write them.
-- The directories on your card are open to everybody today. The step that gives the files to you closes them too, and makes `/adm` new, which has the users, the groups and the passwords. The card isn't in use meanwhile, so nobody can act in between. It belongs to `adm`, and nobody else may write there: whoever could, could give themselves any group and so your files. The command first only says what it would do. If the power goes in the middle, you run it again. An `/adm` that is there already is kept, under a name that the command prints. It comes with T9, for you to type, with a check at the end that another user is refused.
+- **The step for your card.** Your files are `none`'s today, and the directories are open to everybody. One command gives the whole card to you. You type it yourself, once, on the PC, with the card in its reader and after a copy of it, as r9 uses the card whenever it runs from it. `/dev/sdX` stands for the card:
+  - `cargo xtask give r9 /dev/sdX` changes nothing. It says how many files would become yours, how many of those others can write now, and under which name an `/adm` that is there would be kept.
+  - `cargo xtask give --write r9 /dev/sdX` does it. All files become yours, whoever they say they belong to, as anybody could set that. Nobody else can write any of them afterwards, so a file or directory that was open on purpose has to be opened again with `chmod`.
+  - `/adm` is made new. It has the users, the groups and the passwords, and belongs to `adm`: whoever could write there could give themselves any group, and so your files. It says that you own the machine and need no password. An `/adm` that is there is kept as `/adm.old`, which only you can read.
+  - It works on an image too, so you can try it on the copy first. In r9 `diskfs -o` and `diskfs -O` do the same to a disk that isn't in use.
+  - It ends with a look at each file, and is an error if one is still another's or open to others.
+  - If the power goes in the middle, type the same command again. Until it has ended the card has no `/adm`, and so doesn't pass for done.
+  - Done again on a card that is done, it does all of it again: passwords and groups that you have set since are then in `/adm.old` or `/adm.old1`, and no longer count.
 - A file whose mode says that you may not write it can't be written. Today the mode is only shown. You can change the mode of your own files, with `chmod`.
 - Files that belong to somebody else, `adm`'s for example, are only as open to you as their mode says. For a repair you start `diskfs -a`, which checks nothing.
 - Nobody can give a file to another user, not even you, but with `diskfs -a`. To a group you are in, you can.
