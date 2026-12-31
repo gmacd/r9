@@ -57,6 +57,7 @@ mod starter;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 
 use libr9::screen::Pixels;
 use libr9::{Error, File, Forked};
@@ -271,21 +272,47 @@ fn pass_on(from: &File, to: &File) -> Result<(), Error> {
 }
 
 /// Send each note that `notes` gives, with a process whose group it is for.  When that has
-/// ended nobody gets it, nor if it is another user's: the host's owner could send that, and whoever
-/// names a process to a window may not.
+/// ended nobody gets it, nor if it has no file of the window open: whoever writes to a `consctl` can
+/// name any process there, and this one may send to all.
 fn send_notes(notes: &File) -> Result<(), Error> {
     let own = libr9::file_number(&format!("#p/{}/noteid", libr9::own_pid()?))?;
-    let user = libr9::own_user()?;
+    let connection = find_file(libr9::own_pid()?, |files| winfs::connection(files, notes.fd()))?;
+    let connection = connection.ok_or("the notes are not mounted")?;
     let mut message = [0; 64];
     loop {
         let len = notes.read(&mut message)?;
         let message = core::str::from_utf8(&message[..len]).unwrap_or("");
-        let Some((note, pid)) = message.split_once(' ') else { return Ok(()) };
-        if libr9::file_number(&format!("#p/{pid}/noteid")).is_ok_and(|group| group != own) {
+        let mut words = message.split(' ');
+        let (Some(note), Some(pid), Some(window)) = (words.next(), words.next(), words.next())
+        else {
+            return Ok(());
+        };
+        if libr9::file_number(&format!("#p/{pid}/noteid")).is_ok_and(|group| group != own)
+            && let (Ok(number), Ok(window)) = (pid.parse(), window.parse())
+            && let Ok(Some(())) =
+                find_file(number, |files| winfs::has_open(files, window, connection).then_some(()))
+        {
             let group = File::open(&format!("#p/{pid}/notepg"), libr9::OWRITE);
-            let is_own = |group: &File| group.stat().is_ok_and(|stat| stat.uid == user);
-            let _ = group.ok().filter(is_own).map(|group| group.write(note.as_bytes()));
+            let _ = group.map(|group| group.write(note.as_bytes()));
         }
+    }
+}
+
+/// The first that `find` finds in what `/proc` says of the open files of the process `pid`.  It gets that
+/// in pieces, each of one moment, with a first line that says nothing: the rest of one that was cut or
+/// the name of the directory.
+fn find_file<T>(pid: u64, find: impl Fn(&str) -> Option<T>) -> Result<Option<T>, Error> {
+    let file = File::open(&format!("#p/{pid}/fd"), libr9::OREAD)?;
+    let mut piece = vec![0; 8192];
+    let mut start = 0;
+    loop {
+        let len = libr9::pread(file.fd(), &mut piece, start).ok_or_else(libr9::last_error)?;
+        let last = piece[..len].iter().rposition(|&byte| byte == b'\n').unwrap_or(0);
+        let found = find(&String::from_utf8_lossy(&piece[..last]));
+        if found.is_some() || last == 0 {
+            return Ok(found);
+        }
+        start += last as i64;
     }
 }
 
@@ -356,7 +383,8 @@ fn serve(connection: File, pixels: Pixels) -> Result<(), &'static str> {
     let pid = libr9::file_number("#c/pid").map_err(|_| "no pid")?;
     let owner = libr9::own_user().map_err(|_| "no user")?;
     let screen = pixels.screen();
-    let server = Server::new(Segments { pid, last: 0 }, screen.width, screen.height, &owner);
+    let memory = Segments { pid, last: 0 };
+    let server = Server::new(memory, screen.width, screen.height, &owner);
     let read = |buf: &mut [u8]| connection.read(buf).ok();
     let write = |buf: &[u8]| connection.write(buf).is_ok();
     let clock = || (libr9::nsec() / 1_000_000) as u32;

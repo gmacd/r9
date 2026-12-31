@@ -198,7 +198,7 @@ shell "window -w -r 40 60 100 80 rc -c 'wsys -i winstart' >[2]/tmp/said; cat /tm
 # Scripts for the other buttons go here, in place of those of the machine.
 own=/tmp/bin/rc
 shell "mkdir /tmp/bin && mkdir $own && echo scripts^' can come'" "scripts can come"
-put() { echo "echo '$2' >>$own/$1" >&4; }
+put() { echo "echo '$2' >>$own/$1 && chmod +x $own/$1" >&4; }
 put winstart '#!/bin/rc'
 put winstart 'window -r 100 100 400 300 -l one cat /dev/kbd >/tmp/one'
 put winstart 'nosuch'

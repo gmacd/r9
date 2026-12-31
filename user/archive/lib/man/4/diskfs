@@ -111,6 +111,10 @@ says nothing.
 A space after a comma would be part of the name.
 A change of the file counts from the next mount on.
 .PP
+While
+.I cp
+replaces the list, those who mount have the groups of before.
+.PP
 The list isn't used, which is said at the console, if it is no text, has more than 64 KB, is on
 a damaged part of the disk, or if somebody else than
 .B adm
@@ -178,6 +182,7 @@ Such a file has both the mark for temporary ones, as
 sets it, and a name of the form
 .IR name.~N.N .
 Don't give a file of your own both.
+Who leads the group of a file can set the mark too.
 .PP
 The time at which a file was read last is written only if the one that is there is older than the
 last change of the file, or a day off.

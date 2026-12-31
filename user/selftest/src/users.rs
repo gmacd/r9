@@ -72,6 +72,7 @@ pub fn check() {
     check_names(&user);
     check_processes(&user);
     in_child(OWN, check_none);
+    in_child(OWN, check_groups);
     expect(read("/dev/user") == owner, "a child changed its parent's user");
     libr9::println!("users: ok");
 }
@@ -252,7 +253,9 @@ fn interrupt(args: &[&str], command: &str, after: Option<u64>) -> String {
     };
     let runs = || {
         let all = libr9::processes().unwrap_or_default();
-        all.iter().any(|one| read(&format!("/proc/{}/args", one.pid)).trim_end() == command)
+        let args = |pid| crate::harness::try_read_file(&format!("/proc/{pid}/args"));
+        all.iter()
+            .any(|one| args(one.pid).is_ok_and(|args| args.trim_ascii_end() == command.as_bytes()))
     };
     match after {
         Some(ms) => _ = libr9::sleep(ms),
@@ -262,6 +265,52 @@ fn interrupt(args: &[&str], command: &str, after: Option<u64>) -> String {
     let ended = libr9::wait().unwrap_or_else(|err| libr9::fail("none", err));
     expect(ended.pid == pid && !runs(), "none ended before its command");
     ended.status.as_str().into()
+}
+
+/// A file that is saved again keeps its group, though its directory has another.  Who can't give it that
+/// writes to the old file.
+fn check_groups() {
+    const FILE: &str = "/mnt/file";
+    let host = read("/dev/hostowner");
+    let started = libr9::start_server(&[], |connection| {
+        let read = |buf: &mut [u8]| connection.read(buf).ok();
+        memfs::serve(16 << 20, "ann", || 0, read, |buf| connection.write(buf).is_ok())
+    });
+    let server = started.unwrap_or_else(|err| libr9::fail("a server of ann's", err));
+    let mount = || {
+        let mounted = libr9::path_mount(&server, "/mnt", libr9::MCREATE, None);
+        mounted.unwrap_or_else(|err| libr9::fail("/mnt", err));
+    };
+    let works = |command: &str, args: &[&str]| capture(command, args, b"").expect_ok("");
+    let state = || {
+        let stat = libr9::path_stat(FILE).unwrap_or_else(|err| libr9::fail(FILE, err));
+        (stat.uid, stat.gid, stat.mode & 0o777, stat.qid.path)
+    };
+    in_child(OWN, || {
+        write_file("/dev/user", b"ann");
+        mount();
+        works("/boot/bin/chmod", &["777", "/mnt"]);
+    });
+    mount();
+    write_file(FILE, b"old");
+    expect(state().1 == "ann", "a new file hasn't the group of its directory");
+    works("/boot/bin/chgrp", &[&host, FILE]);
+    works("/boot/bin/chmod", &["666", FILE]);
+    let refused = format!("chgrp: {FILE}: permission denied\n");
+    let ran = capture("/boot/bin/chgrp", &["ann", FILE], b"");
+    ran.expect_error("", &refused, "permission denied");
+    let old = state();
+    works("/boot/bin/cp", &["/boot/lib/motd", FILE]);
+    let new = state();
+    expect(new.3 != old.3, "a file wasn't replaced");
+    expect((&new.0, &new.1, new.2) == (&host, &host, 0o666), "a saved file has another group");
+    in_child(OWN, || {
+        write_file("/dev/user", b"ann");
+        mount();
+        works("/boot/bin/cp", &["/boot/lib/namespace", FILE]);
+        expect(state() == new, "a file is replaced that can't keep its group");
+        expect(read(FILE) == read("/boot/lib/namespace"), "a file wasn't written in place");
+    });
 }
 
 /// Post a pipe for this user and one for everybody, and make a segment.

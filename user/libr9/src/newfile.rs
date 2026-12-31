@@ -57,7 +57,8 @@ static IS_RENAMING: AtomicBool = AtomicBool::new(false);
 ///
 /// One that is dropped before it is finished is removed, unless it is written in place.  A program
 /// that is to do so when a note ends it has [`remove_unfinished`] handle notes, and then has one
-/// `NewFile` at a time.
+/// `NewFile` at a time, made and dropped by the thread that takes the notes.  In a program with more
+/// threads the others handle notes by a function of their own.
 pub struct NewFile {
     path: String,
     /// The path of the file beside that at `path`, if it is not written in place.
@@ -290,7 +291,8 @@ pub fn remove_unfinished(note: &str) -> bool {
     let path = UNFINISHED.load(Ordering::SeqCst);
     if !path.is_null() {
         // SAFETY: this is the text of a path that a `NewFile` has and doesn't change.  The handler
-        // runs in the only thread, and the path is freed only after the pointer is null.
+        // runs in the thread that has the `NewFile`, as that says, and the path is freed only after
+        // the pointer is null.
         let path = unsafe { slice::from_raw_parts(path, UNFINISHED_LEN.load(Ordering::SeqCst)) };
         let _ = crate::remove(str::from_utf8(path).unwrap_or(""));
     }

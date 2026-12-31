@@ -25,7 +25,16 @@ and nobody else can make files there until
 .IR chmod (1)
 allows it.
 Then they can also remove the files of others there.
+If
+.I none
+runs it, the directory is open to everybody from the start.
 Each user leads the group of their own name, and there are no others.
+.PP
+All that comes by one mount is done as the user who mounted, also by a program that has become another
+user since.
+So a login or a program of
+.IR none 's
+needs a mount of its own.
 .TP
 .BI -m " megabytes"
 Let them take so much memory, and not 64.
@@ -34,6 +43,7 @@ Let them take so much memory, and not 64.
 Post the connection as that name in
 .B /srv
 and mount nothing.
+Only who runs this can mount that.
 If that fails because another user has the name, don't go on to mount it: the files there are theirs.
 The host's owner takes the name from others, without a word.
 .SH SEE ALSO

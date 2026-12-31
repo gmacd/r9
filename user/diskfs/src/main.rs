@@ -229,7 +229,7 @@ fn start(file: &str, is_repair: bool, has_checks: bool, name: Option<&str>) -> R
         server.set_groups(groups.unwrap_or_default());
         let read = |buf: &mut [u8]| connection.read(buf).ok();
         let served = fileserver::serve(&mut server, read, |buf| connection.write(buf).is_ok());
-        let flushed = server.tree_mut().device_mut().flush();
+        let flushed = server.tree_mut().flush();
         served.and(flushed)
     })?;
     libr9::post_server(&server, &name)

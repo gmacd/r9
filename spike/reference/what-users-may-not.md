@@ -10,7 +10,7 @@ What does change for you:
 - A file whose mode says that you may not write it can't be written. Today the mode is only shown. You can change the mode of your own files, with `chmod`.
 - Files that belong to somebody else, `adm`'s for example, are only as open to you as their mode says. For a repair you start `diskfs -a`, which checks nothing.
 - Nobody can give a file to another user, not even you, but with `diskfs -a`. To a group you are in, you can.
-- A script or program in `/tmp` runs only if its mode says so: after `echo ... >/tmp/x` you type `chmod +x /tmp/x`, or `rc /tmp/x`. So it will be on the card too, once the checks are on there.
+- A script or program in `/tmp` runs only if its mode says so, or else `rc` says `file is not executable`. After `echo ... >/tmp/x` you type `chmod +x /tmp/x`, or run it as `rc /tmp/x`. So it will be on the card too, once the checks are on there.
 - Commands from the current directory need `./` when a command in `/bin` has the same name, as `/bin` comes first in `$path`.
 
 **Another user of the machine, with a login:**
@@ -23,7 +23,7 @@ What does change for you:
 
 **A program that you start with `none`,** because you don't trust it:
 
-- has all these limits, and owns nothing: of the files that it makes on a disk it can later only do what their mode gives to everybody;
+- has all these limits, and owns nothing: of the files that it makes, on a disk or in memory, it can later only do what their mode gives to everybody;
 - can still read what is typed at the console where it runs, and take `^C` there. Run such a program in a window of its own;
 - can still use up memory, processes and the time of the machine.
 

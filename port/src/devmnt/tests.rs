@@ -892,6 +892,9 @@ fn mounts_of_one_connection_share_a_session() {
     };
     assert_eq!((versions(&conn), sessions()), (1, 1));
     let file = walk(&two, "f1").expect("it walks");
+    let number = session_number(&one);
+    assert!(number != 0 && [&two, &file].map(|chan| session_number(chan)) == [number; 2]);
+    assert_eq!(session_number(&conn), 0);
     drop((one, two));
     assert_eq!(sessions(), 1);
     assert_eq!(name_of(&file), Ok("n1".into()));
@@ -901,6 +904,8 @@ fn mounts_of_one_connection_share_a_session() {
 
     let root = mount(&conn);
     assert_eq!(versions(&conn), 2);
+    assert_ne!(session_number(&root), number);
+    assert_eq!(attach(&conn, "d1\n").err(), Some(crate::dev::ERR_BADCHAR));
     assert_eq!(name_of(&walk(&root, "f2").expect("it walks")), Ok("n2".into()));
     drop(root);
     assert_over(conn);

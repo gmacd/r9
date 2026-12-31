@@ -8,4 +8,5 @@ fileserver = { path = "../../lib/fileserver" }
 libr9 = { path = "../libr9" }
 memfs = { path = "../../lib/memfs" }
 menu = { path = "../../lib/menu" }
+ninep = { path = "../../lib/ninep" }
 usb = { path = "../../lib/usb" }

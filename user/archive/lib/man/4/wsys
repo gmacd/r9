@@ -92,6 +92,15 @@ and keeps that open.
 The windows are for the user who runs
 .IR wsys :
 a mount by anybody else is refused.
+A program that becomes another user in a window goes on with that window, and can do there what the
+owner can.
+.PP
+A key such as ^C, and the end of a window, send a note to the process that
+.B notegroup
+and its number in
+.B /dev/consctl
+named, and to its note group, whoever they belong to.
+That process must have a file of the window open, or nothing is sent.
 .SH SEE ALSO
 .IR window (1),
 .IR menu (1),

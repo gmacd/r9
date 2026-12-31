@@ -127,8 +127,8 @@ enum Link {
     Kbd,
     /// A read waits for a press that a script is for, and `none` is written when there is none.
     Start,
-    /// A read waits for a note that a key sends, and gives it and a process of the group that
-    /// it is for.
+    /// A read waits for a note that a key sends, and gives it, a process of the group that it is
+    /// for, and the window.
     Notes,
 }
 
@@ -182,8 +182,8 @@ impl Node {
             Node::Shared(Shared::Groups) => (12, 0),
             Node::Links => (1, QTDIR),
             Node::Link(link) => (2 + link as u64, 0),
-            Node::Window(id) => (u64::from(id) << 4, QTDIR),
-            Node::File(id, kind) => (u64::from(id) << 4 | (kind as u64 + 1), 0),
+            Node::Window(id) => (u64::from(id) << KIND_BITS, QTDIR),
+            Node::File(id, kind) => (u64::from(id) << KIND_BITS | (kind as u64 + 1), 0),
         };
         Qid { path, version: 0, ty }
     }
@@ -198,6 +198,38 @@ impl Node {
             _ => None,
         }
     }
+}
+
+/// How many low bits of a file's number say which of its window's files it is.
+const KIND_BITS: u32 = 4;
+
+/// The connection and the number of the file of each descriptor in `files`, which is what the `fd` of a
+/// process in `/proc` says.  The connection is 0 for a file that isn't mounted.
+fn mounted(files: &str) -> impl Iterator<Item = (u64, u64, u64)> {
+    files.lines().skip(1).filter_map(|line| {
+        let mut words = line.split_ascii_whitespace();
+        let fd = words.next()?.parse().ok()?;
+        let path = u64::from_str_radix(words.nth(3)?.strip_prefix('(')?, 16).ok()?;
+        Some((fd, words.nth(4)?.parse().ok()?, path))
+    })
+}
+
+/// The number of the connection by which a process has its descriptor `fd`, by its `files` as
+/// [`has_open`] takes them.
+pub fn connection(files: &str, fd: u64) -> Option<u64> {
+    let found = mounted(files).find(|&(other, ..)| other == fd);
+    found.map(|(_, connection, _)| connection).filter(|&connection| connection != 0)
+}
+
+/// Whether a process has a file of `window` open, of the server at the other end of `connection`.
+/// `files` is what its `fd` in `/proc` says.  Whoever writes to a `consctl` can name any process, and
+/// this tells one that uses the window.  A server can give its files any numbers, but the kernel
+/// numbers the connections.
+pub fn has_open(files: &str, window: u32, connection: u64) -> bool {
+    let dir = u64::from(window) << KIND_BITS;
+    mounted(files).any(|(_, by, path)| {
+        by == connection && path != dir && path >> KIND_BITS == u64::from(window)
+    })
 }
 
 #[derive(Clone, Copy)]
