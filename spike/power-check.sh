@@ -7,7 +7,8 @@
 # `powertest check` must find every file whole, and none older than what was said to be done.  There
 # are 20 cuts, or as many as the first argument says, spread over 4 cards that are used at once.
 # Before each cut a file is given the name that it has in the middle of a replacement, and must have
-# its own again after the start.
+# its own again after the start.  Another gets the mark and the name of an unfinished one, and must
+# be gone.
 # At the end `cargo xtask fsck` must find each card in order.
 # What QEMU has written stays when it is killed, in the order it was written, as on a card that is
 # told of each write.  What a card does with a write that the power cuts is not tried.
@@ -44,12 +45,13 @@ card() {
             echo "powertest check; echo check^ed" >&3
             await "checked" || return 1
             compare "$1" || return 1
-            echo "cat \$home/cut && rm -f \$home/cut && echo re^moved" >&3
+            echo "cat \$home/cut && rm -f \$home/cut && ! test -e \$home/cut.~1.2 && echo re^moved" >&3
             await "put aside" || return 1
             await "removed" || return 1
         fi
         if [ $n -lt "$2" ]; then
-            echo "echo put a^side >\$home/cut; mv \$home/cut \$home/cut.~old; powertest write" >&3
+            echo "echo put a^side >\$home/cut; mv \$home/cut \$home/cut.~old" >&3
+            echo "echo x >\$home/cut.~1.2; chmod +t \$home/cut.~1.2; powertest write" >&3
             await "^mv [0-9.]* is on the disk" || return 1
             sleep "$(awk -v seed="$(od -An -N4 -tu4 /dev/urandom)" 'BEGIN { srand(seed); print 3 * rand() }')"
             [ $((n % 2)) = 0 ] || await_write "$dir/card.$1"
@@ -101,7 +103,7 @@ compare() {
             { wrong "$file: $done was done, and it is $now"; return 1; }
         [ "$done" = "$now" ] || echo "newer" >>"$dir/said.$1"
     done
-    grep -a "repaired\|data: the old one" "$log" >>"$dir/said.$1"
+    grep -a "repaired\|data: the old one\|data.*: removed" "$log" >>"$dir/said.$1"
     return 0
 }
 
@@ -122,4 +124,5 @@ done
 [ $failed = 0 ] || exit 1
 count() { cat "$dir"/said.* | grep -c "$1"; }
 echo "power-check: ok, $cuts cuts, $(count repaired) needed a repair, $(count "the old one") files" \
-    "were given their names back, $(count newer) were newer than what was said"
+    "were given their names back, $(count removed) unfinished ones were removed," \
+    "$(count newer) were newer than what was said"

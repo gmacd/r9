@@ -10,7 +10,7 @@ For M20-T2 to T4, written on 2026-12-30 before their code. The design is `users.
 - **The host** as an owner is whoever is the host's owner now, and not a name. What the host's owner makes in `#s` and `#g`, and the record of a crash of theirs, is the host's. So it stays theirs when `init` names another owner.
 - **What a create gives** can do all that belongs to the making, whoever has it: post the descriptor in `#s`, say the size in `#g`, and take the name away with `ORCLOSE`. So `none` can use what it makes. After that only the host removes it.
 - An open to read needs `r`, to write `w`, for both both, to execute `x`. `OTRUNC` needs `w`. `ORCLOSE` needs what a remove needs.
-- A create needs `w` in the directory. One of a name that is there is an open with `OTRUNC`, and needs what that needs.
+- A create needs `w` in the directory. One of a name that is there is an open with `OTRUNC`, and needs what that needs. In `#s` and `#g` the host's owner takes the place of what another user made (decision 100).
 - A remove is for the file's owner and the host. No device has a wstat.
 - A walk needs nothing: each directory of a device is `x` for all. A stat needs nothing either. So everybody can see which files, processes and names there are.
 - The check is in one place, before the device does anything. The device says who owns a file and what the mode is, and has a default for neither. What it checked before it still checks.
@@ -110,8 +110,8 @@ The files of a window are `wsys`'s, and come with T8: there `fb`, `fbmem`, `mous
 - T2: the check at open, create and remove, for all of section 2. The code is `check` in `port/src/dev.rs`, tests in `port/src/dev/tests.rs` and the selftest's `users.rs`.
 - T4: names in `/srv` and segments of `#g` belong to who made them. For `none` that is the note group too, so two programs that run as `none` don't open each other's. The host's owner may remove all, and opens them as the group does, or by the mode's last bits.
 - T4: a Chan is posted once.
-- T4: places that only the host's owner can take: 4 of the 32 names in `/srv`, 8 of the 64 segments, 4 of the 32 pipes, 2 of the 16 mounted connections, 6 of the 64 processes. The kernel's own processes count for the host's owner.
-- T4: `open_post` of `libr9` opens a server's name only if the host's owner or the user of the process made it, and never one of `none`. `window`, `menu`, `wsys` and `init` at a halt use it, and `wsys` of the host's owner takes away a `/srv/wsys` that another user made, and says whose it was. It also takes away a name in `#g` that it needs for a window, without a word. `mount` doesn't, as its user names the server. `winmenu` and `textmenu` mount with it, but `wsys` runs them after its own post.
+- T4: places that only the host's owner can take: 4 of the 32 names in `/srv`, 8 of the 64 segments, 4 of the 32 pipes, 2 of the 16 mounted connections, 6 of the 128 processes. The kernel's own processes count for the host's owner.
+- T4: `open_post` of `libr9` opens a server's name only if the host's owner or the user of the process made it, and never one of `none`. `window`, `menu`, `wsys` and `init` at a halt use it, and where another user made the name, the kernel puts what the host's owner makes in its place, for every program (S-109). `wsys` says whose `/srv/wsys` was, if it saw it. `mount` doesn't, as its user names the server. `winmenu` and `textmenu` mount with it, but `wsys` runs them after its own post.
 - Kept places are counted from the start of the table. So the owner has these places in all, not as many that are free, and where the owner's own entries fill the first ones a user gets none.
 - Who may open a posted name can post its Chan under a name of their own once the first name is gone, and `ns` then says that one. So a name that is open to others, as the disk's will be, must never be removed.
 - Names and segments outlive their makers. The end of a login must remove what isn't the host's: T9.

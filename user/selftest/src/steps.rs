@@ -125,6 +125,9 @@ fn check_a_program() {
     expect(has(&ran, &parts), "db didn't show a crash");
 
     let args = ["/boot/bin/rc", "-c", "exec /boot/bin/chello abort"];
+    let ran = db(&args, "cont\nstack\nkill\n");
+    let parts = ["_start+0x0\nit may run another program now", "\nbroken ", "\n    0x"];
+    expect(has(&ran, &parts), "db didn't follow a program into the next");
     let ran = db(&args, "break main\ncont\ncont\nmem 10000 1\nstack\nkill\n");
     let parts = ["\nbreakpoint: main+0x0\n", "\nit may run another program now", "\nbroken "];
     let is_told = has(&ran, &parts) && has(&ran, &["\n10000: ", "\n    0x"]);

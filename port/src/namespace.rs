@@ -521,13 +521,36 @@ pub fn lookup(ns: &Nspace, path: &[u8], cross_last: bool) -> crate::Result<Arc<C
 /// opened.  The other way round there is no second try: a file that another
 /// process removes after the walk found it fails the call.  A walk that ran out
 /// of memory or was interrupted says nothing about the file, so it fails the call
-/// too, and so does an interrupted create or an interrupted second walk.
+/// too, and so does a create that is interrupted or has no memory, or an interrupted second walk.
+///
+/// A file that [`dev::is_for_device`] isn't opened but made, if it would be in the same place.
 pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<Arc<Chan>> {
-    let missing = match lookup(ns, path, true) {
-        Ok(chan) => return dev::open(chan, mode | OTRUNC),
+    let (dir, name) = match lookup(ns, path, true) {
+        Ok(chan) => match place_to_replace(ns, path, &chan)? {
+            Some(place) => place,
+            None => return dev::open(chan, mode | OTRUNC),
+        },
         Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
-        Err(err) => err,
+        Err(missing) => place_to_create(ns, path, missing)?,
     };
+    dev::create(&dir, name, mode, perm).or_else(|err| {
+        if matches!(err, ERR_INTERRUPTED | ERR_NOMEM) {
+            return Err(err);
+        }
+        let kept = KeptError::new(err);
+        let made_since = lookup(ns, path, true)
+            .map_err(|err| if err == ERR_INTERRUPTED { err } else { kept.give() })?;
+        dev::open(made_since, mode | OTRUNC)
+    })
+}
+
+/// The directory in which a create of `path` makes a file, and its name there, or `missing` when the
+/// path is of a device's root.
+fn place_to_create<'a>(
+    ns: &Nspace,
+    path: &'a [u8],
+    missing: &'static str,
+) -> crate::Result<(Arc<Chan>, &'a [u8])> {
     let slash = path.iter().rposition(|&b| b == b'/').ok_or(missing)?;
     let dir = lookup(ns, &path[..slash.max(1)], false)?;
     if !dir.qid().is_dir() {
@@ -538,15 +561,32 @@ pub fn create(ns: &Nspace, path: &[u8], mode: u64, perm: u32) -> crate::Result<A
         Some(member) => member.again(dir.name())?,
         None => dir,
     };
-    dev::create(&dir, &path[slash + 1..], mode, perm).or_else(|err| {
-        if err == ERR_INTERRUPTED {
-            return Err(err);
-        }
-        let kept = KeptError::new(err);
-        let made_since = lookup(ns, path, true)
-            .map_err(|err| if err == ERR_INTERRUPTED { err } else { kept.give() })?;
-        dev::open(made_since, mode | OTRUNC)
-    })
+    Ok((dir, &path[slash + 1..]))
+}
+
+/// Where a create of `path` makes a file in the place of `chan`, which it names, if the device is to do
+/// that.  It isn't when the new file would be in another directory of a union, so that the old one
+/// would still have the name, nor when something is mounted on the name, which could not be
+/// unmounted any more.  When its owner has removed `chan` meanwhile, the place is free.
+fn place_to_replace<'a>(
+    ns: &Nspace,
+    path: &'a [u8],
+    chan: &Chan,
+) -> crate::Result<Option<(Arc<Chan>, &'a [u8])>> {
+    if !dev::is_for_device(chan) {
+        return Ok(None);
+    }
+    let place = match place_to_create(ns, path, ERR_NOENT) {
+        Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
+        Err(_) => return Ok(None),
+        Ok(place) => place,
+    };
+    let is_mounted_on = match lookup(ns, path, false) {
+        Err(err @ (ERR_NOMEM | ERR_INTERRUPTED)) => return Err(err),
+        Err(err) => err != ERR_NOENT,
+        Ok(file) => ns.union_on(&file).is_some(),
+    };
+    Ok((place.0.dev() == chan.dev() && !is_mounted_on).then_some(place))
 }
 
 /// Remove the file `path` names in the name space `ns`, looked up as

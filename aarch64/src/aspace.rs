@@ -59,6 +59,7 @@ use crate::{
 use port::{
     arch::{
         AddrSpace, Forked, Owned, aspace_fork_pages, aspace_free, aspace_make, aspace_map, cpu_id,
+        user_copy_in, user_copy_out,
     },
     lock::IrqLock,
     mach::MAX_CPUS,
@@ -394,8 +395,8 @@ pub unsafe extern "Rust" fn arch_page_free(page: u64) {
 }
 
 /// Write `len` bytes from the kernel's `src` at `offset` in the page at `page` through a temporary
-/// mapping.  No space maps the page, or its process is stopped, or the page is shared memory, which
-/// other programs may write at the same time, as they may each other's.
+/// mapping.  No space maps the page, or it is text that one space has for itself, no process of
+/// which has a CPU.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_page_write(page: u64, offset: usize, src: *const u8, len: usize) {
     vm::with_tmp_page(PhysAddr::new(page), |page| {
@@ -578,9 +579,10 @@ pub unsafe extern "Rust" fn arch_aspace_copy_in(
 }
 
 /// Copy `len` bytes at the user address `addr` of the space to `dst`, or give `false` when the
-/// range is not mapped there.  They are read through the user mapping, so the space is loaded for
-/// that, and then what was loaded before is again.  Interrupts are masked for as long as it takes,
-/// and the caller sees to it that nobody writes that memory meanwhile.
+/// range is not mapped there or is a device's.  They are read through the user mapping, so the
+/// space is loaded for that, and then what was loaded before is again.  Interrupts are masked for
+/// as long as it takes, and the bytes are what the program itself could read, one after another: a
+/// neighbour may write them meanwhile.
 #[unsafe(no_mangle)]
 pub unsafe extern "Rust" fn arch_aspace_copy_out(
     aspace: usize,
@@ -598,21 +600,24 @@ pub unsafe extern "Rust" fn arch_aspace_copy_out(
 
     with_entries_aside(root_pa, || {
         let mut offset = 0;
-        while offset < len && user_leaf_entry(addr + offset).is_some() {
+        while offset < len && user_leaf_entry(addr + offset).is_some_and(is_cached) {
             let from = addr + offset;
             let chunk = (PAGE_SIZE_4K - from % PAGE_SIZE_4K).min(len - offset);
-            // SAFETY: the leaf found above maps the page of `from` in the loaded space, and every
-            // user page is readable.  Interrupts are masked and nobody changes the entries, so it
-            // stays mapped, and the caller's `dst` has room for `len` bytes.
-            unsafe { core::ptr::copy_nonoverlapping(from as *const u8, dst.add(offset), chunk) };
-            offset += chunk;
+            // SAFETY: the caller's `dst` has room for `len` bytes.
+            let to = unsafe { core::slice::from_raw_parts_mut(dst.add(offset), chunk) };
+            let copied = user_copy_in(from, to);
+            offset += copied.done;
+            if copied.done < chunk {
+                break;
+            }
         }
         offset >= len
     })
 }
 
 /// Write `len` bytes from the kernel's `src` at the user address `addr` of the space, all in one
-/// page, which becomes the space's own first, text too, but for shared memory.  What was loaded
+/// page, which becomes the space's own first, text too, but for shared memory.  A device's is
+/// refused.  What was loaded
 /// before is again at the end, and interrupts are masked for as long as it takes.  Text is made
 /// ready to execute again.
 #[unsafe(no_mangle)]
@@ -637,14 +642,16 @@ pub unsafe extern "Rust" fn arch_aspace_write(
             // SAFETY: the caller's `src` has `len` bytes, which fit in the page.
             return unsafe { write_text(va, offset, src, len) };
         }
-        let owned = own_page(va);
-        if let (Owned::Yes, Some(leaf)) = (owned, user_leaf_entry(va)) {
-            // SAFETY: the page is the space's own, whose process is stopped, or shared memory, to
-            // which the kernel has no reference, and the caller's `src` has `len` bytes, which fit
-            // in it.
-            unsafe { arch_page_write(leaf.phys_addr().addr(), offset, src, len) };
+        if !user_leaf_entry(va).is_some_and(is_cached) {
+            return Owned::NotWritable;
         }
-        owned
+        let owned = own_page(va);
+        if owned != Owned::Yes {
+            return owned;
+        }
+        // SAFETY: the caller's `src` has `len` bytes.
+        let copied = user_copy_out(addr, unsafe { core::slice::from_raw_parts(src, len) });
+        if copied.done == len { Owned::Yes } else { Owned::NotWritable }
     })
 }
 
@@ -865,7 +872,7 @@ fn selftest_unmap(space: AddrSpace, va: usize) {
 /// or the kernel's, ends a copy where it starts, whichever access of a step comes to it first.  The pages are as they were after it, but the second
 /// is a new one.
 fn selftest_user_copy(space: AddrSpace, va: usize) {
-    use port::arch::{Copied, user_copy_in, user_copy_out};
+    use port::arch::Copied;
     const LEN: usize = 205;
     let next = va + PAGE_SIZE_4K;
     let status = port::arch::splhi();
@@ -949,7 +956,35 @@ fn selftest_copy_out(space: AddrSpace, va: usize) {
     let is_read = port::arch::aspace_copy_out(other, va, &mut bytes);
     assert!(!is_read, "fork: self-test failed: a page was read that is not there");
     port::arch::splx(status);
+    selftest_device(other, va);
     aspace_free(other);
+}
+
+/// Check that shared memory at `va` in `space`, which has nothing there, can be read and written
+/// from outside, and that the page after it can't, which is mapped as a device's memory is.
+fn selftest_device(space: AddrSpace, va: usize) {
+    use port::arch::{aspace_copy_out, aspace_share, aspace_unmap, aspace_write};
+    let next = va + PAGE_SIZE_4K;
+    let page = port::arch::page_alloc().expect("fork: self-test failed: no page");
+    let perms = port::segment::Perms::of(port::segment::Kind::Data);
+    let is_mapped = aspace_share(space, va, &[page], perms, false)
+        && aspace_share(space, next, &[page], perms, true);
+    assert!(is_mapped, "fork: self-test failed: cannot map shared memory");
+
+    let mut bytes = [0; 2];
+    let is_written = aspace_write(space, next - 2, &[5, 6]) == Owned::Yes;
+    let is_read = aspace_copy_out(space, next - 2, &mut bytes);
+    assert!(is_written && is_read && bytes == [5, 6], "fork: self-test failed: {bytes:?} shared");
+    for at in [next - 1, next] {
+        let is_read = aspace_copy_out(space, at, &mut bytes);
+        assert!(!is_read, "fork: self-test failed: a device was read from {at:#x}");
+    }
+    let is_written = aspace_write(space, next, &[7]) == Owned::Yes;
+    assert!(!is_written, "fork: self-test failed: a device was written");
+
+    let is_unmapped = aspace_unmap(space, va, 2 * PAGE_SIZE_4K);
+    assert!(is_unmapped, "fork: self-test failed: cannot unmap shared memory");
+    port::arch::page_free(page);
 }
 
 /// The self-test of the pages that forks leave in several spaces.  Two forks fail part way:
@@ -957,8 +992,9 @@ fn selftest_copy_out(space: AddrSpace, va: usize) {
 /// child has mapped already.  Each time the parent then takes every page over, which it can
 /// only when the fork gave back all it counted.  After a fork that does not fail, the first
 /// to write a page gets a copy and the last takes the page over.  Then a page is
-/// [copied](selftest_user_copy) as the calls of a program do, [read](selftest_copy_out) from outside, and [replaced](selftest_unmap).  At the end all memory is back.  Then it prints
-/// `fork: self-test ok`.
+/// [copied](selftest_user_copy) as the calls of a program do, [read](selftest_copy_out) from
+/// outside, which a [device's](selftest_device) can't be, and [replaced](selftest_unmap).  At the
+/// end all memory is back.  Then it prints `fork: self-test ok`.
 ///
 /// A handful of pages is all it needs, whatever memory the machine has.
 pub fn selftest() {
@@ -1196,6 +1232,11 @@ fn copy_page(va: usize) -> Option<PhysAddr> {
         }
     });
     Some(pa)
+}
+
+/// Whether the page of `entry` is memory, and not that of a device, which a read might change.
+fn is_cached(entry: vm::Entry) -> bool {
+    matches!(entry.mair_index(), vm::Mair::Normal)
 }
 
 /// The level-3 entry for the user address `va` in the table loaded in TTBR0,

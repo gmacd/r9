@@ -30,7 +30,10 @@ pub(super) fn exits_reason(message: &[u8]) -> crate::proc::DeathReason {
 /// child cannot be made: on the second, everything made so far is freed.  Without
 /// [`RFPROC`] it makes no child, changes the process's own groups, as
 /// [`regroup`](crate::proc::regroup) says, and returns 0.
-pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
+///
+/// With [`RFMEM`] the child has the memory of the caller, and starts at `entry` with `arg`, on a new
+/// stack of `stack_len` bytes.  Without it those three mean nothing.
+pub(super) fn rfork(flags: u64, thread: Thread, frame: usize) -> u64 {
     if !rfork_flags_ok(flags) {
         return failed("bad flags");
     }
@@ -40,7 +43,12 @@ pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
             Err(err) => failed(err),
         };
     }
-    match crate::proc::rfork(flags, frame) {
+    let child = if flags & RFMEM != 0 {
+        crate::proc::rfork_thread(flags, thread)
+    } else {
+        crate::proc::rfork(flags, frame)
+    };
+    match child {
         Ok(pid) => pid as u64,
         Err(err) => failed(err),
     }
@@ -48,12 +56,12 @@ pub(super) fn rfork(flags: u64, frame: usize) -> u64 {
 
 /// Whether `flags` names the calls [`rfork`] makes: one or more of [`RFPROC`],
 /// [`RFNOTEG`], [`RFFDG`], [`RFCFDG`], [`RFNAMEG`], [`RFCNAMEG`], [`RFENVG`] and
-/// [`RFCENVG`], with [`RFNOWAIT`] only beside [`RFPROC`], and for no group both its
+/// [`RFCENVG`], with [`RFNOWAIT`] and [`RFMEM`] only beside [`RFPROC`], and for no group both its
 /// copy and its fresh start.
 pub(super) fn rfork_flags_ok(flags: u64) -> bool {
     const GROUPS: u64 = RFFDG | RFCFDG | RFNAMEG | RFCNAMEG | RFENVG | RFCENVG;
     let both = |copy, clean| flags & copy != 0 && flags & clean != 0;
-    let of_child = if flags & RFPROC != 0 { RFPROC | RFNOWAIT } else { 0 };
+    let of_child = if flags & RFPROC != 0 { RFPROC | RFNOWAIT | RFMEM } else { 0 };
     flags != 0
         && flags & !(of_child | RFNOTEG | GROUPS) == 0
         && !both(RFFDG, RFCFDG)

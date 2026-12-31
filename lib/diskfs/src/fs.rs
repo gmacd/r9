@@ -1,7 +1,9 @@
 //! The files and directories, each known by the path number of its qid.
 
-use fileserver::{Attributes, By, Id, Name};
-use ninep::{DMAPPEND, DMDIR, Qid, Stat};
+use alloc::vec::Vec;
+
+use fileserver::{Attributes, By, ERR_NOMEM, Groups, Id, Name};
+use ninep::{DMAPPEND, DMDIR, DMTMP, Qid, Stat};
 
 use crate::file::Bitmap;
 use crate::layout::*;
@@ -12,6 +14,55 @@ pub const ROOT: Id = ROOT_INO as Id;
 
 /// The most files open at once.
 pub const NOPEN: usize = 256;
+
+/// The seconds after which the time of the last access is written anew though nothing has changed.
+const DAY: u32 = 24 * 60 * 60;
+
+/// What [`Fs::settle`] has done, with the name of the file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Settled<'a> {
+    /// The old file has its name again.
+    Back(&'a str),
+    /// A new file that was not in its place is gone.
+    Removed(&'a str),
+    /// The new file of this name, which may be the only copy, was kept.
+    Kept(&'a str),
+}
+
+/// The file that lists the users and groups, by the names on the way to it.
+const GROUPS: [&str; 2] = ["adm", "users"];
+
+/// The most bytes that it may have.
+pub const GROUPS_MAX: usize = 64 * 1024;
+
+/// What is said of a list of users and groups that is no text, or too long.
+pub const ERR_GROUPS: &str = "/adm/users: not used, as it is no text of up to 64 kilobytes";
+
+/// What is said when others could have changed the list, or removed it.
+pub const ERR_OPEN_GROUPS: &str = "/adm/users: nobody leads a group, as others could have \
+    changed the list: the root, /adm and the list must not be writable by group or others, \
+    and must be adm's or the root's owner's, as must the last change of the list. \
+    Read the list before you mend that: a touch or an edit accepts what is in it";
+
+/// What is said when there is no list, and others could have removed it.
+pub const ERR_NO_GROUPS: &str = "/adm/users: nobody leads a group, as there is no list and others \
+    could have removed it: the root, and /adm if it is there, must not be writable by group or \
+    others, and must be adm's or the root's owner's";
+
+/// What is said of a list on a disk that is damaged there.
+pub const ERR_LOST_GROUPS: &str = "/adm/users: not used, as the disk is damaged there";
+
+/// What is said when the list can't be read now.
+pub const ERR_OLD_GROUPS: &str = "/adm/users: can't be read now, so no change of it counts";
+
+/// The bits of a mode that let others than the owner write a file.
+const OTHERS_WRITE: u32 = 0o022;
+
+/// Who changed a file last while two have a part in its text.
+const NOBODY: &str = "none";
+
+/// Whose the list of users may be besides the root's owner.
+const KEEPER: &str = "adm";
 
 /// A file that `count` fids have open, and whether it has been removed since.
 #[derive(Clone, Copy)]
@@ -55,6 +106,12 @@ pub struct Fs<D> {
     /// Whether the write that goes on has changed what the file had before: its bytes, or a block
     /// of its pointers.
     pub(crate) must_undo: bool,
+    /// The list of groups that [`new_groups`](Fs::new_groups) gave last, if there was one, and
+    /// whether it was trusted.
+    pub(crate) known_groups: Option<(Option<Qid>, bool)>,
+    /// What was wrong with it at the last look.
+    wrong_groups: Option<&'static str>,
+    report: fn(&str),
 }
 
 /// Make an empty file system that takes all of `dev`, in place of what is there.  The
@@ -77,7 +134,7 @@ pub fn format<D: Device>(dev: &mut D, by: By<'_>) -> Result<Layout, &'static str
     }
     block.fill(0);
     let root = Inode {
-        mode: DMDIR | PERMS,
+        mode: DMDIR | 0o755,
         is_used: true,
         atime: by.time,
         mtime: by.time,
@@ -142,6 +199,9 @@ impl<D: Device> Fs<D> {
             is_stopped: false,
             is_read_only: false,
             must_undo: false,
+            known_groups: None,
+            wrong_groups: None,
+            report: |_| (),
         };
         fs.free = fs.count_free()?;
         Ok(fs)
@@ -186,8 +246,12 @@ impl<D: Device> Fs<D> {
         self.dev.write(at, data).inspect_err(|_| self.is_stopped = true)
     }
 
-    /// Wait until all that was written is safe.
+    /// Wait until all that was written is safe.  Once that failed it always does, as a disk may say
+    /// only once that it lost a write.
     fn flush(&mut self) -> Result<(), &'static str> {
+        if self.is_stopped {
+            return Err(ERR_STOPPED);
+        }
         self.dev.flush().inspect_err(|_| self.is_stopped = true)
     }
 
@@ -233,6 +297,131 @@ impl<D: Device> Fs<D> {
             }
         }
         Err(ERR_FULL)
+    }
+
+    /// Have `report` told what is wrong with the list of groups, once until that is another thing or
+    /// nothing.
+    pub fn set_report(&mut self, report: fn(&str)) {
+        self.report = report;
+    }
+
+    /// The groups of `/adm/users`, or `None` when it hasn't changed since this gave them last, and the
+    /// default without that file.  They are [unknown](Groups::unknown) when the list can't be used,
+    /// or when somebody could have changed or removed it who is neither `adm` nor the owner of the
+    /// root.  That goes by owners and modes, so it says nothing of what was done to the disk while
+    /// it was served without checks.
+    pub fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
+        let (found, groups) = match self.find_groups() {
+            Ok(found)
+                if self.known_groups == Some(found)
+                    && self.wrong_groups != Some(ERR_OLD_GROUPS) =>
+            {
+                return Ok(None);
+            }
+            Ok(found @ (None, false)) => (Some(found), Err(ERR_NO_GROUPS)),
+            Ok(found @ (_, false)) => (Some(found), Err(ERR_OPEN_GROUPS)),
+            Ok(found @ (None, true)) => (Some(found), Ok(Groups::default())),
+            Ok(found @ (Some(qid), true)) => (Some(found), self.read_groups(qid.path)),
+            Err(err) => (None, Err(err)),
+        };
+        let (wrong, groups) = match groups {
+            Ok(groups) => (None, Ok(groups)),
+            Err(ERR_GROUPS | ERR_ISDIR) => (Some(ERR_GROUPS), Ok(Groups::unknown())),
+            Err(err @ (ERR_OPEN_GROUPS | ERR_NO_GROUPS)) => (Some(err), Ok(Groups::unknown())),
+            Err(ERR_DAMAGED) => (Some(ERR_LOST_GROUPS), Ok(Groups::unknown())),
+            Err(err) => (Some(ERR_OLD_GROUPS), Err(err)),
+        };
+        if let Some(wrong) = wrong.filter(|_| self.wrong_groups != wrong) {
+            (self.report)(wrong);
+        }
+        self.wrong_groups = wrong;
+        let groups = groups?;
+        self.known_groups = found;
+        Ok(Some(groups))
+    }
+
+    /// The qid of the list of groups, if there is one, and whether only `adm` and the owner of the root
+    /// can have changed or removed it, by the owners and modes that are there now.
+    fn find_groups(&mut self) -> Result<(Option<Qid>, bool), &'static str> {
+        let root = self.attributes(ROOT)?;
+        let is_closed = |file: &Attributes| file.mode & OTHERS_WRITE == 0;
+        let is_keeper = |name: &Name| {
+            fileserver::is_user(name.as_str())
+                && [KEEPER, root.uid.as_str()].contains(&name.as_str())
+        };
+        let mut is_trusted = is_closed(&root) && is_keeper(&root.uid);
+        let mut last = root;
+        for name in GROUPS {
+            let id = match self.walk(last.qid.path, name) {
+                Err(ERR_NOENT | ERR_NOTDIR) => return Ok((None, is_trusted)),
+                id => id?,
+            };
+            last = self.attributes(id)?;
+            is_trusted &= is_closed(&last) && is_keeper(&last.uid);
+        }
+        Ok((Some(last.qid), is_trusted && is_keeper(&last.muid)))
+    }
+
+    /// The groups that the file `id` lists.
+    fn read_groups(&mut self, id: Id) -> Result<Groups, &'static str> {
+        let len = self.file(id)?.1.length;
+        let len = usize::try_from(len).ok().filter(|&len| len <= GROUPS_MAX).ok_or(ERR_GROUPS)?;
+        let mut text = Vec::new();
+        text.try_reserve_exact(len).map_err(|_| ERR_NOMEM)?;
+        text.resize(len, 0);
+        let mut at = 0;
+        while at < len {
+            match self.read(id, at as u64, &mut text[at..])? {
+                0 => return Err(ERR_DAMAGED),
+                count => at += count,
+            }
+        }
+        Groups::new(core::str::from_utf8(&text).map_err(|_| ERR_GROUPS)?)
+    }
+
+    /// Have all files that belong to a user or group of `from` belong to `to`, which must be a name
+    /// that somebody can have, and return how many those were.  Who changed a file last stays.  When this is cut short some have been given,
+    /// and it can be done again.
+    pub fn give(&mut self, from: &[&str], to: &str) -> Result<usize, &'static str> {
+        self.check_writable()?;
+        let to = Some(to).filter(|to| fileserver::is_user(to)).ok_or(ERR_BADOWNER)?;
+        let to = owner(to)?;
+        let mut given = 0;
+        for first in (0..self.layout.inodes).step_by(BLOCK / INODE_LEN) {
+            given += self.give_among(first, from, to)?;
+        }
+        self.flush()?;
+        Ok(given)
+    }
+
+    /// Do [`give`](Fs::give) for the inodes of the block that starts with the inode `first`.
+    #[inline(never)]
+    fn give_among(&mut self, first: u32, from: &[&str], to: Owner) -> Result<usize, &'static str> {
+        let at = self.layout.inode_place(first).0;
+        let mut block = [0; BLOCK];
+        self.dev.read(at, &mut block)?;
+        let mut given = 0;
+        for (ino, bytes) in (first..).zip(block.as_chunks_mut::<INODE_LEN>().0) {
+            if !(ROOT_INO..self.layout.inodes).contains(&ino) {
+                continue;
+            }
+            let mut inode = Inode::decode(bytes, &self.layout)?;
+            let mut is_given = false;
+            for owner in [&mut inode.uid, &mut inode.gid] {
+                if inode.is_used && from.contains(&owner.as_str()) && owner.as_str() != to.as_str()
+                {
+                    (*owner, is_given) = (to, true);
+                }
+            }
+            if is_given {
+                inode.encode(bytes);
+                given += 1;
+            }
+        }
+        if given > 0 {
+            self.write_block(at, &block)?;
+        }
+        Ok(given)
     }
 
     /// The inode of the file `id`, and its number.
@@ -502,6 +691,9 @@ impl<D: Device> Fs<D> {
     /// nothing changes nothing.  After an error some of what the file had may be written
     /// over, for which its version is raised.  What was written after its end is taken out again,
     /// and when that fails too, all changes end.
+    ///
+    /// A text of somebody else's is nobody's before it is written over, and the writer's once that is
+    /// done.  So a power cut or an error never leaves the text of one in the name of the other.
     pub fn write(
         &mut self,
         id: Id,
@@ -522,6 +714,11 @@ impl<D: Device> Fs<D> {
         }
         let user = owner(by.uid)?;
         self.make_room(&inode, offset, data.len())?;
+        if user != inode.muid && offset < inode.length {
+            inode.muid = owner(NOBODY)?;
+            self.write_inode(ino, &inode)?;
+            self.flush()?;
+        }
         let mut old = inode;
         self.must_undo = false;
         let stored = self.store(&mut inode, offset, data).and_then(|()| {
@@ -529,7 +726,8 @@ impl<D: Device> Fs<D> {
             self.write_inode(ino, &inode)
         });
         if stored.is_err() {
-            touch(&mut old, user, by.time);
+            let is_same = user == old.muid;
+            touch(&mut old, if is_same { user } else { owner(NOBODY)? }, by.time);
             let is_undone = self.end_at_length(ino, &mut old).is_ok();
             self.is_stopped |= self.must_undo && !is_undone;
             let _ = self.flush();
@@ -551,12 +749,19 @@ impl<D: Device> Fs<D> {
         self.flush()
     }
 
-    /// Set the time the file `id` was last read, which [`read`](Fs::read) does not.
+    /// Set the time the file `id` was last read, which [`read`](Fs::read) does not.  It is written
+    /// only if the one that is there is older than the last change of the file, or not within a day
+    /// of `time`, so that reading costs few writes.  A change that is later than `time` doesn't
+    /// count: on a machine without a clock that is each file it was given.
     pub fn set_atime(&mut self, id: Id, time: u32) -> Result<(), &'static str> {
         if self.is_read_only {
             return Ok(());
         }
         let (ino, mut inode) = self.inode(id)?;
+        let is_changed = inode.atime < inode.mtime && inode.mtime <= time;
+        if !is_changed && inode.atime.abs_diff(time) < DAY {
+            return Ok(());
+        }
         inode.atime = time;
         self.write_inode(ino, &inode)?;
         self.flush()
@@ -619,6 +824,11 @@ impl<D: Device> Fs<D> {
     /// [`DMDIR`], the mtime, the length of a file, and the uid, gid and muid.  Any
     /// other is refused, and then nothing changes.  A file that has been removed has no
     /// name to change.  A new length or mtime makes the user of `by` the muid, unless `wanted` has one.
+    ///
+    /// The name and the mode are in two blocks.  When [`DMTMP`] changes with the name, the name is
+    /// written first, unless it is one that [`unfinished`] knows: so a file that was only half
+    /// renamed is never one that [`settle`](Fs::settle) removes.  When the second write fails, this
+    /// is an error although the file has the new name.
     pub fn wstat(&mut self, id: Id, wanted: &Stat<'_>, by: By<'_>) -> Result<(), &'static str> {
         self.check_writable()?;
         const KEEP: Stat<'static> = Stat::unchanged();
@@ -630,6 +840,7 @@ impl<D: Device> Fs<D> {
         if *wanted == KEEP {
             return self.flush();
         }
+        let is_marked = inode.mode & DMTMP != 0;
         if wanted.mode != KEEP.mode {
             if (wanted.mode ^ inode.mode) & !MODES != 0 {
                 return Err(ERR_BADMODE);
@@ -637,7 +848,7 @@ impl<D: Device> Fs<D> {
             inode.mode = wanted.mode;
         }
         let user = owner(by.uid)?;
-        let renamed = match self.check_rename(id, ino, &inode, wanted.name)? {
+        let mut renamed = match self.check_rename(id, ino, &inode, wanted.name)? {
             Some(slot) => Some((slot, self.read_used(inode.parent)?)),
             None => None,
         };
@@ -667,19 +878,29 @@ impl<D: Device> Fs<D> {
         }
         inode.version = inode.version.wrapping_add(1);
         let len = if wanted.length == KEEP.length { inode.length } else { wanted.length };
+        let is_mark_changed = is_marked != (inode.mode & DMTMP != 0);
+        let is_name_first = is_mark_changed && unfinished(wanted.name).is_none();
+        if is_name_first && let Some((slot, above)) = &mut renamed {
+            self.store_slot(above, *slot, &Entry::new(ino, wanted.name)?.encode())?;
+        }
         self.resize(ino, &mut inode, len)?;
         if let Some((slot, mut above)) = renamed {
-            self.store_slot(&mut above, slot, &Entry::new(ino, wanted.name)?.encode())?;
+            if !is_name_first {
+                self.store_slot(&mut above, slot, &Entry::new(ino, wanted.name)?.encode())?;
+            }
             touch(&mut above, user, by.time);
             self.write_inode(inode.parent, &above)?;
         }
         self.flush()
     }
 
-    /// Give each file that is called something with [`ASIDE`] at the end its name back, if nothing
-    /// else has that, and tell `report` the name.  The power went then after the old file had been
-    /// put aside and before the new one was in its place.  Nothing is removed: where there is a
-    /// file of the name, the one put aside stays.
+    /// End the replacements of files that a loss of power cut short, and tell `report` what was
+    /// done.  Each file that is called something with [`ASIDE`] at the end gets its name back, if
+    /// nothing else has that: the old one had been put aside, and the new one was not in its place.
+    /// Where there is a file of the name, the one put aside stays.  A new file that did not get its
+    /// name is removed after that: one with [`DMTMP`] and a name as [`unfinished`] says, if there
+    /// is a file of the name that it was to get.  Else it may be the only whole copy, and
+    /// stays, without the mark, so that it isn't removed later when there is such a file.
     ///
     /// `aside` is what [`check`] or [`repair`] found.  Only those directories are read, or, when
     /// they are too many, all inodes.
@@ -687,7 +908,7 @@ impl<D: Device> Fs<D> {
         &mut self,
         aside: &Aside,
         by: By<'_>,
-        mut report: impl FnMut(&str),
+        mut report: impl FnMut(Settled),
     ) -> Result<(), &'static str> {
         if let Some(dirs) = aside.dirs() {
             return dirs.iter().try_for_each(|&dir| self.settle_dir(dir, by, &mut report));
@@ -719,7 +940,7 @@ impl<D: Device> Fs<D> {
         &mut self,
         ino: u32,
         by: By<'_>,
-        report: &mut impl FnMut(&str),
+        report: &mut impl FnMut(Settled),
     ) -> Result<(), &'static str> {
         let dir = self.read_used(ino)?;
         for at in 0..blocks_in(dir.length) * SLOTS {
@@ -732,7 +953,23 @@ impl<D: Device> Fs<D> {
             }
             let wanted = Stat { name, muid: file.muid.as_str(), ..Stat::unchanged() };
             self.wstat(file.id(entry.ino), &wanted, by)?;
-            report(name);
+            report(Settled::Back(name));
+        }
+        for at in 0..blocks_in(dir.length) * SLOTS {
+            let Some(entry) = self.read_entry(&dir, at)? else { continue };
+            let Some(whose) = unfinished(entry.name()) else { continue };
+            let file = self.read_used(entry.ino)?;
+            if file.is_dir() || file.mode & DMTMP == 0 {
+                continue;
+            }
+            if self.find(&dir, Want::Name(whose))?.entry.is_some() {
+                self.remove(file.id(entry.ino), by)?;
+                report(Settled::Removed(entry.name()));
+            } else {
+                let wanted = Stat { mode: file.mode & !DMTMP, ..Stat::unchanged() };
+                self.wstat(file.id(entry.ino), &wanted, by)?;
+                report(Settled::Kept(entry.name()));
+            }
         }
         Ok(())
     }

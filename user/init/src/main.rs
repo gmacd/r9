@@ -290,7 +290,7 @@ fn mount_disk() -> Result<Option<bool>, Error> {
         libr9::path_mount(&server?, DISK, libr9::MREPL | libr9::MCREATE, None)
     };
     for data in partitions()? {
-        let status = run(&format!("/bin/{DISKFS}"), &["-r", "-s", POST, &data], 0)?;
+        let status = run(&format!("/bin/{DISKFS}"), &["-a", "-r", "-s", POST, &data], 0)?;
         if !status.is_empty() {
             continue;
         }

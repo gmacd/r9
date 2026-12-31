@@ -1,8 +1,11 @@
 //! Each operation and each limit.
 
 use super::*;
+use crate::fs::{ERR_NO_GROUPS, ERR_OLD_GROUPS, ERR_OPEN_GROUPS, GROUPS_MAX};
 use crate::layout::{BITS, DIRECT, FANOUT, FILE_BLOCKS, Inode, SLOTS, SUPER};
-use ninep::{DMAPPEND, DMAUTH, DMEXCL, DMTMP, QTAPPEND, QTDIR};
+use crate::tests::disk::ERR_DISK;
+use fileserver::Groups;
+use ninep::{DMAPPEND, DMAUTH, DMDIR, DMEXCL, DMTMP, QTAPPEND, QTDIR};
 
 const LATER: By<'static> = By { uid: "bootes", time: 200 };
 
@@ -402,8 +405,28 @@ fn a_change_makes_a_new_version_and_sets_the_times() {
     fs.set_atime(id, 300).unwrap();
     changed(&mut fs, false);
     with_stat(&mut fs, id, |stat| assert_eq!((stat.atime, stat.mtime), (300, 200)));
+    let day = 24 * 60 * 60;
+    let steps = [
+        (301, 300),
+        (299 + day, 300),
+        (300 + day, 300 + day),
+        (301, 300 + day),
+        (300, 300),
+        (10, 300),
+    ];
+    for (time, expected) in steps {
+        fs.dev.log = Some(Vec::new());
+        fs.set_atime(id, time).unwrap();
+        let is_written = !fs.dev.log.take().unwrap().is_empty();
+        assert_eq!(is_written, time == expected, "{time}");
+        with_stat(&mut fs, id, |stat| assert_eq!(stat.atime, expected));
+    }
     fs.set_len(id, 0, By { time: 400, ..BY }).unwrap();
     changed(&mut fs, true);
+    for (time, expected) in [(399, 300), (400, 400), (401, 400)] {
+        fs.set_atime(id, time).unwrap();
+        with_stat(&mut fs, id, |stat| assert_eq!(stat.atime, expected, "{time}"));
+    }
     with_stat(&mut fs, id, |stat| assert_eq!((stat.mtime, stat.muid), (400, "glenda")));
     fs.wstat(id, &Stat { mode: 0o600, ..wanted() }, BY).unwrap();
     changed(&mut fs, true);
@@ -734,4 +757,242 @@ fn a_check_needs_its_memory() {
 #[test]
 fn the_longest_files_are_no_longer_than_their_pointers() {
     assert_eq!(FILE_BLOCKS, 12 + 1024 + 1024 * 1024);
+}
+
+/// The groups are read when their file is new or has changed.  One that can't be used gives none, and
+/// that is said once.
+#[test]
+fn the_groups_are_those_of_adm_users() {
+    let mut fs = new_fs(400);
+    let has = |groups: Option<Groups>| groups.map(|groups| groups.has_member("dev", "ann"));
+    assert_eq!(fs.new_groups().map(has), Ok(Some(false)));
+    assert_eq!(fs.new_groups().map(has), Ok(None));
+    let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(None));
+    let users = list_ann(&mut fs, adm, "users");
+    assert_eq!(fs.new_groups().map(has), Ok(Some(true)));
+    assert_eq!(fs.new_groups().map(has), Ok(None));
+    fs.write(users, 1, b"\xff", BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(Some(false)));
+    assert_eq!(fs.new_groups().map(has), Ok(None));
+    fs.set_len(users, GROUPS_MAX as u64 + 1, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(Some(false)));
+    fs.remove(users, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(Some(false)));
+    let dir = fs.create(adm, "users", DMDIR | 0o755, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(Some(false)));
+    fs.remove(dir, BY).unwrap();
+
+    let new = list_ann(&mut fs, adm, "new");
+    fs.wstat(new, &Stat { name: "users", ..wanted() }, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(Some(true)), "another file has the name");
+    fs.wstat(adm, &Stat { name: "old", ..wanted() }, BY).unwrap();
+    assert_eq!(fs.new_groups().map(has), Ok(Some(false)), "the directory has another name");
+}
+
+/// A file `name` in `dir` that says in its second block that `ann` is in `dev`.
+fn list_ann(fs: &mut Fs<Disk>, dir: Id, name: &str) -> Id {
+    let id = fs.create(dir, name, 0o644, BY).unwrap();
+    let text = format!("#{}\n1:dev::ann\n", "x".repeat(BLOCK));
+    for (at, part) in (0..).step_by(BLOCK).zip(text.as_bytes().chunks(BLOCK)) {
+        fs.write(id, at, part, BY).unwrap();
+    }
+    id
+}
+
+std::thread_local! {
+    /// What was said of the list of groups.
+    static SAID: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A list that somebody else than `adm` and the root's owner could have written, or put there, gives
+/// no groups and no leaders until that is mended, and is said once.
+#[test]
+fn groups_that_others_can_change_do_not_count() {
+    let mut fs = new_fs(400);
+    fs.set_report(|text| SAID.with_borrow_mut(|said| said.push(text.to_string())));
+    let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
+    let users = list_ann(&mut fs, adm, "users");
+    let mode = |mode| Stat { mode, ..wanted() };
+    let uid = |uid| Stat { uid, ..wanted() };
+    let muid = |muid| Stat { muid, ..wanted() };
+    let all = |uid| Stat { uid, muid: uid, ..wanted() };
+    let good = [(ROOT, all("glenda")), (adm, all("adm")), (users, all("adm"))];
+    for (id, stat) in good {
+        fs.wstat(id, &stat, BY).unwrap();
+    }
+    let has = |groups: Option<Groups>| {
+        groups.map(|groups| (groups.has_member("dev", "ann"), groups.has_leader("eve", "eve")))
+    };
+    assert_eq!(fs.new_groups().map(has), Ok(Some((true, true))));
+    for (id, bad, back) in [
+        (ROOT, mode(DMDIR | 0o757), mode(DMDIR | 0o755)),
+        (ROOT, mode(DMDIR | 0o775), mode(DMDIR | 0o755)),
+        (adm, mode(DMDIR | 0o757), mode(DMDIR | 0o755)),
+        (adm, mode(DMDIR | 0o775), mode(DMDIR | 0o755)),
+        (users, mode(0o646), mode(0o644)),
+        (users, mode(0o664), mode(0o644)),
+        (ROOT, uid("none"), uid("glenda")),
+        (adm, uid("eve"), uid("glenda")),
+        (adm, uid("none"), uid("adm")),
+        (users, uid("eve"), uid("glenda")),
+        (users, uid("none"), uid("adm")),
+        (users, muid("eve"), muid("glenda")),
+        (users, muid("none"), muid("adm")),
+    ] {
+        fs.wstat(id, &bad, BY).unwrap();
+        assert_eq!(fs.new_groups().map(has), Ok(Some((false, false))), "{bad:?}");
+        assert_eq!(fs.new_groups().map(has), Ok(None));
+        assert_eq!(SAID.take(), [ERR_OPEN_GROUPS]);
+        fs.wstat(id, &back, BY).unwrap();
+        assert_eq!(fs.new_groups().map(has), Ok(Some((true, true))), "{back:?}");
+    }
+}
+
+/// Without a list the groups are the default, but only where nobody else could have removed it.
+#[test]
+fn a_list_that_others_can_remove_is_not_missed() {
+    let mut fs = new_fs(400);
+    fs.set_report(|text| SAID.with_borrow_mut(|said| said.push(text.to_string())));
+    let leads = |groups: Option<Groups>| groups.map(|groups| groups.has_leader("dev", "dev"));
+    assert_eq!(fs.new_groups().map(leads), Ok(Some(true)));
+    let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
+    for id in [ROOT, adm] {
+        fs.wstat(id, &Stat { mode: DMDIR | 0o777, ..wanted() }, BY).unwrap();
+        assert_eq!(fs.new_groups().map(leads), Ok(Some(false)));
+        fs.wstat(id, &Stat { mode: DMDIR | 0o755, ..wanted() }, BY).unwrap();
+        assert_eq!(fs.new_groups().map(leads), Ok(Some(true)));
+    }
+    assert_eq!(SAID.take(), [ERR_NO_GROUPS; 2]);
+}
+
+/// Wherever the power goes, or the disk fails, while somebody writes over a file of another's, neither
+/// text has the name of the other.
+#[test]
+fn a_text_never_has_the_name_of_another_writer() {
+    for (first, second) in [("adm", "eve"), ("eve", "adm")] {
+        let mut fs = new_fs(400);
+        let id = fs.create(ROOT, "list", 0o666, BY).unwrap();
+        fs.write(id, 0, b"old", By { uid: first, time: 100 }).unwrap();
+        let check = |fs: &mut Fs<Disk>| {
+            let mut text = [0; 3];
+            fs.read(id, 0, &mut text).unwrap();
+            let muid = fs.attributes(id).unwrap().muid;
+            let writer = if &text == b"old" { first } else { second };
+            assert!([writer, "none"].contains(&muid.as_str()), "{text:?} of {muid:?}");
+        };
+        let before = fs.dev.clone();
+        let mut disk = before.clone();
+        fs.dev.log = Some(Vec::new());
+        let by = By { uid: second, time: 200 };
+        fs.write(id, 0, b"new", by).unwrap();
+        assert_eq!(fs.attributes(id).unwrap().muid.as_str(), second);
+        let log = fs.dev.log.take().unwrap();
+        assert_eq!(log.len(), 3, "nobody's name, a text and a name");
+        for write in &log {
+            disk.set(write);
+            check(&mut Fs::mount(disk.clone()).unwrap());
+        }
+        for block in (0..before.count).filter(|&at| before.block(at) != [0; BLOCK]) {
+            let mut fs = Fs::mount(before.clone()).unwrap();
+            fs.dev.failing.insert(block);
+            let _ = fs.write(id, 0, b"new", by);
+            fs.dev.failing.clear();
+            check(&mut fs);
+        }
+        for writes in 0..3 {
+            let mut fs = Fs::mount(before.clone()).unwrap();
+            fs.dev.writes_left = writes;
+            assert!(fs.write(id, 0, b"new", by).is_err());
+            fs.dev.writes_left = usize::MAX;
+            check(&mut fs);
+        }
+    }
+}
+
+/// When the disk fails to read, the groups stay as they were, which is said once, and the next look
+/// that can reads them.
+#[test]
+fn groups_that_cannot_be_read_stay() {
+    let mut fs = new_fs(400);
+    fs.set_report(|text| SAID.with_borrow_mut(|said| said.push(text.to_string())));
+    let adm = fs.create(ROOT, "adm", DMDIR | 0o755, BY).unwrap();
+    list_ann(&mut fs, adm, "users");
+    let table = fs.layout().table;
+    let used: Vec<u32> =
+        (table..fs.dev.count).filter(|&at| fs.dev.block(at) != [0; BLOCK]).collect();
+    let failed = used.iter().filter(|&&at| {
+        fs.dev.failing.insert(at);
+        fs.known_groups = None;
+        let groups = fs.new_groups();
+        fs.dev.failing.remove(&at);
+        groups.is_err_and(|err| err == ERR_DISK)
+    });
+    assert!(failed.count() >= 5, "the inodes, two directories and the list");
+    assert_eq!(SAID.take(), [ERR_OLD_GROUPS]);
+    let fails = |fs: &mut Fs<Disk>| {
+        fs.dev.failing.extend(&used);
+        assert!(fs.new_groups().is_err());
+        fs.dev.failing.clear();
+    };
+    fs.new_groups().unwrap();
+    fails(&mut fs);
+    assert_eq!(SAID.take(), [ERR_OLD_GROUPS], "it could be read in between");
+    fs.wstat(ROOT, &Stat { mode: DMDIR | 0o777, ..wanted() }, BY).unwrap();
+    assert!(fs.new_groups().unwrap().is_some());
+    fails(&mut fs);
+    assert!(fs.new_groups().unwrap().is_some());
+    assert_eq!(SAID.take(), [ERR_OPEN_GROUPS, ERR_OLD_GROUPS, ERR_OPEN_GROUPS]);
+    fs.wstat(ROOT, &Stat { mode: DMDIR | 0o755, ..wanted() }, BY).unwrap();
+    fs.known_groups = None;
+    let groups = fs.new_groups().unwrap().unwrap();
+    assert!(groups.has_member("dev", "ann"));
+}
+
+/// All files of some users and groups go to another, those of the others stay, and doing it again
+/// finds nothing.  The new owner must be somebody.
+#[test]
+fn files_are_given_to_another_user() {
+    let mut fs = new_fs(400);
+    let who = |uid| By { uid, time: 100 };
+    let files: Vec<Id> = (0..60)
+        .map(|n| {
+            let uid = ["none", "ann", "old"][n % 3];
+            fs.create(ROOT, &format!("f{n}"), 0o644, who(uid)).unwrap()
+        })
+        .collect();
+    fs.wstat(files[1], &Stat { gid: "none", ..wanted() }, who("ann")).unwrap();
+    let gone = fs.create(ROOT, "gone", 0o644, who("none")).unwrap();
+    fs.remove(gone, BY).unwrap();
+    for name in ["a\n", "", "none", "ann,bob", "a/b", "a:b", "a b", ".x", &"x".repeat(28)] {
+        assert_eq!(fs.give(&["none"], name), Err(ERR_BADOWNER), "{name}");
+    }
+    assert_eq!(fs.give(&["none", "old", "r9"], "r9"), Ok(41));
+    for (n, &id) in files.iter().enumerate() {
+        let file = fs.attributes(id).unwrap();
+        let is_anns = n % 3 == 1;
+        assert_eq!(file.uid.as_str(), if is_anns { "ann" } else { "r9" });
+        assert_eq!(file.gid.as_str(), if n == 1 { "r9" } else { "glenda" });
+        assert_eq!(file.muid.as_str(), ["none", "ann", "old"][n % 3]);
+    }
+    assert_eq!(fs.give(&["none", "old"], "r9"), Ok(0));
+    let mut fs = fs.read_only();
+    assert_eq!(fs.give(&["r9"], "ann"), Err(ERR_READONLY));
+}
+
+/// When the disk fails half way the rest can be given after the next mount.
+#[test]
+fn files_can_be_given_in_two_goes() {
+    let mut fs = new_fs(400);
+    let by = By { uid: "none", time: 100 };
+    for n in 0..60 {
+        fs.create(ROOT, &format!("f{n}"), 0o644, by).unwrap();
+    }
+    fs.dev.writes_left = 2;
+    assert_eq!(fs.give(&["none"], "r9"), Err(ERR_DISK));
+    assert_eq!(fs.give(&["none"], "r9"), Err(ERR_STOPPED));
+    fs.dev.writes_left = usize::MAX;
+    let mut fs = Fs::mount(fs.into_device()).unwrap();
+    assert!((1..60).contains(&fs.give(&["none"], "r9").unwrap()));
+    assert_eq!(fs.give(&["none"], "r9"), Ok(0));
 }

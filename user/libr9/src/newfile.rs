@@ -6,8 +6,8 @@ use core::{ptr, slice, str};
 
 use crate::file::{ASIDE, check_beside, check_place, split};
 use crate::{
-    ERR_BOUND, ERR_ELSEWHERE, Error, File, OREAD, OWRITE, OwnedStat, Stat, finish_replace, own_pid,
-    path_remove, path_replace, path_stat, path_wstat,
+    DMTMP, ERR_BOUND, ERR_ELSEWHERE, Error, File, OREAD, OWRITE, Stat, finish_replace, own_pid,
+    own_user, path_remove, path_replace_with, path_stat, path_wstat,
 };
 
 /// The error for a file that isn't a plain one of a mounted server.
@@ -38,10 +38,14 @@ static IS_RENAMING: AtomicBool = AtomicBool::new(false);
 /// A file that is being written in place of what its path has.
 ///
 /// A file that is there stays as it is until [`finish`](NewFile::finish).  What is written goes to
-/// one beside it, `path.~PID.N`, which then takes its place by [`path_replace`].  So a write that
-/// fails, or a loss of power, leaves the old one or the new one whole.  The new one has the old
-/// one's permissions, and is another file: a program that has the old one open goes on with that.
-/// There must be room for both.
+/// one beside it, `path.~PID.N`, which then takes its place as by
+/// [`path_replace`](crate::path_replace).  So a write that fails, or a loss of power, leaves the old
+/// one or the new one whole.  The new one has the old one's permissions, and is another file: a
+/// program that has the old one open goes on with that.  There must be room for both.
+///
+/// The new one has the mark for temporary files, [`DMTMP`], until it has its name, if the server
+/// knows that: so `diskfs -r` can remove one that a loss of power left.  The old one's mark, if it
+/// has one, is not kept.
 ///
 /// Where there is no file yet, one is made and written under its name.  So is one written in place
 /// that can't be replaced, such as a device, a file that something is bound to, or one in a
@@ -56,6 +60,9 @@ pub struct NewFile {
     beside: Option<String>,
     file: Option<File>,
     is_made: bool,
+    /// Whether the file beside has [`DMTMP`], and the mode it gets then with its name.
+    is_marked: bool,
+    mode: u32,
 }
 
 impl NewFile {
@@ -72,7 +79,14 @@ impl NewFile {
 
     fn in_place(path: &str, perm: u32, is_made: bool) -> Result<NewFile, Error> {
         let file = File::create(path, OWRITE, perm)?;
-        Ok(NewFile { path: path.into(), beside: None, file: Some(file), is_made })
+        Ok(NewFile {
+            path: path.into(),
+            beside: None,
+            file: Some(file),
+            is_made,
+            is_marked: false,
+            mode: perm,
+        })
     }
 
     /// Start a file that takes the place of the one at `path`, or fail and change nothing if there
@@ -97,20 +111,33 @@ impl NewFile {
         let new = free_path(path)?;
         UNFINISHED_LEN.store(new.len(), Ordering::SeqCst);
         UNFINISHED.store(new.as_ptr().cast_mut(), Ordering::SeqCst);
-        let file = File::create(&new, OWRITE, old.mode & 0o777).inspect_err(|_| forget())?;
-        let started =
-            NewFile { path: path.into(), beside: Some(new), file: Some(file), is_made: false };
-        started.check(name, &old)?;
+        let mode = old.mode & !DMTMP;
+        let mark = if may_unmark() { DMTMP } else { 0 };
+        let file = File::create(&new, OWRITE, mark | mode & 0o777)
+            .or_else(|_| File::create(&new, OWRITE, mode & 0o777))
+            .inspect_err(|_| forget())?;
+        let mut started = NewFile {
+            path: path.into(),
+            beside: Some(new),
+            file: Some(file),
+            is_made: false,
+            is_marked: false,
+            mode,
+        };
+        started.check(name)?;
         Ok(started)
     }
 
-    /// Find out whether the new file can take the place of `old`, whose name is `name`, and may.
-    fn check(&self, name: &str, old: &OwnedStat) -> Result<(), Error> {
+    /// Find out whether the new file can take the place of `old`, whose name is `name`, and may, and
+    /// whether it has the mark.
+    fn check(&mut self, name: &str) -> Result<(), Error> {
         if let Some(new) = &self.beside {
             check_beside(new, name)?;
         }
         File::open(&self.path, OWRITE)?.close()?;
-        if self.file().stat()?.mode != old.mode { self.set_mode(old.mode) } else { Ok(()) }
+        let made = self.file().stat()?.mode;
+        self.is_marked = made & DMTMP != 0;
+        if made & !DMTMP != self.mode { self.set_mode(self.mode) } else { Ok(()) }
     }
 
     /// Whether there was no file at the path.
@@ -127,47 +154,69 @@ impl NewFile {
         self.file().write(bytes)
     }
 
-    /// Give the file the permissions `mode`.
-    pub fn set_mode(&self, mode: u32) -> Result<(), Error> {
+    /// Give the file the permissions `mode`, without the mark for temporary files.
+    pub fn set_mode(&mut self, mode: u32) -> Result<(), Error> {
+        let mode = mode & !DMTMP;
+        self.mode = mode;
+        let mode = if self.is_marked { mode | DMTMP } else { mode };
         self.file().wstat(&Stat { mode, ..Stat::unchanged() })
     }
 
+    /// Take the mark off the file at `new`, so that nothing removes it.
+    fn unmark(&self, new: &str) -> Result<(), Error> {
+        let marked = Stat { mode: self.mode, ..Stat::unchanged() };
+        if self.is_marked { path_wstat(new, &marked) } else { Ok(()) }
+    }
+
     /// Put the file, which is whole now, in its place.  When that fails the old one has its name,
-    /// or both are there under other names, as [`path_replace`] says.  Where it is refused with
-    /// [`ERR_ELSEWHERE`] the old one is written in place, and the new one goes only once that is
-    /// done.
+    /// or both are there under other names, until `diskfs -r` gives the old one its name back, as
+    /// [`path_replace`] says.  Where it is refused with [`ERR_ELSEWHERE`] the old one is written in
+    /// place, and the new one goes only once that is done.
     pub fn finish(mut self) -> Result<(), Error> {
         self.file.take().map_or(Ok(()), File::close)?;
         let Some(new) = &self.beside else { return Ok(()) };
-        let mut replaced = replace_file(&self.path, new);
+        let mode = if self.is_marked { self.mode } else { Stat::unchanged().mode };
+        let mut replaced = replace_with(&self.path, new, mode);
         if replaced.is_err_and(|err| err == ERR_ELSEWHERE) {
             forget();
+            self.unmark(new)?;
             replaced = copy_over(new, &self.path);
             if replaced.is_err() {
                 self.beside = None;
             }
         } else if replaced.is_ok() || path_stat(&self.path).is_err() {
             forget();
+            if replaced.is_err() {
+                let _ = self.unmark(new);
+            }
             self.beside = None;
         }
         replaced
     }
 }
 
-/// Do as [`path_replace`] does, in a program that has [`remove_unfinished`] handle notes: an
+/// Do as [`path_replace`](crate::path_replace) does, in a program that has [`remove_unfinished`] handle notes: an
 /// `interrupt` waits until one of the files has the name.  `new` may be what a replacement that was
 /// cut short left of the old file.
 pub fn replace_file(path: &str, new: &str) -> Result<(), Error> {
+    replace_with(path, new, Stat::unchanged().mode)
+}
+
+/// Do [`replace_file`], and give the file `mode` with its name.
+fn replace_with(path: &str, new: &str, mode: u32) -> Result<(), Error> {
     IS_RENAMING.store(true, Ordering::SeqCst);
     let replaced = if new.strip_suffix(ASIDE) == Some(path) && path_stat(path).is_ok() {
         free_path(path).and_then(|other| {
-            path_wstat(new, &Stat { name: split(&other).1, ..Stat::unchanged() })?;
-            path_replace(path, &other).inspect_err(|_| {
+            let had = path_stat(new)?.mode;
+            let unmarked = if had & DMTMP == 0 { Stat::unchanged().mode } else { had & !DMTMP };
+            let wanted = Stat { name: split(&other).1, mode: unmarked, ..Stat::unchanged() };
+            path_wstat(new, &wanted)?;
+            path_replace_with(path, &other, mode).inspect_err(|_| {
                 let _ = path_wstat(&other, &Stat { name: split(new).1, ..Stat::unchanged() });
             })
         })
     } else {
-        let replaced = path_replace(path, new);
+        let replaced = path_replace_with(path, new, mode);
         let _ = finish_replace(path);
         replaced
     };
@@ -195,6 +244,12 @@ impl Drop for NewFile {
             forget();
         }
     }
+}
+
+/// Whether this program may take the mark off a file that it has made.  The user `none` owns nothing,
+/// so they can't change a mode.
+pub fn may_unmark() -> bool {
+    own_user().is_ok_and(|user| user != "none")
 }
 
 /// Have [`remove_unfinished`] do nothing.

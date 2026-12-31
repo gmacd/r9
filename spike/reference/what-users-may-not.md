@@ -7,6 +7,7 @@ For the user to read before the round that turns the checks on (M20-T9 and T10).
 What does change for you:
 
 - Your files on the card must be given from `none` to `r9` once, by hand, after a copy of the card. Until that is done you can't write them.
+- The directories on your card are open to everybody today. The step that gives the files to you closes them too, and makes `/adm` new, which has the users, the groups and the passwords. The card isn't in use meanwhile, so nobody can act in between. It belongs to `adm`, and nobody else may write there: whoever could, could give themselves any group and so your files. The command first only says what it would do. If the power goes in the middle, you run it again. An `/adm` that is there already is kept, under a name that the command prints. It comes with T9, for you to type, with a check at the end that another user is refused.
 - A file whose mode says that you may not write it can't be written. Today the mode is only shown. You can change the mode of your own files, with `chmod`.
 - Files that belong to somebody else, `adm`'s for example, are only as open to you as their mode says. For a repair you start `diskfs -a`, which checks nothing.
 - Nobody can give a file to another user, not even you, but with `diskfs -a`. To a group you are in, you can.

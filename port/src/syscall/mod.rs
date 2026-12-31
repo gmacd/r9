@@ -40,6 +40,7 @@ mod file;
 mod process;
 mod text;
 
+use crate::proc::Thread;
 use exec::*;
 use file::*;
 use process::*;
@@ -57,7 +58,10 @@ pub(crate) use text::CallText;
 pub fn dispatch(number: u64, args: [u64; 6], frame: usize) -> u64 {
     match number {
         EXITS => exits(args[0], args[1]),
-        RFORK => rfork(args[0], frame),
+        RFORK => {
+            let [entry, stack_len, arg] = [args[1], args[2], args[3]].map(|arg| arg as usize);
+            rfork(args[0], Thread { entry, stack_len, arg }, frame)
+        }
         AWAIT => r#await(args[0], args[1]),
         BRK => brk(args[0]),
         SLEEP => sleep(args[0]),

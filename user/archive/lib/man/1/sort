@@ -79,7 +79,9 @@ The ten largest.
 .L "sort -t: -k3n users"
 .SH FILES
 .I output.~old
-is the old file for a moment, as in
+is the old file for a moment, and
+.I output.~N.N
+the new one until it is whole, as in
 .IR cp (1).
 .SH SEE ALSO
 .IR uniq (1),

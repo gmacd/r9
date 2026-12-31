@@ -73,6 +73,37 @@ pub fn rfork(flags: u64) -> Option<Forked> {
     rfork_as_it_is(flags)
 }
 
+/// Make a child that has this process's memory, and not a copy, and return its pid.  It starts at
+/// `entry` with `arg`, on a new stack of `stack_len` bytes or a little more, and ends with the call
+/// that ends a process.  `flags` are those of [`rfork`].
+///
+/// # Safety
+/// `entry` and all that it calls may run beside every other process with this memory.  The
+/// rest of this library may not yet: neither the heap, nor output, nor errors.
+#[must_use]
+pub unsafe fn rfork_thread(
+    flags: u64,
+    entry: extern "C" fn(usize) -> !,
+    stack_len: usize,
+    arg: usize,
+) -> Option<u64> {
+    let result;
+    // SAFETY: the call is the kernel's convention, and the child doesn't return from it.  The
+    // caller answers for what it does.
+    unsafe {
+        asm!(
+            "svc #0",
+            inlateout("x8") RFORK => _,
+            inlateout("x0") flags | RFPROC | RFMEM => result,
+            in("x1") entry as usize,
+            in("x2") stack_len,
+            in("x3") arg,
+            options(nostack)
+        );
+    }
+    (result != u64::MAX).then_some(result)
+}
+
 /// [`rfork`] without a word about buffered output, which the child has too then.
 #[must_use]
 pub(crate) fn rfork_as_it_is(flags: u64) -> Option<Forked> {

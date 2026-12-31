@@ -90,12 +90,13 @@ pub use dir::Dir;
 pub use env::{getenv, putenv};
 pub use error::{exits, fail, last_error, quiet, report, reported, usage};
 pub use file::{
-    ERR_OTHERS_POST, File, TIME, file_number, finish_replace, open_post, path_bind, path_chdir,
-    path_current, path_mount, path_remove, path_replace, path_stat, path_unmount, path_wstat,
+    ERR_OTHERS_POST, File, TIME, file_number, finish_replace, is_host_owner, open_post, own_user,
+    path_bind, path_chdir, path_current, path_mount, path_remove, path_replace, path_replace_with,
+    path_stat, path_unmount, path_wstat,
 };
 pub use input::{Input, each_input};
-pub use newfile::{NewFile, remove_unfinished, replace_file};
-pub use ninep::{DMAPPEND, DMDIR, DMMOUNT, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
+pub use newfile::{NewFile, may_unmark, remove_unfinished, replace_file};
+pub use ninep::{DMAPPEND, DMDIR, DMMOUNT, DMTMP, HEADER_LEN, STR_HEADER_LEN, Stat, record_len};
 pub use note::on_note;
 pub use output::Output;
 pub use process::{
@@ -105,10 +106,10 @@ pub use server::{Clock, post_server, start_server};
 pub use syscall::{
     ENV_VALUE_MAX, Forked, MAFTER, MBEFORE, MCREATE, MOUNT, MREPL, NCONT, NDFLT, NOTE_CLOSED_PIPE,
     NOTE_LEN, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG,
-    RFENVG, RFFDG, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, SEEK_CUR, SEEK_END, SEEK_SET, alarm,
+    RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOTEG, RFNOWAIT, RFPROC, SEEK_CUR, SEEK_END, SEEK_SET, alarm,
     await_child, bind, brk, chdir, close, create, dup, errstr, exec, fd2path, fstat, fwstat, mount,
-    noted, notify, nsec, open, pipe, pread, pwrite, read, read_dir, remove, rfork, sbrk, seek,
-    segattach, segdetach, sleep, stat, unmount, write, write_all, wstat,
+    noted, notify, nsec, open, pipe, pread, pwrite, read, read_dir, remove, rfork, rfork_thread,
+    sbrk, seek, segattach, segdetach, sleep, stat, unmount, write, write_all, wstat,
 };
 
 unsafe extern "C" {

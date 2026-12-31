@@ -734,7 +734,7 @@ pub unsafe extern "Rust" fn arch_cpu_id() -> usize {
 
 /// Enter the user mode at `entry` with the stack pointer `sp`, starting the
 /// program with its arguments: the argument count goes to x0 and the user
-/// address of the (pointer, length) pair array to x1, every other general
+/// address of the (pointer, length) pair array to x1, TPIDR_EL0 is `thread`, every other general
 /// register is zeroed, and `eret` lands in user mode with interrupts
 /// unmasked.  Interrupts are masked first and stay masked until the `eret`:
 /// taking one overwrites ELR_EL1 and SPSR_EL1, and the `eret` would then go
@@ -760,6 +760,7 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
     sp: usize,
     argc: usize,
     argv: usize,
+    thread: usize,
 ) {
     let sp_now: usize;
     // SAFETY: reads the stack pointer into a register and writes nothing.
@@ -773,7 +774,7 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
     let ksp = crate::kstack::slot_top_at(sp_now);
     // SAFETY: the machine operations are register writes, a write of the
     // stack pointer, and `eret` to the caller's target.  `entry`, `sp`,
-    // `argc` and `argv` are consumed into ELR_EL1, SP_EL0, x0 and x1
+    // `thread`, `argc` and `argv` are consumed into ELR_EL1, SP_EL0, TPIDR_EL0, x0 and x1
     // before the other general registers are zeroed — x0 and x1 hold the
     // argument count and the pair array's address, so they are not zeroed
     // — so clearing the rest is safe, no interrupt can overwrite ELR_EL1
@@ -790,6 +791,7 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
             "msr sp_el0, {sp}",
             "mov sp, {ksp}",
             "msr elr_el1, {entry}",
+            "msr tpidr_el0, {thread}",
             "mov x0, {argc}",
             "mov x1, {argv}",
             "mov x2, xzr",
@@ -821,7 +823,6 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
             "mov x28, xzr",
             "mov x29, xzr",
             "mov x30, xzr",
-            "msr tpidr_el0, xzr",
             "msr spsr_el1, xzr",
             "eret",
             sp = in(reg) sp,
@@ -829,6 +830,7 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
             entry = in(reg) entry,
             argc = in(reg) argc,
             argv = in(reg) argv,
+            thread = in(reg) thread,
             options(noreturn),
         );
     }
@@ -1263,6 +1265,7 @@ pub unsafe extern "Rust" fn arch_enter_user_args(
     _sp: usize,
     _argc: usize,
     _argv: usize,
+    _thread: usize,
 ) {
 }
 

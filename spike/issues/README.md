@@ -75,7 +75,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-64 | Left in disks that can only be read: images on them, harmless leftovers, a card taken out | open |
 | S-65 | No sound when the Pi 500+ is restarted from Raspberry Pi OS: HDMI's clock is off | done |
 | S-66 | Under QEMU on a busy host, four CPUs stand still for seconds, waiting for the process table | done with S-93, as far as can be told |
-| S-67 | A window stays when its program has ended and one with `&` goes on | a choice for Graham, after M9-T16 |
+| S-67 | A window stays when its program has ended and one with `&` goes on | decided (151); written on `spike/s67`, and one reading to be confirmed by Graham |
 | S-68 | `halt` ends programs without a word, so unsaved text is lost | done |
 | S-69 | RP1's Ethernet may still receive into memory after a network boot | done; on the board the firmware stops it itself |
 | S-73 | A program that runs keeps its disk in use, and its file after a removal | open |
@@ -86,9 +86,9 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-84 | A server's owner names and errors reach the terminal unchecked | done |
 | S-85 | Four bytes from any program end a file server | done |
 | S-86 | A `mount` that is killed at the wrong moment ends the server | open |
-| S-90 | What a cut replacement of a file leaves beside it | open |
+| S-90 | What a cut replacement of a file leaves beside it | closed |
 | S-91 | Saving over a file takes three times as long as a new one | a cache is made, the board's figures are to come |
-| S-92 | While a file is replaced, there is a moment without it | open |
+| S-92 | While a file is replaced, there is a moment without it | left as it is (decision 150) |
 | S-93 | On a busy host a script of a few commands takes half a minute, or r9 stands still | done, but for the board |
 | S-94 | Near the end of its stack, a panic can't print the stack | open |
 | S-95 | A read or write of 8 KiB spends most of its time zeroing a buffer | done, but for the time on the board |
@@ -101,6 +101,7 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-105 | A disk that fails to read can leave a wstat half done | open |
 | S-106 | An open `/proc/n/mem` doesn't keep the memory of its moment | done |
 | S-107 | A `mount` of a server that doesn't answer needs two `^C`, and stays asleep | open |
-| S-109 | Another user who makes names in a loop still keeps windows away | open |
+| S-108 | A file that is replaced loses its group | open |
+| S-109 | Another user who makes names in a loop still keeps windows away | done, but for two small points |
 | S-120 | A write to the SD controller's clock register could be lost while the card's clock is slow | open, never seen |
 | S-121 | A program can't ask how much memory is free | open |

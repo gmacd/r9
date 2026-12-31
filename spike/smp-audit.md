@@ -63,7 +63,7 @@ Sleeping locks inside each other:
 | Lock | Guards | IRQ | Longest hold |
 |---|---|---|---|
 | `procs` | process table, run queue, idle marks, sleeps | yes | a walk of the table; the making of a kernel stack; a copy of 4 KiB out of another space, with two changes of the root table; a write of 4 KiB into another space, with the copy of a page and its cache work besides; a wait for `entries` before either |
-| `layout` | where the segments of a space are, what is attached, and its text | no | a walk of the 40 that can be attached; leaf |
+| `layout` | where the segments of a space are, what is attached, its stacks, and its text | no | a walk of the 176 there can be, 128 of them stacks; to find a place, up to that number squared, by one that attaches or starts a member; leaf |
 | `entries`, one for each space | the entries of its page tables | no | 64 pages unmapped or forked, each with a flush on all CPUs, or mapped, each cleared first; a write to text, with the copy of a page and its cache work. A CPU that waits has interrupts masked for as long |
 | `texts` | the table of shared texts | no | a walk; leaf |
 | `crashes` | the records of the last 8 crashes | no | a copy of all of them, some 5 KB; leaf |
@@ -133,7 +133,7 @@ handler is ever to ask, it needs a lock that sleeps, and a limit.
 | `Rendez` | touched only under `procs`, but for `is_sleeping`, which is for self-tests |
 | `DISPLAY.taken`, `FLIPPED` | one flip at a time, by the lock of the framebuffer; release and acquire |
 | riscv64 and x86-64 `static mut` | one CPU runs there |
-| user programs | a process has one thread; what forks share is a segment, used with atomics |
+| user programs | members of one space share all of it, and may use only atomics and system calls until `libr9` is made for them; what forks share is a segment, used with atomics |
 
 `unsafe impl Send` or `Sync`:
 
@@ -182,7 +182,7 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 
 ## The user memory of a process
 
-`proc/space.rs`: a process has its `Space` by reference. Nobody but tests gives one to two processes yet (M18-T4 does).
+`proc/space.rs`: a process has its `Space` by reference. `rfork` with `RFMEM` gives one to several.
 
 - **When it is freed.** A process gives its reference back in three places, and `discard` frees the space of a fork or an exec that failed, which no process has had: `leave` of the scheduler, after the CPU has unloaded the root; the end of one that is kept after a fault, which no CPU has; and an exec, which unloads the root itself first. A reference that is taken for a call goes
   before the call ends, while the process still has its own. So whoever drops the last one, and `Arc::into_inner` says who, frees an address space that no CPU has loaded. It holds no lock then.
@@ -191,7 +191,10 @@ order (Arm ARM DDI 0487 N.a, B2.4.2.1). Between two devices it is not; that take
 - **The entries** are changed under a lock of the space, `entries` in `aarch64/src/aspace.rs`. It is found by the page of the root table, so two spaces may share one, which costs a wait and nothing else, as nobody takes two. The new space of a fork and one that is freed are nobody else's, and need none.
 - **TLB.** A space may be loaded on several CPUs. Each change of an entry is broadcast and waited for (`tlbi vae1is`, `dsb ish`) inside the lock, before a page is given up. Tables stay until the space is freed, when no CPU has it loaded, so no CPU walks a table that has gone.
 - **A page that moves** has no entry for a moment. A program's access that finds none, and the kernel's copy for a system call, take the lock and look again; the access is made again if the page is there. A program ends only if it isn't. That can't go round for ever: each time round needs another move by a neighbour.
-- **Tested** by `neighbours: self-test`, two processes that write and read the same copied pages. It also has one fork the space while the other writes, and looks for a translation that stayed. It notices the lock left out as a whole, in the fork, in the look again, in `own_page` and in a debugger's copies. It notices a flush of only its own CPU: as a page is moved in 8 boots of 8, after a fork in 40 of 40, in QEMU, where a CPU often forgets more than it is told to. Nobody has a page moved under a reader on one CPU, so the line then says 0. It does **not** notice the lock left out in only one of map, unmap, share and copy in, which nobody does beside another before T4.
+- **Tested** by `neighbours: self-test`, two processes that write and read the same copied pages. It also has one fork the space while the other writes, and looks for a translation that stayed. It notices the lock left out as a whole, in the fork, in the look again, in `own_page` and in a debugger's copies. It notices a flush of only its own CPU: as a page is moved in 8 boots of 8, after a fork in 40 of 40, in QEMU, where a CPU often forgets more than it is told to. Nobody has a page moved under a reader on one CPU, so the line then says 0. It does **not** notice the lock left out in only one of map, unmap, share and copy in. A page that is taken over, since nobody else has it any more, only gets its permission back; that flush is asked for too, but QEMU doesn't notice when it is left to one CPU.
+- **A member's stack** (`proc/stacks.rs`) is mapped and unmapped under `changing`, and is on the list before it is mapped and off it before it is unmapped, so nothing else gets the place meanwhile. The member unmaps it itself, on its kernel stack, before it leaves the space. A copy of the space, made under `changing` too, has the list of that moment.
+- **Text for a debugger** is written in one hold of `procs`, in which no member has a CPU. A process gets one only under `procs`.
+- **`picked`** in the table, the slot that each CPU picked last, is only a place to look: whoever uses it checks in the same hold that the process there still has that CPU.
 
 ## Writes to another process
 

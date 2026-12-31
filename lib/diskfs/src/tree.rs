@@ -1,6 +1,6 @@
 //! The file system as the tree of a file server.
 
-use fileserver::{Attributes, By, Id, Tree, USER_MAX};
+use fileserver::{Attributes, By, Groups, Id, Tree, USER_MAX};
 use ninep::Stat;
 
 use crate::{Device, Fs, OWNER_MAX, ROOT};
@@ -18,6 +18,10 @@ impl<D: Device> Tree for Fs<D> {
 
     fn attributes(&mut self, id: Id) -> Result<Attributes, &'static str> {
         Fs::attributes(self, id)
+    }
+
+    fn new_groups(&mut self) -> Result<Option<Groups>, &'static str> {
+        Fs::new_groups(self)
     }
 
     fn walk(&mut self, dir: Id, name: &str) -> Result<Id, &'static str> {

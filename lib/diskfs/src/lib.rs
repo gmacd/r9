@@ -78,6 +78,7 @@
 //! | lengthen | zeros after the old end in its block, inode |
 //! | remove | the directory's slot; the file as if shortened to nothing, with its inode freed; the directory's inode |
 //! | wstat | the inode, as when shortened or lengthened; for a new name the directory's slot, and the directory's inode |
+//! | give | each block of the inode table that has an inode to change |
 //!
 //! - A block is marked before a pointer to it is written, and unmarked after the last
 //!   pointer to it is gone.  So a block that anything points to is marked, nobody else
@@ -89,7 +90,8 @@
 //! - The length of a file that grows is written last, in the write that has its
 //!   topmost pointers.  Before that, what is new is past the end, where nobody reads.
 //! - Files share a block only in the inode table and in a directory.  Such a block is
-//!   written with nothing changed but the one inode or slot, which is in one sector.
+//!   written with nothing changed but the one inode or slot, which is in one sector.  Only `give`
+//!   changes more inodes of a block, of which any may be missing after a cut.
 //! - The marks and the pointers of one write may be in several sectors.  Each counts for
 //!   itself, so any of them may be missing after a cut.
 //!
@@ -106,6 +108,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
 mod cache;
 mod check;
 mod file;
@@ -119,12 +123,21 @@ mod tests;
 pub use cache::{CACHE_MAX, Cache};
 pub use check::{Aside, Finding, Summary, check, repair, scratch_len};
 pub use fileserver::{By, ERR_GONE, Id};
-pub use fs::{Fs, NOPEN, ROOT, format};
+pub use fs::{Fs, NOPEN, ROOT, Settled, format};
 pub use layout::{BLOCKS_MIN, BLOCKS_PER_INODE, FILE_MAX, Layout, NAME_MAX, OWNER_MAX};
 
 /// What the name of a file has at its end while another takes its place, as `libr9` does it.  The
 /// file gets its name back from [`Fs::settle`] when that was cut short.
 pub const ASIDE: &str = ".~old";
+
+/// The name that a new file is to get, if `name` is of the form that `libr9` and `acme` give it
+/// until it takes another's place: `name.~PID.N`.
+pub fn unfinished(name: &str) -> Option<&str> {
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let (whose, numbers) = name.rsplit_once(".~")?;
+    let (pid, count) = numbers.split_once('.')?;
+    (!whose.is_empty() && is_number(pid) && is_number(count)).then_some(whose)
+}
 
 /// The bytes of a block.
 pub const BLOCK: usize = 4096;

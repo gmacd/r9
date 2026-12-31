@@ -326,18 +326,26 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
         Ok(R::Version { msize: msize as u32, version: VERSION })
     }
 
-    /// The number of the user `name`, who is noted if new.  A name must be one that a file's
+    /// The number of the user `name`, who is noted if new, when there is no more room in place of one
+    /// who has no fid.  A name must be one that a file's
     /// owner can have.
     fn user(&mut self, name: &str) -> Result<u8, &'static str> {
         if name.is_empty() || name.bytes().any(|byte| byte.is_ascii_control()) {
             return Err(ERR_BADUSER);
         }
         let known = self.users[..self.user_count].iter().position(|user| user.as_str() == name);
-        let at = known.unwrap_or(self.user_count);
-        if known.is_none() {
-            *self.users.get_mut(at).ok_or(ERR_MANYUSERS)? = Name::new(name)?;
-            self.user_count += 1;
+        if let Some(at) = known {
+            return Ok(at as u8);
         }
+        let name = Name::new(name)?;
+        let is_unused = |&at: &usize| self.fids.values().all(|fid| usize::from(fid.user) != at);
+        let at = if self.user_count < NUSER {
+            self.user_count += 1;
+            self.user_count - 1
+        } else {
+            (0..NUSER).find(is_unused).ok_or(ERR_MANYUSERS)?
+        };
+        self.users[at] = name;
         Ok(at as u8)
     }
 
@@ -358,6 +366,11 @@ impl<F: Tree, C: FnMut() -> u32> Server<F, C> {
             return Err(ERR_NOTREE);
         }
         self.check_new_fid(fid)?;
+        if self.has_checks
+            && let Ok(Some(groups)) = self.tree.new_groups()
+        {
+            self.groups = groups;
+        }
         let root = self.tree.root();
         let qid = self.tree.attributes(root)?.qid;
         let users = self.user_count;

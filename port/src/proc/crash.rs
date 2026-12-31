@@ -164,22 +164,24 @@ pub(super) fn record(reason: DeathReason, links: Links) {
     let me = up().expect("crash: no process runs");
     let mut crash = Crash::new();
     (crash.pid, crash.reason, crash.pc, crash.lr) = (me, reason, links.pc, links.lr);
-    let (stack, interrupted) = with_table(|table| {
+    let (own, interrupted, others) = with_table(|table| {
         let idx = table.slot_of(me).expect("crash: process has no slot");
         crash.owner = Maker::who_controls(table, idx);
         let proc = &table.procs[idx];
         crash.name = proc.name;
         crash.program = proc.program;
         let interrupted = proc.notes.as_ref().and_then(|notes| notes.interrupted());
-        (proc.with_layout(|layout| layout.stack().copied()), interrupted)
+        let stack_at = |fp| proc.with_layout(|layout| layout.stack_at(fp).copied());
+        let others = interrupted.as_ref().and_then(|links| stack_at(links.fp));
+        (stack_at(links.fp), interrupted, others)
     });
-    if let Some(stack) = &stack {
+    if let Some(stack) = &own {
         crash.walk(stack, links.fp);
     }
     crash.own_count = crash.count;
     if let Some(links) = interrupted {
         crash.interrupted = Some((links.pc, links.lr));
-        if let Some(stack) = &stack {
+        if let Some(stack) = &others {
             crash.walk(stack, links.fp);
         }
     }

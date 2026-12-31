@@ -2,7 +2,7 @@
 # Whether files outlast a loss of power. `powertest write` replaces four files again and again, each
 # by another program, and says which version of a file is on the disk, until the power goes.
 # `powertest check`, after the next start, says which version each has. That is the last one that was
-# said to be there, or a later one. Each line of a version starts with its number, so no part of
+# said to be there, or a later one, and no new file is left that was not in its place. Each line of a version starts with its number, so no part of
 # another can be in it. They are in $home/power.
 rfork e
 dir=$home/power
@@ -40,6 +40,8 @@ case check
 		}
 	}
 	rm -f $old
+	left=`{ls $dir | grep '~[0-9]+\.[0-9]+$'}
+	if(! ~ $#left 0) { echo $left is left; bad=($bad left) }
 	if(! ~ $#bad 0) exit damaged
 case *
 	echo usage: powertest 'write|check' >[1=2]

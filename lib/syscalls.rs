@@ -13,7 +13,9 @@ pub const PANIC_TRAP: u16 = 0x7239;
 /// the caller gets a note meanwhile.  Without it, the flags of the groups change
 /// the caller's own, which its later children share, and it returns 0.  The
 /// processes that share a group the caller leaves keep it, and a call that
-/// fails changes none.
+/// fails changes none.  The copy has all that others with the same memory wrote before something that
+/// the caller has seen, as whoever takes a lock sees all that was written under it.  What they write
+/// during the call may be in it or not.  The child is alone in the copy.
 pub const RFORK: u64 = 1;
 
 /// The number of the `await` call: it waits for any child of the caller
@@ -280,7 +282,7 @@ pub const WSTAT_MAX: usize = 1073;
 pub const ENV_VALUE_MAX: usize = 8 * 1024;
 
 /// The `rfork` flag that makes a child process.  A call with no flag at all, with any
-/// that is not one of the flags below, such as Plan 9's `RFMEM` and `RFNOMNT`, or with
+/// that is not one of the flags below, such as Plan 9's `RFNOMNT`, or with
 /// two that ask for a copy and a clean start of one group fails with `bad flags`.
 /// The number is Plan 9's.
 pub const RFPROC: u64 = 1 << 4;
@@ -330,6 +332,17 @@ pub const RFNOTEG: u64 = 1 << 3;
 /// The `rfork` flag that makes the child parentless, so nobody collects
 /// it.  Without [`RFPROC`] it is refused.  The number is Plan 9's.
 pub const RFNOWAIT: u64 = 1 << 6;
+
+/// The `rfork` flag that gives the child the caller's memory, and not a copy.  Without [`RFPROC`]
+/// it is refused.  The child doesn't return from the call: it starts at the entry in x1, on a new
+/// stack of at least x2 bytes, with what is in x3 in its x0 and its TPIDR_EL0, and zero in all other
+/// registers.  A stack is of 16 KiB to 2 MiB, and below it is a page that faults.  Each can read
+/// and write all stacks.  A child that ends takes only its own away.  A copy that a plain fork makes
+/// has all that the space had, and those of others stay as long as its memory does.  With 128
+/// stacks, beside the first, the call fails with `too many stacks`.  It fails with
+/// `bad address` for an entry that isn't in the text and `bad argument` for another length.  The number
+/// is Plan 9's.
+pub const RFMEM: u64 = 1 << 5;
 
 /// The `open` mode that opens a file for reading.
 pub const OREAD: u64 = 0;

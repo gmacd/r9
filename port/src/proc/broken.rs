@@ -30,8 +30,7 @@ const MOST_MEMORY: usize = 64 << 20;
 /// Whether the running process is kept when it ends by a fault now.
 pub(super) fn is_kept(table: &Table, idx: usize) -> bool {
     let proc = &table.procs[idx];
-    let size: usize = proc
-        .with_layout(|layout| layout.own().iter().map(|segment| segment.top - segment.base).sum());
+    let size = proc.with_layout(|layout| layout.own_size());
     table.broken_limit > 0 && !proc.dying && size <= MOST_MEMORY
 }
 

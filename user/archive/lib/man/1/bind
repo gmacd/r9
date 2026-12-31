@@ -66,6 +66,18 @@ away from
 or all that is there if no
 .I new
 is given.
+.PP
+Any user can post a server in
+.BR /srv ,
+and
+.I mount
+takes it whoever that was.
+The one who runs the server sees and decides what is in its files, so look at the owner with
+.L "ls -l /srv"
+first.
+A mount stays with the server that it was made with, also when the name in
+.B /srv
+is another's later.
 .SH EXAMPLES
 .TP
 .L "bind -b $home/bin/rc /bin"

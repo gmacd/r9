@@ -172,8 +172,12 @@ pub fn args(pid: Pid) -> crate::Result<Args> {
     with_live(pid, |proc| Ok(proc.args))
 }
 
-/// The pids of all live processes at one moment, by slot, with 0 for a slot
-/// that has none.
-pub fn pids() -> [Pid; NPROC] {
-    with_table(|table| table.procs.each_ref().map(|proc| if proc.is_live() { proc.pid } else { 0 }))
+/// The pids of all live processes at one moment, by slot.
+pub fn pids() -> crate::Result<Vec<Pid>> {
+    let mut pids = Vec::new();
+    pids.try_reserve_exact(NPROC).map_err(|_| crate::dev::ERR_NOMEM)?;
+    with_table(|table| {
+        pids.extend(table.procs.iter().filter(|proc| proc.is_live()).map(|proc| proc.pid));
+    });
+    Ok(pids)
 }

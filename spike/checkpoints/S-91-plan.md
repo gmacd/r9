@@ -53,30 +53,13 @@ To see whether there is room the server takes the memory and gives it back, sinc
 - A file that isn't a partition, given to `diskfs` to serve, has no such guard. To write to it meanwhile was wrong before too, as a block of the bitmap is kept and a change could be half made. It is now wrong for reads as well. The manual says so.
 - A card that is changed for another while it is served. The new card has not been set up and should answer no request, so reads of what isn't in the cache and all writes should fail, as before. Files that are in the cache can still be read. This follows from the driver, which never sets a card up again; it has not been tried on the board.
 
-## Step 2: a rename that takes the place of a file (S-92, S-90)
+## Step 2: a rename that takes the place of a file: not made
 
-9P has none, and no server of Plan 9 has one: a rename to a name that exists is an error. It must stay one, as programs rely on it. So it needs a way to ask for it:
-
-| | How it is asked for | For | Against |
-|---|---|---|---|
-| **A, proposed** | a wstat with the name `/speed` | no file can have such a name, so every other server refuses it and changes nothing; the program then does as today | our own addition to 9P |
-| B | every rename replaces | nothing new in the protocol | against the manual; a program that counts on the error loses a file |
-| C | a file `ctl` in the server | plain | two files to name in a text, and a file in each tree that isn't the user's |
-
-`diskfs` and `ramfs` both get it, and `path_replace` asks for it first.
-
-**On the disk**, each a write of its own, in this order: the slot of the new file's other name is cleared; the slot of the old file gets the new one's inode; the old file is freed as in a remove; the directory's inode. A slot is in one sector, so the name leads to the old file or the new one at every moment, and is never missing.
-
-- A cut after the first write leaves a new file without a name, and after the second an old one. `-r` knows and removes such files already, so no new kind of damage comes.
-- `name.~old` is no longer made on `diskfs`. `-r` goes on putting back those that are there from before, and other servers still need it.
-- Two programs that replace one file no longer get in each other's way: the last one stays.
-- About 12 writes in place of 18, and far fewer messages.
-
-**What is left of S-90** is `name.~PID.N` after a cut while the new file is written. Proposed: the new file is made with 9P's mark for temporary files, `DMTMP`, which `diskfs` keeps already. The replacement takes the mark away, for one more write, between the first and the second one above. `-r` then removes files that have the mark and a name of the form `~PID.N`, both, so no file that a user made goes. The other way is to leave S-90 as it is.
+Graham's choice, 2026-12-31 (decision 150): nothing is added to 9P, so S-92 stays as it is. S-90 is mended without it, by the mark for temporary files.
 
 ## Step 3: the time of the last access
 
-Proposed: `diskfs` writes it only if the one that is there is older than the last change or than a day. That saves a write for most program starts and two for each save. The other ways are never to write it, or to leave it.
+Graham's choice, 2026-12-31 (decision 152): `diskfs` writes it only if the one that is there is older than the last change, or than a day. A change that is later than the clock doesn't count. The Pi has no clock of its own, so it starts in 1970 and each file of the image was changed later; the time was written at each read then. A program started again now writes nothing but the shell's history, and a save over an old file takes 18 writes and not 20.
 
 ## Not proposed now
 
