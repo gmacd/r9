@@ -57,6 +57,7 @@ mod starter;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use libr9::screen::Pixels;
 use libr9::{Error, File, Forked};
