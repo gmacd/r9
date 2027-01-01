@@ -7,7 +7,7 @@ use crate::syscall::{MAFTER, MCREATE, MREPL, OEXEC, RFENVG, RFFDG, RFNAMEG};
 
 /// What each file of the kernel lets the host's owner do, and everybody else: 4 to read, 2 to
 /// write and 1 to execute.
-const FILES: [(&str, u32, u32); 38] = [
+const FILES: [(&str, u32, u32); 39] = [
     ("/", 5, 5),
     ("/boot", 5, 5),
     ("/dev", 5, 5),
@@ -20,6 +20,7 @@ const FILES: [(&str, u32, u32); 38] = [
     ("/dev/time", 6, 4),
     ("/dev/user", 6, 6),
     ("/dev/hostowner", 6, 4),
+    ("/dev/kmesg", 4, 4),
     ("#w", 5, 5),
     ("#w/wdctl", 6, 4),
     ("#$/pci", 5, 5),

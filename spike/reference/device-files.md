@@ -35,6 +35,7 @@ In a stat record the uid and muid are the owner, and the gid is the host's owner
 | `time` | host | 666 | 644 | |
 | `user` | host | 666 | 666 | the write decides by the writer (T1) |
 | `hostowner` | host | 666 | 644 | the write decides by the writer (T1) |
+| `kmesg` | host | 444 | 444 | added after this sheet: the tail of what the console has printed, read only, as in Plan 9. See `kmesg.md` |
 | `#w` `wdctl` | host | 666 | 644 | |
 | `#$` `*ctl`, `*raw` | host | 444 | 444 | |
 | `#f` `fb` | host | 666, or 0 without a screen | 600 | without a screen the open says so, as today |

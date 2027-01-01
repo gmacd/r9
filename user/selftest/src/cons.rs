@@ -166,6 +166,18 @@ fn check_pid() {
     libr9::println!("cons: pid ok");
 }
 
+/// `/dev/kmesg` holds the tail of what the console has printed, so that a program can read
+/// the boot messages once they have scrolled past.  The line `selftest: hello`, printed just
+/// before this check, is in it, and so is the boot's own line: this check runs first in the
+/// core, before much has been printed to slide the log.
+pub fn check_kmesg() {
+    let log = read_file("/dev/kmesg");
+    let text = String::from_utf8_lossy(&log);
+    expect(text.contains("selftest: hello"), "kmesg has no recent line");
+    expect(text.contains("r9 from the Internet"), "kmesg has no boot message");
+    libr9::println!("kmesg: ok");
+}
+
 /// The numbers `time` reads as, whose widths are fixed.
 fn time() -> [i64; 4] {
     let text = read_file("/dev/time");

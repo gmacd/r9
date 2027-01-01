@@ -1,5 +1,8 @@
 //! The console: output goes to the UART [`Console::set_uart`] registers, under the
-//! output lock, and is kept in an [`EarlyLog`] until there is one.  Input comes from two
+//! output lock, and is kept in an [`EarlyLog`] until there is one.  Everything the console
+//! prints also goes into the kernel log [`Kmesg`], the tail of it, which `/dev/kmesg` serves,
+//! so that a program can read the boot messages once they have scrolled past, as Plan 9's
+//! `kmesg` does.  Input comes from two
 //! sources: the UART's driver, in its interrupt handler or a process that polls, gives it
 //! to [`receive`], and a keyboard's, by way of [`crate::devinput`], to [`receive_key`].
 //! Both edit and echo it as one terminal's, as [`input::line`] says, whether or not
@@ -101,6 +104,76 @@ pub trait Uart: Sync {
 /// The early log holds this many bytes.
 const EARLY_LOG_SIZE: usize = 16 * 1024;
 
+/// The kernel log holds this many bytes, the tail of what the console has printed.
+const KMESG_SIZE: usize = 16 * 1024;
+
+/// What the console has printed: the last [`KMESG_SIZE`] bytes of it.  When it is full the
+/// oldest bytes drop off the front, so what a read gives is the tail of the log, as Plan 9's
+/// `kmesg` keeps.  It is held under the console's output lock, and a read takes the same lock.
+struct Kmesg {
+    buf: [u8; KMESG_SIZE],
+    len: usize,
+}
+
+impl Kmesg {
+    const fn new() -> Self {
+        Self { buf: [0; KMESG_SIZE], len: 0 }
+    }
+
+    /// Keep the tail of `bytes`: what does not fit drops off the front.
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.len() >= KMESG_SIZE {
+            self.buf.copy_from_slice(&bytes[bytes.len() - KMESG_SIZE..]);
+            self.len = KMESG_SIZE;
+            return;
+        }
+        if self.len + bytes.len() > KMESG_SIZE {
+            let drop = self.len + bytes.len() - KMESG_SIZE;
+            self.buf.copy_within(drop.., 0);
+            self.len -= drop;
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    /// The bytes of the log from `offset`, up to `buf.len()`, or none when the log has no
+    /// more.  A reader that reads from where it left off gets the log as it is, and what the
+    /// log has slid past by then is gone, as Plan 9's `kmesg` says.
+    fn read(&self, offset: u64, buf: &mut [u8]) -> usize {
+        let start = usize::try_from(offset).unwrap_or(self.len).min(self.len);
+        let n = buf.len().min(self.len - start);
+        buf[..n].copy_from_slice(&self.buf[start..start + n]);
+        n
+    }
+}
+
+/// What the console holds under its output lock: what was printed before there was a UART,
+/// and the kernel log of everything it has printed.
+struct ConsoleData {
+    early: EarlyLog,
+    kmesg: Kmesg,
+}
+
+impl ConsoleData {
+    const fn new() -> Self {
+        Self { early: EarlyLog::new(), kmesg: Kmesg::new() }
+    }
+}
+
+/// Writes to the kernel log and to where the console writes else: the UART, or the early log
+/// while there is none.
+struct Tee<'a, W> {
+    kmesg: &'a mut Kmesg,
+    rest: W,
+}
+
+impl<W: fmt::Write> fmt::Write for Tee<'_, W> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.kmesg.push(s.as_bytes());
+        self.rest.write_str(s)
+    }
+}
+
 /// What was printed before the console had a UART.  When it is full it keeps
 /// the oldest bytes, and counts the ones it drops.
 struct EarlyLog {
@@ -148,8 +221,9 @@ const NOBODY: usize = usize::MAX;
 /// Where console output goes, to the UART or to the log until there is one, and the CPU that
 /// took it for good, if one has.
 struct Cons {
-    /// Whoever writes to either holds this lock, but for the CPU that took the output.
-    log: IrqLock<EarlyLog>,
+    /// Whoever writes to either holds this lock, but for the CPU that took the output.  It
+    /// guards the early log and the kernel log.
+    log: IrqLock<ConsoleData>,
     /// Outside the lock, so that CPU makes no reference to what the holder may still use.
     uart: SyncUnsafeCell<Option<&'static dyn Uart>>,
     seized_by: AtomicUsize,
@@ -158,7 +232,7 @@ struct Cons {
 impl Cons {
     const fn new() -> Cons {
         Cons {
-            log: IrqLock::new("cons", EarlyLog::new()),
+            log: IrqLock::new("cons", ConsoleData::new()),
             uart: SyncUnsafeCell::new(None),
             seized_by: AtomicUsize::new(NOBODY),
         }
@@ -180,8 +254,8 @@ impl Cons {
 
     /// Do what [`Console::set_uart`] says.
     fn set_uart(&self, uart: &'static dyn Uart) {
-        self.log.with(|log| {
-            log.replay(uart);
+        self.log.with(|data| {
+            data.early.replay(uart);
             // SAFETY: whoever reads it holds the lock too, or is the CPU that this runs on.
             unsafe { *self.uart.get() = Some(uart) };
         });
@@ -199,10 +273,12 @@ impl Cons {
             }
             return;
         }
-        self.log.with(|log| {
+        self.log.with(|data| {
             let _ = match self.uart() {
-                Some(uart) => UartWriter { uart }.write_fmt(args),
-                None => log.write_fmt(args),
+                Some(uart) => {
+                    Tee { kmesg: &mut data.kmesg, rest: UartWriter { uart } }.write_fmt(args)
+                }
+                None => Tee { kmesg: &mut data.kmesg, rest: &mut data.early }.write_fmt(args),
             };
         });
     }
@@ -262,13 +338,25 @@ impl fmt::Write for UartWriter<'_> {
 /// masks interrupts until the UART has taken them all: a caller with much to
 /// write calls this with a little at a time.
 pub fn write_bytes(bytes: &[u8]) {
-    CONS.log.with(|log| write_bytes_to(CONS.uart(), log, bytes));
+    CONS.log.with(|data| write_bytes_to(CONS.uart(), data, bytes));
 }
 
-/// Write `bytes` to `uart`, or to `log` if there is none.
-fn write_bytes_to(uart: Option<&dyn Uart>, log: &mut EarlyLog, bytes: &[u8]) {
+/// What `/dev/kmesg` reads: the bytes of the kernel log from `offset`, up to `buf.len()`, or
+/// none when the log has no more.  The log is the tail of what the console has printed, so
+/// what a read gives can change while it reads, as Plan 9's `kmesg` says; the offset says
+/// where in the log a read is, and what has slid past by then is gone.  The log grows with
+/// what is read of it, for a reader that prints the log to the console has that output logged
+/// too, as in Plan 9; the read runs to the end of the log and then gives none, so it ends.
+pub fn kmesg_read(offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+    Ok(CONS.log.with(|data| data.kmesg.read(offset, buf)))
+}
+
+/// Write `bytes` to `uart`, or to the early log if there is none.  What is written also goes
+/// into the kernel log, under the lock that guards `data`.
+fn write_bytes_to(uart: Option<&dyn Uart>, data: &mut ConsoleData, bytes: &[u8]) {
+    data.kmesg.push(bytes);
     let Some(uart) = uart else {
-        log.push(bytes);
+        data.early.push(bytes);
         return;
     };
     for &b in bytes {
@@ -752,11 +840,11 @@ pub(crate) mod tests {
         let (finish, is_to_finish) = std::sync::mpsc::channel();
         let other = std::thread::spawn(move || {
             crate::arch::set_test_cpu_id(1);
-            cons.log.with(|log| {
+            cons.log.with(|data| {
                 is_held.send(()).unwrap();
                 is_to_finish.recv().unwrap();
                 assert!(!cons.is_seized_here());
-                write_bytes_to(cons.uart(), log, b"other.");
+                write_bytes_to(cons.uart(), data, b"other.");
             });
         });
         held.recv().unwrap();
@@ -1449,6 +1537,64 @@ pub(crate) mod tests {
         let text = replayed(&mut log);
         assert!(text.starts_with("firstxxx"));
         assert!(text.ends_with("x\r\nconsole: dropped 9 bytes\r\n"));
+    }
+
+    /// The kernel log keeps the tail of what is printed: what does not fit drops off the
+    /// front, and a read gives the log from where it is told to read, and none at the end.
+    #[test]
+    fn kmesg_keeps_the_tail() {
+        let mut log = Kmesg::new();
+        log.push(b"first");
+        log.push(&[b'x'; KMESG_SIZE - 2]);
+        log.push(b"tail");
+        let mut buf = [0; KMESG_SIZE + 4];
+        assert_eq!(log.read(0, &mut buf), KMESG_SIZE);
+        assert!(buf[..KMESG_SIZE - 4].iter().all(|&b| b == b'x'));
+        assert!(buf[..KMESG_SIZE].ends_with(b"tail"));
+        assert_eq!(log.read((KMESG_SIZE - 4) as u64, &mut buf), 4);
+        assert_eq!(&buf[..4], b"tail");
+        assert_eq!(log.read(KMESG_SIZE as u64, &mut buf), 0);
+    }
+
+    /// What is printed in one piece that is bigger than the whole log keeps its tail.
+    #[test]
+    fn a_push_bigger_than_the_log_keeps_its_tail() {
+        let mut log = Kmesg::new();
+        log.push(b"before");
+        log.push(&[b'x'; KMESG_SIZE + 10]);
+        let mut buf = [0; KMESG_SIZE];
+        assert_eq!(log.read(0, &mut buf), KMESG_SIZE);
+        assert!(buf.iter().all(|&b| b == b'x'));
+        assert_eq!(log.read(KMESG_SIZE as u64, &mut buf), 0);
+    }
+
+    /// What the console prints goes into the kernel log, whether it prints before the UART is
+    /// there or after, and once only: what the early log replays is already in it.
+    #[test]
+    fn the_kernel_log_keeps_what_the_console_prints() {
+        let cons: &'static Cons = std::boxed::Box::leak(std::boxed::Box::new(Cons::new()));
+        cons.print(format_args!("early"));
+        let uart = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
+        let uart: &'static Recorder = std::boxed::Box::leak(std::boxed::Box::new(uart));
+        cons.set_uart(uart);
+        cons.print(format_args!("late"));
+        let mut buf = [0; 64];
+        let n = cons.log.with(|data| data.kmesg.read(0, &mut buf));
+        assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "earlylate");
+        assert_eq!(*uart.0.lock().unwrap(), b"earlylate");
+    }
+
+    /// What is written to the console in pieces goes into the kernel log too, once only.
+    #[test]
+    fn write_bytes_goes_into_the_kernel_log() {
+        let uart = Recorder(std::sync::Mutex::new(std::vec::Vec::new()));
+        let mut data = ConsoleData::new();
+        write_bytes_to(None, &mut data, b"one");
+        write_bytes_to(Some(&uart), &mut data, b"two");
+        let mut buf = [0; 64];
+        assert_eq!(data.kmesg.read(0, &mut buf), 6);
+        assert_eq!(&buf[..6], b"onetwo");
+        assert_eq!(*uart.0.lock().unwrap(), b"two");
     }
 
     #[test]

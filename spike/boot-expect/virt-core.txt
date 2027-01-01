@@ -27,6 +27,7 @@ speed: 4 processes compute for
 usb: 10000 commands ok, each by an interrupt
 init: starting rc
 selftest: hello
+kmesg: ok
 cat: stdin: bad file descriptor
 heap: ok
 dup: ok

@@ -20,6 +20,10 @@
 //! - `user`: the user that the process belongs to that reads.  A write has the writer belong to
 //!   the user it names, as [`proc::become_user`] says.
 //! - `hostowner`: the host's owner.  A write names another, as [`proc::set_host_owner`] says.
+//! - `kmesg`: the kernel log, the tail of what the console has printed: the last 16 kilobytes
+//!   of it, so that a program can read the boot messages once they have scrolled past, as
+//!   Plan 9's `kmesg` does.  A read gives the log from where its offset is, and what has slid
+//!   past by then is gone, as [`devcons::kmesg_read`] says.
 //! - `null` reads as the end of the file, and `zero` as zeros, and both take any write.
 //!
 //! A write to `cons` prints the valid UTF-8 prefix of its bytes and returns the
@@ -72,10 +76,11 @@ const PPID_PATH: u64 = 6;
 const TIME_PATH: u64 = 7;
 const USER_PATH: u64 = 8;
 const HOSTOWNER_PATH: u64 = 9;
+const KMESG_PATH: u64 = 10;
 
 /// The console's files, by the qid the device gives them and their
 /// names: the one list the walk, the stat and the directory read share.
-const CONSOLE_CHILDREN: [(Qid, &str); 9] = [
+const CONSOLE_CHILDREN: [(Qid, &str); 10] = [
     file(CONS_PATH, "cons"),
     file(NULL_PATH, "null"),
     file(ZERO_PATH, "zero"),
@@ -85,6 +90,7 @@ const CONSOLE_CHILDREN: [(Qid, &str); 9] = [
     file(TIME_PATH, "time"),
     file(USER_PATH, "user"),
     file(HOSTOWNER_PATH, "hostowner"),
+    file(KMESG_PATH, "kmesg"),
 ];
 
 const fn file(path: u64, name: &str) -> (Qid, &str) {
@@ -197,7 +203,7 @@ impl Dev for Console {
         }
         Ok(match qid.path {
             CONSCTL_PATH => 0o222,
-            PID_PATH | PPID_PATH => 0o444,
+            PID_PATH | PPID_PATH | KMESG_PATH => 0o444,
             TIME_PATH | HOSTOWNER_PATH => 0o644,
             _ => 0o666,
         })
@@ -213,7 +219,7 @@ impl Dev for Console {
         }
         let is_right = match chan.qid().path {
             CONSCTL_PATH => mode & !OTRUNC == OWRITE,
-            PID_PATH | PPID_PATH => mode == OREAD,
+            PID_PATH | PPID_PATH | KMESG_PATH => mode == OREAD,
             _ => matches!(mode & !OTRUNC, OREAD | OWRITE | ORDWR),
         };
         if !is_right {
@@ -251,6 +257,7 @@ impl Dev for Console {
             TIME_PATH => Ok(time().read_at(offset, buf)),
             USER_PATH => Ok(dev::read_at(caller()?.user.as_str().as_bytes(), offset, buf)),
             HOSTOWNER_PATH => Ok(dev::read_at(proc::host_owner().as_str().as_bytes(), offset, buf)),
+            KMESG_PATH => devcons::kmesg_read(offset, buf),
             _ => Err(ERR_UNSUPPORTED),
         }
     }
@@ -336,7 +343,8 @@ pub(crate) mod tests {
         let mut buf = [0; 1024];
         let len = Console.read(&dev, 0, &mut buf).expect("the directory reads");
         let mut at = 0;
-        for name in ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "user", "hostowner"]
+        for name in
+            ["cons", "null", "zero", "consctl", "pid", "ppid", "time", "user", "hostowner", "kmesg"]
         {
             let end = at + ninep::record_len(&buf[at..len]).expect("a size");
             let stat = ninep::Stat::decode(&buf[at..end]).expect("the record decodes");
@@ -360,12 +368,27 @@ pub(crate) mod tests {
             (CONSCTL_PATH, &[OWRITE, OWRITE | OTRUNC]),
             (PID_PATH, &[OREAD]),
             (PPID_PATH, &[OREAD]),
+            (KMESG_PATH, &[OREAD]),
         ] {
             for mode in [OREAD, OWRITE, ORDWR, OWRITE | OTRUNC, OREAD | OTRUNC, 3] {
                 let is_right = right.contains(&mode) || (right.len() == 4 && mode == OTRUNC);
                 assert_eq!(open(path, mode).is_ok(), is_right, "{path} {mode}");
             }
         }
+    }
+
+    /// `kmesg` gives the tail of what the console has printed: what was written to the
+    /// console just before is there, and the read ends where the log ends.
+    #[test]
+    fn kmesg_gives_the_tail_of_what_was_printed() {
+        let _lock = crate::proc::lock_for_test();
+        let file = open(KMESG_PATH, OREAD).expect("it opens");
+        crate::devcons::write_bytes(b"kmesg-test-marker");
+        let mut buf = [0; 1024];
+        let len = dev::read(&file, 0, &mut buf).expect("it reads");
+        let text = String::from_utf8(buf[..len].to_vec()).expect("text");
+        assert!(text.contains("kmesg-test-marker"));
+        assert_eq!(dev::read(&file, u64::MAX, &mut buf), Ok(0));
     }
 
     /// The time has the fields and widths of Plan 9's, a write sets the seconds, and it

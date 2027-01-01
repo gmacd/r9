@@ -183,7 +183,7 @@ const PATH_BUF_LEN: usize = 256;
 /// The files `/dev` holds, the console's, the watchdog's, PCI's, the screen's, the
 /// mouse's and keyboard's, those of sound and the disks', in the order its read lists them.
 /// [`dev_files`] gives those of this machine.
-const DEV_FILES: [&str; 23] = [
+const DEV_FILES: [&str; 24] = [
     "cons",
     "null",
     "zero",
@@ -193,6 +193,7 @@ const DEV_FILES: [&str; 23] = [
     "time",
     "user",
     "hostowner",
+    "kmesg",
     "wdctl",
     "pci",
     "fb",
@@ -482,6 +483,7 @@ fn check_all() {
 /// heap, time, preemption, processes, the ramfs, interrupts, notes, and the commands.
 fn check_core() {
     libr9::println!("selftest: hello");
+    cons::check_kmesg();
     check_files();
     check_brk();
     check_heap();

@@ -21,6 +21,7 @@ crowd: self-test ok, 4 cpus ran processes
 speed: 4 processes compute for
 init: starting rc
 selftest: hello
+kmesg: ok
 cat: stdin: bad file descriptor
 heap: ok
 dup: ok
