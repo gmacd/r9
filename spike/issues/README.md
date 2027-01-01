@@ -114,3 +114,4 @@ The `R9O-<n>.md` files were imported from Linear team R9O on 2026-12-25. The spi
 | S-126 | A kill could leave half a message in a pipe | closed |
 | S-127 | A process that changes its user while it is debugged | open, before M20-T9 is merged |
 | S-128 | One user can fill the kernel's memory, and the owner can then neither start nor end a program | open, before T10 |
+| S-129 | Hot-plug for the SD card: detecting, registering and removing cards | open, design only |
