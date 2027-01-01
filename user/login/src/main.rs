@@ -123,7 +123,9 @@ fn is_right(name: &str, typed: &Typed) -> bool {
     }
 }
 
-/// Whether `password` is that of the user `name`.  The time that this takes doesn't say what was wrong.
+/// Whether `password` is that of the user `name`, and the home of that user is theirs or none.  The owner
+/// of the disk gets in without a home, but not into one that another has taken.  The time that this takes
+/// doesn't say what was wrong.
 fn check(name: &str, password: &[u8]) -> Result<bool, (String, Error)> {
     for list in [USERS, KEYS] {
         libr9::check_list(list)?;
@@ -137,11 +139,18 @@ fn check(name: &str, password: &[u8]) -> Result<bool, (String, Error)> {
         return Ok(false);
     }
     let home = libr9::home_of(name);
-    let is_theirs = |stat: libr9::OwnedStat| stat.is_dir() && stat.uid == name;
-    if !libr9::path_stat(&home).is_ok_and(is_theirs) && !is_owner(name)? {
-        return Err((home, "isn't a directory of that user's that can be seen: newuser(1)".into()));
+    let stat = libr9::path_stat(&home);
+    let is_owner = is_owner(name)?;
+    let is_theirs = stat.as_ref().is_ok_and(|stat| stat.is_dir() && stat.uid == name);
+    if is_theirs || stat.is_err() && is_owner {
+        return Ok(true);
     }
-    Ok(true)
+    let why = if stat.as_ref().is_ok_and(|stat| stat.is_dir()) && is_owner {
+        "is a directory of somebody else's"
+    } else {
+        "isn't a directory of that user's that can be seen"
+    };
+    Err((home, Error::from(format!("{why}: newuser(1)").as_str())))
 }
 
 /// Whether `name` owns the disk, and so gets in without a home.  Nobody else does, as `newuser` lets who has none

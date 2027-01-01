@@ -249,8 +249,8 @@ fn bind_console() {
 }
 
 /// `login` runs a shell for who has the right password, with their own rights and nothing else, and says the
-/// same of a wrong name as of a wrong password.  Only the host's owner can let somebody in, make a user or
-/// set a password.
+/// same of a wrong name as of a wrong password.  A home that another has taken is refused, the owner's too.
+/// Only the host's owner can let somebody in, make a user or set a password.
 fn check_login() {
     const LOGIN: &str = "/boot/bin/login";
     mount(&["-a", IMAGE], "tmpimage");
@@ -338,6 +338,26 @@ fn check_login() {
         capture(LOGIN, &["ann"], b"").expect_error("", &said, error);
     });
     rename("/mnt/usr/other", "ann");
+    mount(&["-a", IMAGE], "tmpimage");
+    capture("/boot/bin/mkdir", &["-p", "/mnt/usr/r9/lib"], b"").expect_ok("");
+    write_file("/mnt/usr/r9/lib/profile", b"echo pwned >/n/disk/pwned\n");
+    let taken = Stat { uid: "ann", gid: "ann", ..Stat::unchanged() };
+    let is_taken = libr9::path_wstat("/mnt/usr/r9", &taken);
+    is_taken.unwrap_or_else(|err| libr9::fail("/mnt/usr/r9", err));
+    unmount();
+    write_file(CONSOLE[0].0, b"battery staple\nbattery staple\n");
+    with_disk(|| {
+        bind_console();
+        let said = "new password for r9: \nthe same again: \n";
+        capture("/boot/bin/passwd", &["r9"], b"").expect_error("", said, "");
+        let error = "is a directory of somebody else's: newuser(1)";
+        let said = format!("{asked}login: /n/disk/usr/r9: {error}\n");
+        capture(LOGIN, &["r9"], b"cat /dev/user\n").expect_error("", &said, error);
+        expect(path_stat("/n/disk/pwned").is_err(), "the owner's shell ran another's profile");
+    });
+    mount(&["-a", IMAGE], "tmpimage");
+    remove_all(&["/mnt/usr/r9/lib/profile", "/mnt/usr/r9/lib", "/mnt/usr/r9"]);
+    unmount();
     remove_all(&CONSOLE.map(|(new, _)| new));
 }
 
