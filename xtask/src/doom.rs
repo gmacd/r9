@@ -12,17 +12,15 @@ struct Repository {
     commit: &'static str,
 }
 
-/// The game, and Chocolate Doom's release 3.1.1 for its music.
-const REPOSITORIES: [Repository; 2] = [
+/// The game.  Its music, Chocolate Doom's, is in the r9-doom repo's `music` tree, so no other
+/// repository is fetched.
+const REPOSITORIES: [Repository; 1] = [
     Repository {
         name: "doomgeneric",
-        url: "https://github.com/ozkl/doomgeneric",
+        url: "https://github.com/gmacd/r9-doom",
+        // This must become the r9-doom commit that carries the music tree, once that is pushed;
+        // until then the music is only in the local clone of the repo.
         commit: "e257a09527062bfb986b6e5e0780839b6cbd5b71",
-    },
-    Repository {
-        name: "chocolate-doom",
-        url: "https://github.com/chocolate-doom/chocolate-doom",
-        commit: "410d96855b5df5410ff591a90efeafa889119224",
     },
 ];
 

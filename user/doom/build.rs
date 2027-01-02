@@ -1,5 +1,6 @@
-//! Compiles doomgeneric, and the music of Chocolate Doom, which `cargo xtask` has fetched into the
-//! directory that `DOOM_SOURCE` names.  Without it only the Rust is checked.
+//! Compiles doomgeneric, and the music that the r9-doom repo keeps in its `music` tree — the
+//! music of Chocolate Doom, GPL v2 — which `cargo xtask` has fetched into the directory that
+//! `DOOM_SOURCE` names.  Without it only the Rust is checked.
 
 use std::path::{Path, PathBuf};
 
@@ -22,8 +23,9 @@ const SAVES_FLAGS: &[&str] =
 const DATA: &str = "w_wad";
 const DATA_FLAGS: &[&str] = &["-DI_EndRead=doom_end_read"];
 
-/// The player of the music, and the emulator of the chip that plays it.  doomgeneric has the rest
-/// of what they need.
+/// The player of the music, and the emulator of the chip that plays it.  The music's own tree in
+/// the r9-doom repo has the rest of what they need: the headers of the game that the music shares
+/// with it are the game's, and the ones only the music has are its own, in `music/src`.
 const MUSIC: &str = "opl/opl opl/opl3 opl/opl_queue src/deh_str src/i_oplmusic src/midifile \
     src/mus2mid";
 
@@ -62,9 +64,14 @@ fn main() {
     cbuild::compile(&sources(&game, SAVES), &ours, &[FLAGS, SAVES_FLAGS].concat());
     cbuild::compile(&sources(&game, DATA), &ours, &[FLAGS, DATA_FLAGS].concat());
 
-    let dir = dir.join("chocolate-doom");
-    let mut music = sources(&dir, MUSIC);
-    music.push("c/chip.c".into());
-    let includes = [&ours[..], &[dir.join("src"), dir.join("opl")]].concat();
-    cbuild::compile(&music, &includes, MUSIC_FLAGS);
+    let music = dir.join("doomgeneric/music");
+    let mut files = sources(&music, MUSIC);
+    files.push("c/chip.c".into());
+    // The music's own headers come before the game's, so that the copies the music needs of
+    // doomtype.h and i_swap.h are its own, and its stand-ins for SDL come before the game's
+    // config.h.
+    let includes =
+        [&ours[..], &[music.join("opl"), music.join("src"), music.join("include"), game][..]]
+            .concat();
+    cbuild::compile(&files, &includes, MUSIC_FLAGS);
 }
