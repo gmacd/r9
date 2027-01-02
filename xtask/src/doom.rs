@@ -18,9 +18,8 @@ const REPOSITORIES: [Repository; 1] = [
     Repository {
         name: "doomgeneric",
         url: "https://github.com/gmacd/r9-doom",
-        // This must become the r9-doom commit that carries the music tree, once that is pushed;
-        // until then the music is only in the local clone of the repo.
-        commit: "e257a09527062bfb986b6e5e0780839b6cbd5b71",
+        // The r9-doom commit carrying the music tree, which the build compiles the music from.
+        commit: "707aa91e87f03f7b0066f689b1805083da40ddd6",
     },
 ];
 
