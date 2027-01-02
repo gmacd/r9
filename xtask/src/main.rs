@@ -707,6 +707,12 @@ fn build_user(
     }
     names.retain(|name| name != "doom" || game.is_some());
     names.sort();
+    // Doom is no longer in user/: it is built from the fetched r9-doom repo, into the same
+    // user/target, so it is named here when it is asked for.
+    if game.is_some() {
+        names.push("doom".to_string());
+        names.sort();
+    }
 
     let built = workspace().join(format!("user/target/{USER_TARGET}/{}", profile.dir()));
     let shipped = programs::ship(&built, &names, &workspace().join("target/user"), verbose)?;
@@ -785,8 +791,9 @@ fn write_tree(dir: &Path, files: &[ArchiveFile]) -> Result<()> {
     Ok(())
 }
 
-/// The workspace of Doom, whose C is only there when it is asked for.
-const DOOM_MANIFEST: &str = "user/doom/Cargo.toml";
+/// The workspace of Doom, whose C is only there when it is asked for: the r9-doom repo,
+/// fetched into `target/doom` at the commit that carries the port.
+const DOOM_MANIFEST: &str = "target/doom/doomgeneric/doom/Cargo.toml";
 
 /// Builds the programs of the workspace of `manifest` into `user/target`, with Doom's C if its
 /// directory is given.  They have frame pointers, as [`records`] checks, and their symbols.
@@ -875,7 +882,9 @@ fn lint_user(arch: Arch, verbose: bool) -> Result<()> {
         return Ok(());
     }
 
-    for manifest in ["user/Cargo.toml", DOOM_MANIFEST] {
+    // The Doom crate is not here: it is fetched only when --doom is asked for, so linting it
+    // without that would fail.  It is compiled, and checked with it, when it is built.
+    for manifest in ["user/Cargo.toml"] {
         let mut clippy = Command::new(cargo());
         clippy.arg("clippy");
         clippy.arg("--manifest-path").arg(manifest);
@@ -1430,7 +1439,7 @@ struct TestStep {
 }
 
 /// The packages whose tests run on the host.
-const TESTED: [&str; 33] = [
+const TESTED: [&str; 32] = [
     "port",
     "ninep",
     "heap",
@@ -1459,7 +1468,6 @@ const TESTED: [&str; 33] = [
     "fileserver",
     "cformat",
     "debug",
-    "doomport",
     "plumb",
     "plumber",
     "usb",
@@ -1567,7 +1575,6 @@ impl TestStep {
         runs.push((strings(&["--package", "fileserver"]), vec![]));
         runs.push((strings(&["--package", "cformat"]), vec![]));
         runs.push((strings(&["--package", "debug"]), vec![]));
-        runs.push((strings(&["--package", "doomport"]), vec![]));
         runs.push((strings(&["--package", "plumb"]), vec![]));
         runs.push((strings(&["--package", "plumber"]), vec![]));
         runs.push((strings(&["--package", "usb"]), vec![]));

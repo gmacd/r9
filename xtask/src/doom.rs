@@ -14,14 +14,12 @@ struct Repository {
 
 /// The game.  Its music, Chocolate Doom's, is in the r9-doom repo's `music` tree, so no other
 /// repository is fetched.
-const REPOSITORIES: [Repository; 1] = [
-    Repository {
-        name: "doomgeneric",
-        url: "https://github.com/gmacd/r9-doom",
-        // The r9-doom commit carrying the music tree, which the build compiles the music from.
-        commit: "707aa91e87f03f7b0066f689b1805083da40ddd6",
-    },
-];
+const REPOSITORIES: [Repository; 1] = [Repository {
+    name: "doomgeneric",
+    url: "https://github.com/gmacd/r9-doom",
+    // The r9-doom commit carrying the music tree and the port that moves here from r9.
+    commit: "8af7f92dc2cbb429f8311bc92c9b65676b403a2e",
+}];
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
